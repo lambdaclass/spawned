@@ -83,6 +83,9 @@ async fn unfinished_report_identifies_child_and_active_turn() {
         .await
         .unwrap()
         .unwrap();
+    // The turn's age is read from the coarse clock (5 ms ticks): give it
+    // margin over the 10 ms asserted below.
+    spawned_rt::tasks::sleep(Duration::from_millis(20)).await;
     let report = system.shutdown(Duration::from_millis(10)).await;
     assert!(!report.complete);
     let detail = report
@@ -93,12 +96,12 @@ async fn unfinished_report_identifies_child_and_active_turn() {
     assert!(report.unfinished_actors.contains(&detail.id));
     assert_eq!(detail.name.as_deref(), Some("canary-router"));
     assert_eq!(detail.actor_type, std::any::type_name::<Worker>());
-    #[cfg(feature = "diagnostics")]
+    #[cfg(feature = "introspection")]
     {
         assert_eq!(detail.message_type, Some(std::any::type_name::<Hold>()));
         assert!(detail.turn_age.unwrap() >= Duration::from_millis(10));
     }
-    #[cfg(not(feature = "diagnostics"))]
+    #[cfg(not(feature = "introspection"))]
     {
         assert_eq!(detail.message_type, None);
         assert_eq!(detail.turn_age, None);
@@ -455,7 +458,7 @@ async fn panicked_turn_is_cleared_before_stopped_hook() {
     assert_eq!(actor.child_handle().exit_reason(), Some(ExitReason::Killed));
 }
 
-#[cfg(feature = "diagnostics")]
+#[cfg(feature = "introspection")]
 #[spawned_macros::sim_test]
 async fn trapped_exit_diagnostics_use_the_public_signal_name() {
     struct Observer {

@@ -1,8 +1,9 @@
 # Introspection v1 (0.9 design, revision 3, in review)
 
 Status: step 0 merged (#284); step 1 (tier 0, staged 1a-1c) merged; step 2
-in progress: the `console` tables, listings, snapshots and the wire encoder
-first (2a), tier 1 next. Revisions 2 and 3 answer two rounds of
+done: the `console` tables, listings, snapshots and the wire encoder (2a,
+#325), then tier 1 (2b). Steps 3 (watchdog), 4 (fenced kill, Loom, trace
+events) and 5 (console) remain. Revisions 2 and 3 answer two rounds of
 independent reviews (Codex and agy, each round "approve after the listed
 changes"; no P0 remained after round one); see
 [Review resolutions](#review-resolutions). Priority tier 2 of the
@@ -1492,6 +1493,38 @@ observed for 9.8 s in `info()` and `ShutdownReport`.
    errors are cut at 256 bytes; U+2028/U+2029 and DEL are escaped too.
    `SPAWNED_CONSOLE=off` comes with the listener (2c/step 5) and never
    removes the tables.
+   Decisions taken in 2b, where this design left room: the slot is owned
+   by the mailbox (its `channel()` creates it; the actor's `Meta` shares
+   it), so a send reaches `accepted` without another pointer hop and the
+   slot is a zero-sized value without the feature; `diagnostics` is a
+   deprecated alias of `introspection` and `ShutdownReport` reads the slot
+   (the scope's per-turn mutex is gone); `dequeued` counts at the receive
+   in tasks mode (an item held for shutdown is only `discarded`) and at
+   dispatch in threads mode (where an envelope received after a stop is
+   handed to D), and threads mode counts its stop wake-up marker as a
+   mailbox item (`dequeued` at receive, else `discarded`); a parent exit
+   is a `MessageTurn` (`ParentExit`, as `exit_received` never sees it),
+   `Exit` and held signals are `ExitReceived` turns tagged `Exit`; the
+   continuation turn is an activity but not a dequeue; `poll_end` keeps
+   the begin stamp (a suspended activity reports no poll age, so the end
+   reads no clock); `begin` is inlined with the interner's miss path
+   `#[cold]`; D swaps the word to DEAD inside `reach_death`, before the
+   reason is final (the drop swap and D are one step until the fenced
+   kill, step 4, needs them apart); the kill bit is laid out but never
+   set; `Rank` is `MailboxLen`, `TurnAge` (open activities only),
+   `PollAge`, `Accepted`, `Dequeued`, `Turns`, and `window` is the
+   saturating growth over actors in both snapshots. The Loom model
+   (`activity_slot_loom`) moves to step 4 with the kill bit it checks; the
+   reduced-width tests are unit tests of saturation and the poll word.
+   Measured cost (callgrind, `hotpath.py`'s driver, instructions per
+   operation): the default build is unchanged against the merge base
+   (every benchmark within 0.1%); with `introspection` on, against off:
+   request round trip +3.2% (async), +3.7% (threads), +4.2% (16
+   concurrent), burst +5.9%, one-way send +15.5% (737 to 851: the turn's
+   stores, the two poll stamps, the end swap and the virtual `activity()`
+   call on an otherwise minimal path), spawn +4.6%. Send-heavy workloads
+   are above the 5% proposed in the benchmark gate; the proposal was a
+   budget for review, and these are the numbers to review.
 3. Watchdog: sampling and delivery threads, D1–D4, reports, sessions,
    metrics, dumps, `check_now`; remove `WarnOnBlocking`.
 4. Fenced kill, `activity_slot_loom`, trace events, `TraceIntrospection.tla`

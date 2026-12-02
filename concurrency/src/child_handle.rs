@@ -27,7 +27,7 @@ impl ActorId {
     pub(crate) fn next() -> Self {
         Self(NEXT_ACTOR_ID.fetch_add(1, Ordering::Relaxed))
     }
-    #[cfg(all(test, feature = "console"))]
+    #[cfg(all(test, any(feature = "console", feature = "introspection")))]
     pub(crate) fn from_raw_for_test(raw: u64) -> Self {
         Self(raw)
     }

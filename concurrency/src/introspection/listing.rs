@@ -19,7 +19,7 @@
 use super::ActorInfo;
 #[cfg(feature = "async")]
 use super::{Field, SystemId};
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 use crate::child_handle::ActorId;
 #[cfg(feature = "async")]
 use std::time::Duration;
@@ -61,15 +61,15 @@ pub struct GroupSnapshot {
 
 /// Version of the [`Snapshot`] layout and of its JSON form. New fields may
 /// appear within one version; removing or renaming one is a new version.
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 pub const SCHEMA: u32 = 1;
 
 /// The most actors one [`actors_page`] returns.
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 pub const MAX_PAGE: usize = 1000;
 
 /// One page of the process-wide listing ([`actors_page`]).
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ActorPage {
@@ -81,7 +81,7 @@ pub struct ActorPage {
 }
 
 /// Every system and every bare actor of the process ([`snapshot`]).
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Snapshot {
@@ -109,7 +109,7 @@ pub struct Snapshot {
 /// itself, a moment later.) One shard read lock at a time; no actor is
 /// read. The authoritative set: [`snapshot`] places each of these actors
 /// under its system or in `unmanaged`.
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 pub fn processes() -> Vec<ActorId> {
     super::table::ids()
 }
@@ -117,7 +117,7 @@ pub fn processes() -> Vec<ActorId> {
 /// The actor `id` as it is now, `None` once it is published (OTP
 /// `process_info/1` on a dead pid: `undefined`). Out of band, as
 /// `ChildHandle::info`.
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 pub fn info(id: ActorId) -> Option<ActorInfo> {
     super::table::get(id).map(|handle| handle.info())
 }
@@ -126,7 +126,7 @@ pub fn info(id: ActorId) -> Option<ActorInfo> {
 /// above `after`, in id order: keyset pagination, so nothing is kept between
 /// pages and an actor alive across two pages appears exactly once. Pass the
 /// page's `next` as the following call's `after`.
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 pub fn actors_page(after: Option<ActorId>, limit: usize) -> ActorPage {
     let (handles, more) = super::table::page(after, limit.clamp(1, MAX_PAGE));
     let next = more
@@ -141,7 +141,7 @@ pub fn actors_page(after: Option<ActorId>, limit: usize) -> ActorPage {
 /// Every live system (its groups, their actors and its root supervision
 /// trees) and every bare actor, read out of band (I1). Not one instant: each
 /// row is read once, systems and groups one after the other.
-#[cfg(feature = "console")]
+#[cfg(any(feature = "console", feature = "introspection"))]
 pub fn snapshot() -> Snapshot {
     let taken_at = crate::Instant::now();
     #[cfg(not(spawned_sim))]
@@ -179,5 +179,101 @@ pub fn snapshot() -> Snapshot {
         #[cfg(feature = "async")]
         systems,
         unmanaged,
+    }
+}
+
+/// What [`Snapshot::top`] and [`Snapshot::window`] rank actors by (OTP
+/// `recon:proc_count`/`proc_window` attributes). Every rank is a tier 1
+/// value (`introspection` feature); an actor whose value is unavailable is
+/// left out, so without the feature both calls return nothing.
+#[cfg(any(feature = "console", feature = "introspection"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rank {
+    /// Queued envelopes (`MailboxCounts::len`).
+    MailboxLen,
+    /// Age of the open activity, in milliseconds (idle and dead actors are
+    /// left out).
+    TurnAge,
+    /// Age of the poll an async activity is inside, in milliseconds.
+    PollAge,
+    /// Envelopes ever accepted by the mailbox.
+    Accepted,
+    /// Envelopes ever taken for dispatch.
+    Dequeued,
+    /// Activities begun (the current or last turn id).
+    Turns,
+}
+
+#[cfg(any(feature = "console", feature = "introspection"))]
+impl Rank {
+    fn of(self, info: &ActorInfo) -> Option<u64> {
+        use super::{ActivityKind, PollState};
+        let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        let activity = info.activity.value();
+        let mailbox = info.mailbox.value();
+        match self {
+            Rank::MailboxLen => mailbox.map(|m| m.len),
+            Rank::Accepted => mailbox.map(|m| m.accepted),
+            Rank::Dequeued => mailbox.map(|m| m.dequeued),
+            Rank::Turns => activity.map(|a| a.turn.0),
+            Rank::TurnAge => activity
+                .filter(|a| a.kind != ActivityKind::Idle)
+                .and_then(|a| a.age.value().copied())
+                .map(millis),
+            Rank::PollAge => match activity.and_then(|a| a.poll) {
+                Some(PollState::InPoll { age }) => Some(millis(age)),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[cfg(any(feature = "console", feature = "introspection"))]
+impl Snapshot {
+    /// Every actor of the snapshot: each system's groups in order, then
+    /// `unmanaged`.
+    pub fn actors(&self) -> impl Iterator<Item = &ActorInfo> {
+        #[cfg(feature = "async")]
+        let managed = self
+            .systems
+            .iter()
+            .flat_map(|system| system.groups.iter())
+            .flat_map(|group| group.actors.iter());
+        #[cfg(not(feature = "async"))]
+        let managed = std::iter::empty();
+        managed.chain(self.unmanaged.iter())
+    }
+
+    /// The `n` actors with the largest `by` (recon `proc_count`), largest
+    /// first, ties in id order. Actors without the value are left out.
+    pub fn top(&self, by: Rank, n: usize) -> Vec<&ActorInfo> {
+        let mut ranked: Vec<(u64, &ActorInfo)> = self
+            .actors()
+            .filter_map(|info| by.of(info).map(|value| (value, info)))
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.id.cmp(&b.1.id)));
+        ranked.into_iter().take(n).map(|(_, info)| info).collect()
+    }
+
+    /// The `n` actors whose `by` grew most since `earlier` (recon
+    /// `proc_window`): `(id, growth)`, largest first, ties in id order.
+    /// Only actors in both snapshots with the value in both count; growth
+    /// saturates at 0 (a gauge that fell grew 0).
+    pub fn window(&self, earlier: &Snapshot, by: Rank, n: usize) -> Vec<(ActorId, u64)> {
+        let before: std::collections::BTreeMap<ActorId, u64> = earlier
+            .actors()
+            .filter_map(|info| by.of(info).map(|value| (info.id, value)))
+            .collect();
+        let mut grown: Vec<(ActorId, u64)> = self
+            .actors()
+            .filter_map(|info| {
+                let was = before.get(&info.id)?;
+                Some((info.id, by.of(info)?.saturating_sub(*was)))
+            })
+            .collect();
+        grown.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        grown.truncate(n);
+        grown
     }
 }

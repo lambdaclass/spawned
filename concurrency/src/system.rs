@@ -298,7 +298,7 @@ pub(crate) struct SystemInner {
     trace: crate::lifecycle_trace::TraceId,
     /// Entry in the process-wide system table (`console`), removed when
     /// this state is dropped (after shutdown completes).
-    #[cfg(feature = "console")]
+    #[cfg(any(feature = "console", feature = "introspection"))]
     listed: crate::introspection::table::systems::ListedSystem,
 }
 
@@ -322,11 +322,11 @@ impl ActorSystem {
                 }),
                 control: Control::new()?,
                 trace: crate::lifecycle_trace::TraceId::next(),
-                #[cfg(feature = "console")]
+                #[cfg(any(feature = "console", feature = "introspection"))]
                 listed: crate::introspection::table::systems::ListedSystem::new(id),
             }),
         };
-        #[cfg(feature = "console")]
+        #[cfg(any(feature = "console", feature = "introspection"))]
         system.inner.listed.publish(&system.inner);
         Ok(system)
     }
@@ -764,7 +764,7 @@ pub struct ShutdownReport {
     /// An ID may also appear in exits when only its helper cleanup remains.
     pub unfinished_actors: Vec<crate::ActorId>,
     /// Named/type diagnostics for the same unfinished scopes. Message type and
-    /// turn age require the opt-in `diagnostics` feature; no payloads are retained.
+    /// turn age require the opt-in `introspection` feature; no payloads are retained.
     pub unfinished_actor_details: Vec<ActorDiagnostic>,
     pub exits: Vec<ActorExit>,
     pub supervisor_failures: Vec<String>,
@@ -789,8 +789,9 @@ pub struct ActorDiagnostic {
     /// ChildSpec name, or the first successful managed registration name.
     pub name: Option<String>,
     pub actor_type: &'static str,
-    /// Active envelope type, absent when idle, in lifecycle hooks, or when
-    /// `diagnostics` is disabled. Payloads are never inspected.
+    /// Active envelope type, absent when idle, in lifecycle hooks or status
+    /// turns, or without the `introspection` feature. Payloads are never
+    /// inspected.
     pub message_type: Option<&'static str>,
     pub turn_age: Option<Duration>,
 }
@@ -1030,8 +1031,6 @@ impl ExecutionGroup {
                 ended_at: None,
                 position: None,
             }),
-            #[cfg(feature = "diagnostics")]
-            active_turn: Mutex::new(None),
             ready,
             done,
             cleanup_timeout: std::sync::atomic::AtomicU64::new(
@@ -1102,8 +1101,6 @@ pub(crate) struct Scope {
     pub(crate) token: StopToken,
     pub(crate) cause: crate::link::LinkedExitReason,
     state: Mutex<ScopeState>,
-    #[cfg(feature = "diagnostics")]
-    active_turn: Mutex<Option<(&'static str, Instant)>>,
     ready: watch::Sender<StartupState>,
     done: watch::Sender<bool>,
     /// The actor's cleanup deadline (deferred-replies §5): the supervisor's
@@ -1295,25 +1292,23 @@ impl Scope {
     }
     fn diagnostic(&self) -> Option<ActorDiagnostic> {
         let state = lock(&self.state);
-        #[cfg(feature = "diagnostics")]
-        let (message_type, turn_age) = match *lock(&self.active_turn) {
-            Some((message, start)) => (Some(message), Some(start.elapsed())),
+        let actor = state.actor.as_ref()?;
+        // Tier 1: the open message turn, read out of band from the actor's
+        // activity slot (the age is the coarse clock's, to 5 ms).
+        #[cfg(feature = "introspection")]
+        let (message_type, turn_age) = match actor.signal_target().meta.activity().open_message() {
+            Some((message, age)) => (Some(message), age),
             None => (None, None),
         };
-        #[cfg(not(feature = "diagnostics"))]
+        #[cfg(not(feature = "introspection"))]
         let (message_type, turn_age) = (None, None);
         Some(ActorDiagnostic {
-            id: state.actor.as_ref()?.id(),
+            id: actor.id(),
             name: state.name.clone(),
             actor_type: state.actor_type,
             message_type,
             turn_age,
         })
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn begin_turn(&self, message: &'static str) -> TurnGuard<'_> {
-        *lock(&self.active_turn) = Some((message, Instant::now()));
-        TurnGuard(self)
     }
     pub(crate) fn child(&self) -> Option<ChildHandle> {
         lock(&self.state).actor.clone()
@@ -1522,15 +1517,6 @@ impl Scope {
         Ok(ScopedTask(
             self.handle.spawn_blocking(move || owned.run(token)),
         ))
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-pub(crate) struct TurnGuard<'a>(&'a Scope);
-#[cfg(feature = "diagnostics")]
-impl Drop for TurnGuard<'_> {
-    fn drop(&mut self) {
-        *lock(&self.0.active_turn) = None;
     }
 }
 

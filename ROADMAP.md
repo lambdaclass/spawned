@@ -63,7 +63,11 @@ handlers and the existing default behavior. New policies are explicit and opt-in
   snapshots, structured crash and supervisor reports, the stall watchdog
   (rank 8) and `spawned-ctl attach` on a local Unix socket (gap G23; starts
   with `ActorSystem::new`, read-only by default). Flight recorder (rank 9)
-  later.
+  later. Status: introspection steps 1 (tier 0), 2a (tables, listings,
+  snapshots, the JSON encoder) and 2b (tier 1: activity slot, mailbox
+  counters, coarse clock, `top`/`window`; `diagnostics` folded into
+  `introspection`) are done; the watchdog (step 3), the fenced kill and its
+  Loom model (step 4) and the console (step 5) remain.
 - **0.10 design:** dynamic supervisor (rank 12a), design and TLA+ model in
   review (#245). The unified start API (rank 5h, approved and merged, #259,
   [design](docs/design/unified-start.md)) moved into 0.9.

@@ -1687,12 +1687,43 @@ handler is wedged (an ordinary request would time out). Each field of one
 | `supervisor` | `ChildSpec` name, generation and restarts of a supervised instance |
 | `system`, `placement` | the `ActorSystem` (`system.id()`) and the backend or execution group |
 | `deferred_outstanding`, `jobs_running` | live `ReplyTo` tokens and running pipe-to-self jobs |
-| `activity`, `mailbox` | turn ids, ages, message type and mailbox counters: `Unavailable(Feature)` until the `introspection` feature lands |
+| `activity`, `mailbox` | tier 1, with the `introspection` feature (below); `Unavailable(Feature)` without it |
 
 `Dead { published: false }` is the window between the death point and
 publication: every caller is already answered and sends get `NoProc`, but the
 state's destructor (or a queued payload's) is still running, so `wait_exit()`
 is not ready yet. A destructor that hangs shows up here.
+
+**Tier 1: what the turn is and how much is queued.** With
+`features = ["introspection"]`, `info()` also answers "stuck on what, for
+how long, with how much queued":
+
+```rust
+use spawned_concurrency::introspection::{ActivityKind, Rank};
+
+let info = actor.info();
+if let Some(activity) = info.activity.value() {
+    // kind: Started, MessageTurn, ExitReceived, Status, Stopped or Idle
+    println!("{:?} turn {} handling {:?} for {:?}",
+        activity.kind, activity.turn.0, activity.message, activity.age);
+}
+if let Some(mailbox) = info.mailbox.value() {
+    println!("{} queued ({} accepted, {} dequeued, {} discarded)",
+        mailbox.len, mailbox.accepted, mailbox.dequeued, mailbox.discarded);
+}
+// recon-style rankings over a process-wide snapshot:
+let deepest = spawned_concurrency::introspection::snapshot().top(Rank::MailboxLen, 10);
+```
+
+The activity is one consistent read of the current (or last) turn: its id
+(one per activity, `started()` is 1), the message type, the age, and for
+tasks-mode actors whether the turn is inside a poll (`InPoll { age }`, a
+handler blocking its thread) or suspended at an await. Ages come from a
+5 ms clock and are for display. The cost is a few relaxed stores per turn
+and per poll, and one relaxed increment per send; without the feature none
+of it is compiled. The old `diagnostics` feature is now an alias of
+`introspection` (its `ShutdownReport` message type and turn age read the
+same slot).
 
 Label actors that exist in large numbers so operators can tell them apart:
 

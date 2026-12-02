@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- Introspection step 2b, tier 1 (`introspection` Cargo feature, off by
+  default): `ActorInfo::activity` (kind, per-actor turn id, the message
+  type, the activity's age, and for tasks-mode actors whether the turn is
+  inside a poll or suspended) and `ActorInfo::mailbox` (`len`, `accepted`,
+  `dequeued`, `discarded`) now have values. The activity is one seqlock read
+  of a per-actor slot written by the run loop, or `ReadContended`; ages come
+  from a 5 ms clock thread started at the first spawn, and a stamp taken
+  before it started reads `ClockNotStarted`. `Snapshot::actors`, `top(Rank,
+  n)` and `window(&earlier, Rank, n)` rank actors like recon's
+  `proc_count`/`proc_window`. The feature also turns on the process-wide
+  tables without `console`. Cost, only with the feature: a few relaxed
+  stores per turn and per poll, one swap per turn end, one relaxed
+  increment per send; the default build's send, dispatch and turn are
+  unchanged (perf gate: identical instruction counts). `diagnostics` is now
+  a deprecated alias of `introspection`: `ShutdownReport`'s message type and
+  turn age read the same slot (the age is the coarse clock's), and the
+  per-turn scope mutex it took is gone. New
+  `benches/introspection_overhead.rs`.
 - Simulator UX: `cargo sim-test` (a `.cargo/config.toml` alias) runs tests
   with `--cfg spawned_sim --cfg tokio_unstable` in a new `sim` profile
   (`target/sim`), so it no longer evicts the normal build.

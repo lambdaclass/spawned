@@ -81,6 +81,7 @@ impl<A: Actor> ActorRef<A> {
             crate::introspection::Meta::new(
                 std::any::type_name::<A>(),
                 crate::introspection::Host::Native,
+                tx.activity(),
             ),
         );
 
@@ -363,10 +364,17 @@ pub(super) fn run_actor_receiving<A: Actor>(
     let (returned, continuation) = if early {
         (crate::start::Returned::NotBegun, None)
     } else {
+        #[cfg(feature = "introspection")]
+        ctx.shared.signal.meta.activity().begin(
+            crate::introspection::activity::Begin::Started,
+            &mut Default::default(),
+        );
         let start_result = catch_unwind(AssertUnwindSafe(|| {
             fail_point!("actor.before_started");
             crate::lifecycle_trace::with_actor(trace_id, || actor.started(&ctx).into())
         }));
+        #[cfg(feature = "introspection")]
+        ctx.shared.signal.meta.activity().end();
         match start_result {
             Err(panic) => {
                 let msg = panic_message(&*panic);
@@ -435,6 +443,9 @@ pub(super) fn run_actor_receiving<A: Actor>(
     // A continuation runs first (L10); a stop observed before it begins
     // discards it, as queued messages.
     let mut panicked = false;
+    // Tier 1: this run loop's message-type cache.
+    #[cfg(feature = "introspection")]
+    let mut tags = crate::introspection::activity::TagCache::default();
     if let Some(envelope) = continuation {
         if cancellation_token.is_cancelled() {
             discarded = Some(envelope);
@@ -443,11 +454,19 @@ pub(super) fn run_actor_receiving<A: Actor>(
             crate::lifecycle_trace::start_emit(c, || {
                 crate::lifecycle_trace::StartEvent::new("SContinue", c)
             });
+            #[cfg(feature = "introspection")]
+            ctx.shared
+                .signal
+                .meta
+                .activity()
+                .begin(envelope.activity(), &mut tags);
             ctx.shared.replies.begin_turn();
             let result = catch_unwind(AssertUnwindSafe(|| {
                 crate::lifecycle_trace::with_actor(trace_id, || envelope.handle(actor, &ctx));
             }));
             ctx.shared.replies.end_turn(result.is_err());
+            #[cfg(feature = "introspection")]
+            ctx.shared.signal.meta.activity().end();
             if let Err(panic) = result {
                 let msg = panic_message(&*panic);
                 // The payload is user code too: its destructor may panic (L6).
@@ -471,7 +490,11 @@ pub(super) fn run_actor_receiving<A: Actor>(
         while !cancellation_token.is_cancelled() {
             let msg = match receive() {
                 Ok(MailboxItem::Message(msg)) => Some(msg),
-                Ok(MailboxItem::Shutdown) => None,
+                Ok(MailboxItem::Shutdown) => {
+                    #[cfg(feature = "introspection")]
+                    ctx.shared.signal.meta.activity().dequeued();
+                    None
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
             };
@@ -508,6 +531,12 @@ pub(super) fn run_actor_receiving<A: Actor>(
                         .map(|observation| observation.begin());
                     #[cfg(feature = "lifecycle-trace")]
                     let turn_kind = envelope.intro_kind();
+                    #[cfg(feature = "introspection")]
+                    {
+                        let activity = ctx.shared.signal.meta.activity();
+                        activity.dequeued();
+                        activity.begin(envelope.activity(), &mut tags);
+                    }
                     ctx.shared.replies.begin_turn();
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         crate::lifecycle_trace::with_actor(trace_id, || {
@@ -515,6 +544,8 @@ pub(super) fn run_actor_receiving<A: Actor>(
                         });
                     }));
                     ctx.shared.replies.end_turn(result.is_err());
+                    #[cfg(feature = "introspection")]
+                    ctx.shared.signal.meta.activity().end();
                     #[cfg(feature = "lifecycle-trace")]
                     if result.is_ok() {
                         crate::lifecycle_trace::intro_section(trace_id, || {
@@ -585,10 +616,17 @@ pub(super) fn run_actor_receiving<A: Actor>(
         );
     }
     if run_hook {
+        #[cfg(feature = "introspection")]
+        ctx.shared.signal.meta.activity().begin(
+            crate::introspection::activity::Begin::Stopped,
+            &mut Default::default(),
+        );
         let stop_result = catch_unwind(AssertUnwindSafe(|| {
             fail_point!("actor.before_stopped");
             crate::lifecycle_trace::with_actor(trace_id, || actor.stopped(&ctx));
         }));
+        #[cfg(feature = "introspection")]
+        ctx.shared.signal.meta.activity().end();
         if stop_result.is_ok() {
             crate::lifecycle_trace::intro_section(trace_id, || {
                 crate::lifecycle_trace::intro(trace_id, "HookEnd", "")

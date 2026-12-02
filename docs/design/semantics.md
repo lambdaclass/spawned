@@ -1042,9 +1042,9 @@ remaining differences of the exit-signal design are listed in
 - Rank 19, propagated deadlines: queued work can expire before dispatch (R4).
 
 - 0.9, introspection ([introspection.md](introspection.md)): section 13
-  holds I1, I3 (tier 0 part), I4, I5, I6, I7, I10 (crash and supervisor
-  reports) and I11 so far; the rest (tier 1, the fenced watchdog kill, the console)
-  join it step by step. L3 and L5 are unchanged (nothing preempts a turn); R4
+  holds I1, I2, I3, I4, I5, I6, I7, I10 (crash and supervisor reports) and
+  I11 so far; the rest (the watchdog, its fenced kill, the console) join it
+  step by step. L3 and L5 are unchanged (nothing preempts a turn); R4
   has one exception (I4): a status request whose caller gave up before
   dispatch is not run.
 
@@ -1054,10 +1054,11 @@ See the [ranked backlog](../../ROADMAP.md#ranked-backlog).
 
 Design: [introspection.md](introspection.md). Tier 0 is implemented (0.9
 step 1): `info()`, labels, crash and supervisor reports, the status turn
-and supervision trees; listings and snapshots (step 2a). The
-`introspection` feature (turn ids, ages, mailbox counters), the watchdog and
-the console are later steps; their guarantees (I2, I8, I9, I12, I13) are
-listed in the design and enter this section with their code. L3, L5, M1, M2, R1 and R3 are unchanged; R4 has one
+and supervision trees; listings and snapshots (step 2a); tier 1, the
+`introspection` feature (turn ids, message types, ages, mailbox counters;
+step 2b). The watchdog, its fenced kill and the console are later steps;
+their guarantees (I8, I9, I12, I13) are listed in the design and enter this
+section with their code. L3, L5, M1, M2, R1 and R3 are unchanged; R4 has one
 exception (I4).
 
 **I1. Out of band.** `info()` (on `ActorRef`, `Context` and `ChildHandle`),
@@ -1071,7 +1072,27 @@ Checked by: [`introspection`][introspection]`::tasks_mode::info_returns_during_a
 (every tasks placement: `Async`, `Blocking`, `Thread`, `async_group`,
 `thread_group`), `::threads_mode::info_returns_during_a_wedged_turn`.
 
-**I3. Lifecycle and death (tier 0 part).** `lifecycle` reads 0.8 state only:
+**I2. Activity reads (`introspection` feature).** `ActorInfo::activity`
+comes from one activity or is `Unavailable(ReadContended)`: its kind, turn
+id, message type, age and poll state are never mixed from two activities
+(a seqlock read of the run loop's activity word, three tries). The same
+open `TurnId` in two reads is the same activity. `message` is the type of
+the open message or `exit_received` turn, or of the last one before an idle
+read, a status turn or a hook. A stamp of 0 (the coarse clock had not
+started) is `Unavailable(ClockNotStarted)`, never an age. Ages come from a
+5 ms process-wide clock and are estimates for display; nothing decides on
+them yet (the watchdog's kill measures its own observation time, I9).
+Without the feature, `activity` and `mailbox` are `Unavailable(Feature)`.
+Checked by: [`introspection_tier1`][introspection_tier1]`::*::activity_names_the_message_and_turn`
+(prefix-named types; tasks `Async`, `Blocking`, `Thread` and threads mode),
+`::*::activity_fields_are_from_one_turn` (a reader racing 40,000 alternating
+turns: every accepted read pairs a turn with its own message),
+[`introspection`][introspection]`::*::info_returns_during_a_wedged_turn`
+(every placement, both builds), and the unit tests of
+`introspection::activity` (a tag ahead of the word is retried, turn ids
+saturate, stamp 0). The Loom model of the slot comes with the fenced kill.
+
+**I3. Lifecycle and death.** `lifecycle` reads 0.8 state only:
 `Dead` from the death point D (the exit request's `dead`, set in D's critical
 section) with the final reason `wait_exit()` returns; `InTurn` while the turn
 phase is in a turn; `Exiting` once a reason is requested or the run loop
@@ -1079,13 +1100,20 @@ left; `Starting` until `started()` returns; otherwise `Idle`. `Dead` is
 final. Its `published` flag is `false` between D and publication (callers are
 answered and sends get `NoProc`, state and payload destructors may still run)
 and `true` exactly when `wait_exit()` is ready. A `ChildHandle` that outlives
-every `ActorRef` still reads the dead instance. The tier 1 counters of I3
-(monotonic turn ids and mailbox counters) come with the `introspection`
-feature.
+every `ActorRef` still reads the dead instance. With the `introspection`
+feature, turn ids and the mailbox counters (`accepted`, `dequeued`,
+`discarded`) never decrease, a failed enqueue (`NoProc`) is not counted,
+`len` (`accepted - dequeued - discarded`, saturating) reads 0 from D, and at
+quiescence after D `accepted == dequeued + discarded`. The counters are
+final once every send call that began before D has returned. Threads mode
+counts the stop's wake-up marker as a mailbox item.
 Checked by: [`introspection`][introspection]`::tasks_mode::lifecycle_walks_starting_idle_in_turn_exiting_dead`
 (every tasks placement; a state destructor held between D and publication),
 `::threads_mode::lifecycle_walks_starting_idle_exiting_dead`,
-`::tasks_mode::child_handle_info_after_every_ref_is_dropped`.
+`::tasks_mode::child_handle_info_after_every_ref_is_dropped`;
+counters: [`introspection_tier1`][introspection_tier1]`::*::mailbox_counts_every_transition`
+(dispatch, stop discard, death drain, a failed enqueue) and the reader of
+`::*::activity_fields_are_from_one_turn` (no counter or turn id decreases).
 `ChildHandle::is_alive()` (OTP `is_process_alive/1`) is `false` from D, not
 from publication.
 Checked by: [`introspection_listing`][introspection_listing]`::tasks_mode::d_to_publication_interval`.
@@ -1225,9 +1253,14 @@ spawn (type, placement, the instance probe) and by explicit calls
 (`set_label`, `monitor` stores its target's id). The crash report runs only
 on the exit path. The `console` tables add one shard write lock (and a
 `ChildHandle` clone) when a start commits and one at publication; without
-the feature they are compiled out.
+the feature they are compiled out. Without the `introspection` feature
+(console on or off), send, dispatch and turn run the code they ran before
+tier 1: the activity slot is a zero-sized value and every tier 1 store is
+compiled out.
 Checked by: the perf gate (`benchmarks/hotpath.py gate`: instructions per
-operation within 3% of the merge base and of the last release).
+operation within 3% of the merge base and of the last release). Tier 1's
+own cost is measured, not gated (`benches/introspection_overhead.rs` and the
+gate's driver built with `--features introspection`; numbers in the design).
 
 [start_contract]: ../../concurrency/tests/start_contract.rs
 [start_trace]: ../../concurrency/tests/start_trace.rs
@@ -1242,6 +1275,7 @@ operation within 3% of the merge base and of the last release).
 [cross_backend]: ../../concurrency/tests/cross_backend.rs
 [introspection]: ../../concurrency/tests/introspection.rs
 [introspection_listing]: ../../concurrency/tests/introspection_listing.rs
+[introspection_tier1]: ../../concurrency/tests/introspection_tier1.rs
 [crash_reports]: ../../concurrency/tests/crash_reports.rs
 [status]: ../../concurrency/tests/status.rs
 [supervision_introspection]: ../../concurrency/tests/supervision_introspection.rs

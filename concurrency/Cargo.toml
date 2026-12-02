@@ -57,8 +57,15 @@ threads = []
 console = []
 # Fixed-cardinality counters and sampled timings; disabled by default.
 metrics = []
-# Managed actor message/turn diagnostics, with per-turn clock and lock costs.
-diagnostics = ["async"]
+# Tier 1 introspection (docs/design/introspection.md): the activity slot
+# (turn id, kind, message type, turn and poll ages), mailbox counters, the
+# coarse clock thread and the process-wide tables (also without `console`).
+# Costs a few relaxed stores per turn and poll and one relaxed `fetch_add`
+# per send; compiled out without it.
+introspection = []
+# Deprecated alias of `introspection` (0.9): `ShutdownReport`'s message type
+# and turn age now come from the activity slot.
+diagnostics = ["introspection", "async"]
 # Record supervisor lifecycle events for TLA+ trace validation
 # (verification/tla/README.md). Test-only; disabled by default.
 lifecycle-trace = ["async"]
@@ -90,6 +97,11 @@ required-features = ["async", "metrics"]
 
 [[bench]]
 name = "metrics_overhead"
+harness = false
+required-features = ["async"]
+
+[[bench]]
+name = "introspection_overhead"
 harness = false
 required-features = ["async"]
 

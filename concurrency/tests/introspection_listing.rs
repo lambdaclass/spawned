@@ -8,7 +8,7 @@
 //! Tests run in parallel in one process and share the tables: each test
 //! checks only the actors it started, plus order and uniqueness of whole
 //! listings.
-#![cfg(feature = "console")]
+#![cfg(any(feature = "console", feature = "introspection"))]
 #![cfg_attr(
     any(spawned_sim, not(feature = "async")),
     allow(unused_imports, dead_code)

@@ -6,7 +6,9 @@ publish = false
 
 [features]
 metrics = ["spawned-concurrency/metrics"]
+# Deprecated alias of `introspection` (0.9).
 diagnostics = ["spawned-concurrency/diagnostics"]
+introspection = ["spawned-concurrency/introspection"]
 
 [dependencies]
 futures = "0.3.1"
