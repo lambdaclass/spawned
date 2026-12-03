@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A skipped `stopped()` is a `warn` once per actor type when the actor
+  overrides it (`#[stopped]` in `#[actor]`, or `const HAS_STOPPED: bool =
+  true` on a hand-written impl): a kill or an untrapped exit signal, such as
+  a supervisor's shutdown of an actor that does not trap exits, no longer
+  skips cleanup silently. The message names the remedies (`trap_exit` in
+  `started()`, or `Drop`). Other skips stay at `debug`; no behaviour changes.
 - `#[actor]` expands with absolute paths to `Actor`, `Handler` and
   `Context` (the runtime inferred from its methods), so a module no longer
   imports them just for the macro; examples drop the now-unused imports
