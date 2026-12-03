@@ -311,7 +311,10 @@ mod tasks_mode {
             if stamped {
                 return;
             }
-            assert!(Instant::now() < until, "the introspection clock never started");
+            assert!(
+                Instant::now() < until,
+                "the introspection clock never started"
+            );
             std::thread::sleep(Duration::from_millis(1));
         }
     }
