@@ -7,7 +7,7 @@ use spawned_concurrency::{actor, Exit, ExitReason};
 #[cfg(feature = "async")]
 mod asynchronous {
     use super::*;
-    use spawned_concurrency::tasks::{Actor, ActorStart, Context};
+    use spawned_concurrency::tasks::{ActorStart, Context};
     struct Observer {
         seen: Option<tokio::sync::oneshot::Sender<Exit>>,
     }
@@ -31,6 +31,18 @@ mod asynchronous {
             panic!("linked startup failure");
         }
     }
+    struct Cleans;
+    #[actor]
+    impl Cleans {
+        #[stopped]
+        async fn cleanup(&mut self, _: &Context<Self>) {}
+    }
+    /// `#[stopped]` sets `HAS_STOPPED`, which makes a skipped hook a warning.
+    #[test]
+    fn stopped_hook_sets_has_stopped() {
+        const { assert!(<Cleans as spawned_concurrency::tasks::Actor>::HAS_STOPPED) };
+        const { assert!(!<Observer as spawned_concurrency::tasks::Actor>::HAS_STOPPED) };
+    }
     #[test]
     fn macro_receives_linked_exit() {
         spawned_rt::tasks::sim_test(|_| async {
@@ -51,7 +63,7 @@ mod asynchronous {
 }
 mod synchronous {
     use super::*;
-    use spawned_concurrency::threads::{Actor, ActorStart, Context, Handler, Init};
+    use spawned_concurrency::threads::{ActorStart, Context, Handler, Init};
     struct Observer {
         seen: std::sync::mpsc::Sender<Exit>,
     }

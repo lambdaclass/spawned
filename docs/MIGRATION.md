@@ -13,6 +13,13 @@ account for when upgrading.
   0.8.0 they only enabled `async`; drop them from your `features` list (use
   `async`, the default, if you need it explicitly). The research experiments
   were removed (last at `bf59ace0`).
+- `#[actor]` names `Actor`, `Handler` and `Context` by path
+  (`spawned_concurrency::tasks::...` for `async fn` methods, `threads` for
+  plain `fn`), so a module needs only the names its own code uses. Imports
+  of `Actor` and `Handler` kept only for the macro become unused; remove
+  them (a crate with `-D warnings` fails on them). An `#[actor]` block with
+  no handler or hook to infer the mode from still resolves the bare names
+  through your imports.
 - The `diagnostics` feature is a deprecated alias of the new
   `introspection` feature (tier 1 introspection; it will be removed in
   0.10): replace `features = ["diagnostics"]` with
@@ -97,11 +104,21 @@ Behaviour changes to check at call sites:
   `Init::ignore()` see `StartError::Ignored`; a caller that propagates it
   with `?` treats an opt-out as an error. Match `Err(e) if e.is_ignored()`,
   or use `StartOutcome::from_result`, where an ignore is expected.
+- **A supervised `ignore` is OTP's `ignore`, not a failed start.** A
+  supervised child whose `started()` returns `Init::ignore()` no longer fails
+  `start()` (`FailedToStartChild`) or counts as a failed restart: the spec
+  stays as `ChildState::Ignored` with no generation, OneForOne never restarts
+  it, a OneForAll/RestForOne round covering it starts it again, and a
+  Temporary one is removed. A factory may also return
+  `Ok(ChildStart::Ignore)`; existing factories returning `Ok(actor)` compile
+  unchanged (`From<A> for ChildStart<A>`). Code that matched `ChildState`
+  exhaustively already needed a wildcard (`#[non_exhaustive]`); code that
+  waited on an ignoring child (`wait_ready`) now gets
+  `ChildUnavailable(ChildState::Ignored)` at once.
 - **Not in this release** (still 0.8 behaviour): scope ownership of linked
   children (S8: a linked child of a managed parent is admitted to the
-  parent's group but not owned by its scope), `ChildStart::Ignore` and
-  `ChildState::Ignored` for supervisors (a supervised child's
-  `Init::ignore()` is a failed start), `ChildSpec::options`.
+  parent's group but not owned by its scope), `ChildSpec::options`,
+  `ChildStartError`.
 
 - `ExitReason::Shutdown` carries an optional payload, OTP's
   `{shutdown, Term}`: it is now `Shutdown(Option<Arc<str>>)`. Every policy

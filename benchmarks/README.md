@@ -46,7 +46,9 @@ python3 -m unittest discover -s benchmarks -p test_runner.py
 
 `hotpath.py` compares a revision against its base on one shared driver
 (`hotpath/driver.rs`: async burst, `request()` sequential and concurrent,
-`send` with one and two producers, and the threads-mode equivalents):
+`send` with one and two producers, the threads-mode equivalents, and three
+Ethrex-shaped cases with no chain data: variable-size fan-in to one actor,
+slot leases from a peer-table actor, and reads behind writes):
 
 ```sh
 python3 benchmarks/hotpath.py gate                       # instruction counts (callgrind), CI
