@@ -13,6 +13,12 @@ account for when upgrading.
   0.8.0 they only enabled `async`; drop them from your `features` list (use
   `async`, the default, if you need it explicitly). The research experiments
   were removed (last at `bf59ace0`).
+- The `diagnostics` feature is a deprecated alias of the new
+  `introspection` feature (tier 1 introspection; it will be removed in
+  0.10): replace `features = ["diagnostics"]` with
+  `features = ["introspection"]`. `ShutdownReport::unfinished_actor_details`
+  keeps `message_type` and `turn_age`; the age now has the coarse clock's
+  5 ms resolution, and a status turn reports no message type.
 
 #### Unified start: API call-site table
 
@@ -132,6 +138,15 @@ Behaviour changes to check at call sites:
   `rt-multi-thread`, `sync`, `time`, `signal`, `macros`) instead of `full`.
   If your crate used Tokio's `fs`, `net`, `process` or `io-util` only through
   spawned's dependency, enable them on your own `tokio` dependency.
+
+- `ChildHandle::is_alive()` turns `false` at the actor's death point (its
+  callers answered, sends `NoProc`), not at publication. Code that waits for
+  `wait_exit()` is unaffected; code that polled `is_alive()` to know that
+  destructors had finished should wait on `wait_exit_async()` /
+  `wait_exit_blocking()` (or `exit_reason().is_some()`) instead.
+- The new `console` feature is in `default`. A crate that sets
+  `default-features = false` and wants `introspection::processes()` /
+  `snapshot()` adds `features = ["console"]`.
 
 ## 0.8.0
 

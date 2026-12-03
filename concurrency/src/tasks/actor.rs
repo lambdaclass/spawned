@@ -352,6 +352,7 @@ fn test_context<A: Actor>(
         crate::introspection::Meta::new(
             std::any::type_name::<A>(),
             crate::introspection::Host::Async,
+            tx.activity(),
         ),
     );
     let ctx = Context {

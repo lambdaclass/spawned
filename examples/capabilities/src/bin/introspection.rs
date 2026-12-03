@@ -1,7 +1,8 @@
 //! Introspection (0.9): which actor is stuck, on what, and what is it linked
 //! to? `info()` answers out of band, even while a handler is wedged;
 //! `get_state`/`get_status` read state in a turn of their own; a supervisor
-//! lists and expands its tree. Both modes.
+//! lists and expands its tree. Both modes. With `--features introspection`
+//! it also prints the wedged turn's message, age and poll state.
 use spawned_concurrency::{
     actor,
     introspection::{Inspect, Lifecycle, StateView},
@@ -100,6 +101,25 @@ async fn main() {
         info.lifecycle
     );
     assert_eq!(info.lifecycle, Lifecycle::InTurn);
+    // Tier 1 (`--features introspection`): on what, for how long, with how
+    // much queued. Without the feature these read `Unavailable(Feature)`.
+    #[cfg(feature = "introspection")]
+    {
+        let activity = info.activity.value().expect("one consistent read");
+        println!(
+            "  {:?} turn {} handling {:?} for {:?}, poll {:?}; mailbox {:?}",
+            activity.kind,
+            activity.turn.0,
+            activity.message,
+            activity.age,
+            activity.poll,
+            info.mailbox
+        );
+        assert_eq!(activity.message, Some(std::any::type_name::<Wedge>()));
+        let snapshot = spawned_concurrency::introspection::snapshot();
+        let longest = snapshot.top(spawned_concurrency::introspection::Rank::TurnAge, 1);
+        println!("  longest open turn: actor {}", longest[0].id);
+    }
     let late = conn
         .with_request_timeout(Duration::from_millis(50))
         .get_state(|c| c.received)

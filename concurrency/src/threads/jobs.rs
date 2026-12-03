@@ -43,6 +43,11 @@ where
     A: Actor + Handler<M>,
     M: Message,
 {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        std::any::type_name::<M>()
+    }
+
     fn handle(self: Box<Self>, actor: &mut A, ctx: &Context<A>) {
         let EmitEnvelope { msg, credit } = *self;
         let fenced = credit.0.fenced(ctx.id(), "emit");
@@ -72,6 +77,11 @@ where
     M: Message,
     T: Send + 'static,
 {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        std::any::type_name::<M>()
+    }
+
     fn handle(self: Box<Self>, actor: &mut A, ctx: &Context<A>) {
         let TerminalEnvelope { job, done, outcome } = *self;
         let kind = if matches!(outcome, Err(JobError::DeadlineExceeded)) {

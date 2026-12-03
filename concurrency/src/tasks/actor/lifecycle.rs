@@ -171,7 +171,7 @@ impl<A: Actor> ActorRef<A> {
             linked_reason.clone(),
             cancellation_token.clone(),
             cell.clone(),
-            crate::introspection::Meta::new(std::any::type_name::<A>(), host),
+            crate::introspection::Meta::new(std::any::type_name::<A>(), host, tx.activity()),
         );
         let (cleaned_tx, cleaned_rx) = watch::channel(false);
         // A supervised child's `ChildSpec` may override the actor's bounds;
@@ -383,7 +383,8 @@ impl<A: Actor> ActorRef<A> {
         .with_jobs(actor_ref.shared.jobs.clone())
         .with_startup(cell, link_parent)
         .with_name(committed.name.take())
-        .with_report(actor_ref.shared.signal.clone());
+        .with_report(actor_ref.shared.signal.clone())
+        .with_listing(&child_handle);
         let startup = crate::actor_cleanup::ActorStartup::new(
             (actor, ctx, rx, cancellation_token),
             cleanup,
@@ -531,8 +532,19 @@ pub(super) type TurnFuture<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 pub(super) fn poll_caught(
     turn: &mut TurnFuture<'_>,
     cx: &mut std::task::Context<'_>,
+    activity: crate::introspection::ActivityRef<'_>,
 ) -> Result<std::task::Poll<()>, Panic> {
-    std::panic::catch_unwind(AssertUnwindSafe(|| turn.as_mut().poll(cx)))
+    // Tier 1: one relaxed store before and after each poll.
+    #[cfg(feature = "introspection")]
+    let began = activity.map(|activity| (activity, activity.poll_begin()));
+    #[cfg(not(feature = "introspection"))]
+    let _ = activity;
+    let result = std::panic::catch_unwind(AssertUnwindSafe(|| turn.as_mut().poll(cx)));
+    #[cfg(feature = "introspection")]
+    if let Some((activity, began)) = began {
+        activity.poll_end(began);
+    }
+    result
 }
 
 /// Drop a turn that panicked; a panic of its destructor is disposed of.
@@ -558,7 +570,7 @@ impl<A: Actor, C: Fn()> Future for DeathFirst<'_, A, C> {
             return std::task::Poll::Pending;
         }
         let inner = this.inner.as_mut().expect("polled after completion");
-        match poll_caught(inner, cx) {
+        match poll_caught(inner, cx, this.cleanup.activity_ref()) {
             Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
             Ok(std::task::Poll::Ready(())) => {
                 this.inner = None;
@@ -684,6 +696,10 @@ async fn message_loop<A: Actor, C: Fn()>(
     trace_id: u64,
     continuation: Option<Box<dyn Envelope<A> + Send>>,
 ) {
+    // Tier 1: the activity slot and this run loop's message-type cache.
+    let activity = ctx.shared.signal.meta.activity_ref();
+    #[cfg(feature = "introspection")]
+    let mut tags = crate::introspection::activity::TagCache::default();
     // One cancellation future for the whole loop: polled only when the
     // mailbox has nothing, so a busy actor registers no waiter per message.
     let mut cancelled = pin!(cancellation_token.cancelled());
@@ -701,11 +717,6 @@ async fn message_loop<A: Actor, C: Fn()>(
             // Simulator turn budget (rank 8b); compiled only under the cfg.
             #[cfg(spawned_sim)]
             let _sim_turn = rt::sim::turn(std::any::type_name::<A>(), envelope.message_type());
-            #[cfg(feature = "diagnostics")]
-            let _turn = ctx
-                .shared
-                .managed()
-                .map(|scope| scope.begin_turn(envelope.message_type()));
             #[cfg(feature = "metrics")]
             let mut envelope = envelope;
 
@@ -713,6 +724,10 @@ async fn message_loop<A: Actor, C: Fn()>(
             let observation = envelope
                 .observation()
                 .map(|observation| observation.begin());
+            #[cfg(feature = "introspection")]
+            if let Some(activity) = activity {
+                activity.begin(envelope.activity(), &mut tags);
+            }
             ctx.shared.replies.begin_turn();
             // The handler's future is built inside the guarded future: a
             // manual `Handler` may panic before it returns one, and that
@@ -735,7 +750,11 @@ async fn message_loop<A: Actor, C: Fn()>(
                     // a turn that stays pending is guarded by
                     // `DeathFirst` against the runtime dropping it.
                     let first = future::poll_fn(|cx| {
-                        std::task::Poll::Ready(poll_caught(turn.as_mut().expect("polled once"), cx))
+                        std::task::Poll::Ready(poll_caught(
+                            turn.as_mut().expect("polled once"),
+                            cx,
+                            activity,
+                        ))
                     })
                     .await;
                     match first {
@@ -756,14 +775,16 @@ async fn message_loop<A: Actor, C: Fn()>(
                 Err(panic) => Err(panic),
             };
             ctx.shared.replies.end_turn(result.is_err());
+            #[cfg(feature = "introspection")]
+            if let Some(activity) = activity {
+                activity.end();
+            }
             #[cfg(feature = "lifecycle-trace")]
             if result.is_ok() {
                 crate::lifecycle_trace::intro_section(trace_id, || {
                     crate::lifecycle_trace::intro(trace_id, "End", turn_kind)
                 });
             }
-            #[cfg(feature = "diagnostics")]
-            drop(_turn);
             #[cfg(feature = "metrics")]
             if let Some(observation) = observation {
                 observation.finish(result.is_err());
@@ -812,6 +833,12 @@ async fn message_loop<A: Actor, C: Fn()>(
                         let result = cancellation_token.after_receive(received, |item| {
                             rx.hold_for_shutdown(item);
                         });
+                        #[cfg(feature = "introspection")]
+                        if let (std::task::Poll::Ready(Some(_)), Some(activity)) =
+                            (&result, activity)
+                        {
+                            activity.dequeued();
+                        }
                         #[cfg(feature = "lifecycle-trace")]
                         if let std::task::Poll::Ready(Some(envelope)) = &result {
                             crate::lifecycle_trace::life_emit(trace_id, || {
@@ -887,6 +914,13 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
         (crate::start::Returned::Ready, None)
     } else {
         let mut init: Option<start::Init<A>> = None;
+        #[cfg(feature = "introspection")]
+        let activity = ctx.shared.signal.meta.activity();
+        #[cfg(feature = "introspection")]
+        activity.begin(
+            crate::introspection::activity::Begin::Started,
+            &mut Default::default(),
+        );
         let start_result = AssertUnwindSafe(async {
             fail_point!("actor.before_started", async);
             let started = actor.started(&ctx);
@@ -907,6 +941,8 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
         })
         .catch_unwind()
         .await;
+        #[cfg(feature = "introspection")]
+        activity.end();
         match start_result {
             Err(panic) => {
                 let msg = panic_message(&*panic);
@@ -1060,6 +1096,13 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
     if !run_hook {
         return;
     }
+    #[cfg(feature = "introspection")]
+    let activity = ctx.shared.signal.meta.activity();
+    #[cfg(feature = "introspection")]
+    activity.begin(
+        crate::introspection::activity::Begin::Stopped,
+        &mut Default::default(),
+    );
     let stop_result = AssertUnwindSafe(async {
         fail_point!("actor.before_stopped", async);
         DeathFirst::new(
@@ -1073,6 +1116,8 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
     })
     .catch_unwind()
     .await;
+    #[cfg(feature = "introspection")]
+    activity.end();
     if stop_result.is_ok() {
         crate::lifecycle_trace::intro_section(trace_id, || {
             crate::lifecycle_trace::intro(trace_id, "HookEnd", "")
