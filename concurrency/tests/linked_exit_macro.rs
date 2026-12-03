@@ -40,8 +40,8 @@ mod asynchronous {
     /// `#[stopped]` sets `HAS_STOPPED`, which makes a skipped hook a warning.
     #[test]
     fn stopped_hook_sets_has_stopped() {
-        const { assert!(<Cleans as Actor>::HAS_STOPPED) };
-        const { assert!(!<Observer as Actor>::HAS_STOPPED) };
+        const { assert!(<Cleans as spawned_concurrency::tasks::Actor>::HAS_STOPPED) };
+        const { assert!(!<Observer as spawned_concurrency::tasks::Actor>::HAS_STOPPED) };
     }
     #[test]
     fn macro_receives_linked_exit() {
