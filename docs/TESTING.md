@@ -2394,7 +2394,14 @@ regression on the hot path is a release blocker. Two checks share one driver,
 before the first reply is awaited), sequential and 16-task `request()`, a
 foreign thread blocking on each `request()`, `send` from one and two
 producers, and the threads-mode burst (four requesters), sequential requests
-and sends. `benchmarks/hotpath.py` copies the driver into both trees, so the
+and sends. Three Ethrex-shaped cases need no chain data: `ethrex_fanin` (eight
+connection-like producers sending frames from 64 B to 16 KiB to one actor
+whose queue runs deep), `ethrex_lease` (sixteen callers taking and returning
+eight request slots from a peer-table actor, retrying when none is free) and
+`ethrex_reads` (requests waiting behind a writer's sends); the single-thread
+`async_ct_ethrex_*` variants are in the gate. They are the per-PR tier of the
+Ethrex workloads (ROADMAP priority 6); Ethrex nodes and chain data stay in
+`benchmarks/qualification`. `benchmarks/hotpath.py` copies the driver into both trees, so the
 base and the head run the same workload; it uses only APIs that are stable
 across releases (`#[actor]` handlers, `request()`, `send()`).
 
