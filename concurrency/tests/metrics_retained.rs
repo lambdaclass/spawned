@@ -91,18 +91,29 @@ fn settles_to(baseline: &[u64], what: &str) {
 /// The retained-structure gauges (the first `RETAINED` of `GAUGES`).
 const RETAINED: usize = 12;
 
-/// Every retained-structure gauge rose during the round.
+/// The retained-structure gauges the round must be seen to raise.
+fn exercised(i: usize) -> bool {
+    // Visited and removed quickly; seen through its entries.
+    i < RETAINED && GAUGES[i].0 != "deadline_service_actors"
+}
+
+/// Every retained-structure gauge rose during the rounds.
 fn assert_exercised(before: &[u64], peak: &[u64]) {
-    for (i, (name, _)) in GAUGES.iter().enumerate().take(RETAINED) {
-        if *name == "deadline_service_actors" {
-            continue; // visited and removed quickly; seen through its entries
+    for (i, (name, _)) in GAUGES.iter().enumerate() {
+        if exercised(i) {
+            assert!(
+                peak[i] > before[i],
+                "{name} never rose during {ROUNDS} rounds: the churn does not exercise it"
+            );
         }
-        assert!(
-            peak[i] > before[i],
-            "{name} never rose during the round: the churn does not exercise it"
-        );
     }
 }
+
+/// Rounds the peak watcher may take to see every gauge rise. It samples
+/// every 200 µs, but on a loaded runner a sleeping thread can be descheduled
+/// for longer than a structure lives (a job returning a constant, a reply
+/// token answered at once), so one round can miss a gauge that did rise.
+const ROUNDS: usize = 5;
 
 struct Ask;
 impl Message for Ask {
@@ -412,24 +423,31 @@ fn runtime() -> tokio::runtime::Runtime {
 fn churn_returns_to_baseline(what: &str, mut round: impl FnMut(usize)) {
     round(0);
     let baseline = quiet();
-    // Sample the peak from a watcher while the round runs.
+    // Sample the peak from a watcher while rounds run, until every gauge
+    // was seen to rise (at most `ROUNDS` rounds; see there).
     let peak = Mutex::new(vec![0u64; GAUGES.len()]);
-    let done = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                let now = read();
-                let mut peak = peak.lock().unwrap();
-                for (p, n) in peak.iter_mut().zip(now) {
-                    *p = (*p).max(n);
+    for r in 1..=ROUNDS {
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let now = read();
+                    let mut peak = peak.lock().unwrap();
+                    for (p, n) in peak.iter_mut().zip(now) {
+                        *p = (*p).max(n);
+                    }
+                    drop(peak);
+                    std::thread::sleep(Duration::from_micros(200));
                 }
-                drop(peak);
-                std::thread::sleep(Duration::from_micros(200));
-            }
+            });
+            round(r);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        round(1);
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-    });
+        let peak = peak.lock().unwrap();
+        if (0..GAUGES.len()).all(|i| !exercised(i) || peak[i] > baseline[i]) {
+            break;
+        }
+    }
     let peak = peak.into_inner().unwrap();
     assert_exercised(&baseline, &peak);
     settles_to(&baseline, what);
