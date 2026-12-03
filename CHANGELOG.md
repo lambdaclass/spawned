@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `#[actor]` expands with absolute paths to `Actor`, `Handler` and
+  `Context` (the runtime inferred from its methods), so a module no longer
+  imports them just for the macro; examples drop the now-unused imports
+  (docs/MIGRATION.md, 0.8 to 0.9).
 - Introspection step 2b, tier 1 (`introspection` Cargo feature, off by
   default): `ActorInfo::activity` (kind, per-actor turn id, the message
   type, the activity's age, and for tasks-mode actors whether the turn is
