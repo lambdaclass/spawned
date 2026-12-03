@@ -23,6 +23,34 @@ impl Message for Quit {
     type Result = ();
 }
 
+// Ethrex-shaped workloads (ROADMAP priority 6): the actor traffic a Spawned
+// change can affect, without chain data. Shapes, not a model of Ethrex.
+
+/// An inbound devp2p-like frame: payload sizes vary, as in RLPx.
+pub struct Frame(pub Vec<u8>);
+impl Message for Frame {
+    type Result = ();
+}
+/// Ask a `PeerTable`-like actor for a request slot on some peer.
+pub struct Acquire;
+impl Message for Acquire {
+    type Result = Option<u32>;
+}
+/// Return a slot taken with `Acquire`.
+pub struct Release(pub u32);
+impl Message for Release {
+    type Result = ();
+}
+
+/// Frame sizes, cycled: from a ping to a large body, deterministic so the
+/// instruction count repeats run to run.
+const FRAME_SIZES: [usize; 8] = [64, 128, 512, 64, 4096, 256, 16384, 1024];
+/// Peers and request slots per peer in the lease benchmark; fewer slots
+/// than callers, so callers find none free and retry.
+const PEERS: usize = 4;
+const SLOTS_PER_PEER: u32 = 2;
+const LEASE_CALLERS: u64 = 16;
+
 mod a {
     use super::*;
     use spawned_concurrency::tasks::{Actor, Context, Handler};
@@ -41,6 +69,53 @@ mod a {
         #[request_handler]
         async fn quit(&mut self, _msg: Quit, ctx: &Context<Self>) {
             ctx.stop();
+        }
+    }
+
+    /// One connection's actor: cheap per-frame work, so the measurement is
+    /// the queue and dispatch path plus the payload's allocation and drop.
+    pub struct Conn(pub u64);
+    #[actor]
+    impl Conn {
+        #[send_handler]
+        async fn frame(&mut self, msg: Frame, _ctx: &Context<Self>) {
+            let b = &msg.0;
+            self.0 = self.0.wrapping_add(b.len() as u64 + b[b.len() - 1] as u64);
+        }
+        #[request_handler]
+        async fn q(&mut self, msg: Q, _ctx: &Context<Self>) -> u64 {
+            self.0.wrapping_add(msg.0)
+        }
+    }
+
+    /// A peer table handing out request slots (Ethrex's lease pattern before
+    /// deferred replies: a caller with no free slot retries).
+    pub struct PeerTable {
+        pub free: Vec<u32>,
+        pub next: usize,
+    }
+    #[actor]
+    impl PeerTable {
+        #[request_handler]
+        async fn acquire(&mut self, _msg: Acquire, _ctx: &Context<Self>) -> Option<u32> {
+            let n = self.free.len();
+            for k in 0..n {
+                let peer = (self.next + k) % n;
+                if self.free[peer] > 0 {
+                    self.free[peer] -= 1;
+                    self.next = (peer + 1) % n;
+                    return Some(peer as u32);
+                }
+            }
+            None
+        }
+        #[send_handler]
+        async fn release(&mut self, msg: Release, _ctx: &Context<Self>) {
+            self.free[msg.0 as usize] += 1;
+        }
+        #[request_handler]
+        async fn q(&mut self, msg: Q, _ctx: &Context<Self>) -> u64 {
+            msg.0
         }
     }
 }
@@ -82,6 +157,17 @@ const BENCHMARKS: &[(&str, bool)] = &[
     ("async_ct_send_p2", true),
     // One actor's whole life per op: spawn, one request, a stop.
     ("async_ct_spawn", true),
+    // Ethrex shapes. fanin: 8 connection-like producers send variable-size
+    // frames to one actor, 256 each before yielding, so its queue runs deep
+    // (op = one frame). lease: 16 callers take and return slots from a
+    // peer-table actor with 8 slots, retrying when none is free (op = one
+    // successful lease). reads: one reader's requests interleaved with 16
+    // writes each from a writer, the read waiting behind them (op = one
+    // read).
+    ("async_ct_ethrex_fanin", true),
+    ("async_ct_ethrex_lease", true),
+    ("async_ct_ethrex_reads", true),
+    ("async_ethrex_fanin", false),
     ("threads_spawn", false),
     ("threads_request_seq", true),
     ("threads_burst4", false),
@@ -152,6 +238,9 @@ fn run_async(name: &str, n: u64) -> Duration {
             }
             start.elapsed()
         });
+    }
+    if let Some(shape) = name.strip_prefix("async_ethrex_") {
+        return run_ethrex(&rt, shape, n);
     }
     let actor = rt.block_on(async { spawn_actor!(a::Sink(0)) });
     let fence = |actor: &spawned_concurrency::tasks::ActorRef<a::Sink>| {
@@ -241,6 +330,112 @@ fn run_async(name: &str, n: u64) -> Duration {
         _ => panic!("unknown benchmark {name}"),
     }
     start.elapsed()
+}
+
+/// The Ethrex-shaped async benchmarks (see `BENCHMARKS`).
+fn run_ethrex(rt: &tokio::runtime::Runtime, shape: &str, n: u64) -> Duration {
+    use spawned_concurrency::tasks::ActorStart;
+    match shape {
+        "fanin" => {
+            const PRODUCERS: u64 = 8;
+            let actor = rt.block_on(async { spawn_actor!(a::Conn(0)) });
+            let run = |count: u64| {
+                rt.block_on(async {
+                    let joins: Vec<_> = (0..PRODUCERS)
+                        .map(|p| {
+                            let actor = actor.clone();
+                            tokio::spawn(async move {
+                                for i in 0..count / PRODUCERS {
+                                    let size = FRAME_SIZES[((i + p) % 8) as usize];
+                                    actor.send(Frame(vec![i as u8; size])).unwrap();
+                                    if i % 256 == 255 {
+                                        tokio::task::yield_now().await;
+                                    }
+                                }
+                            })
+                        })
+                        .collect();
+                    for j in joins {
+                        j.await.unwrap();
+                    }
+                    // FIFO per sender: every frame above is handled first.
+                    std::hint::black_box(actor.request(Q(0)).await.unwrap());
+                })
+            };
+            run(WARMUP * PRODUCERS);
+            let start = Instant::now();
+            run(n);
+            start.elapsed()
+        }
+        "lease" => {
+            let table = rt.block_on(async {
+                spawn_actor!(a::PeerTable {
+                    free: vec![SLOTS_PER_PEER; PEERS],
+                    next: 0,
+                })
+            });
+            let run = |count: u64| {
+                rt.block_on(async {
+                    let joins: Vec<_> = (0..LEASE_CALLERS)
+                        .map(|_| {
+                            let table = table.clone();
+                            tokio::spawn(async move {
+                                let mut leased = 0;
+                                while leased < count / LEASE_CALLERS {
+                                    match table.request(Acquire).await.unwrap() {
+                                        Some(peer) => {
+                                            // The request to the peer.
+                                            tokio::task::yield_now().await;
+                                            table.send(Release(peer)).unwrap();
+                                            leased += 1;
+                                        }
+                                        None => tokio::task::yield_now().await,
+                                    }
+                                }
+                            })
+                        })
+                        .collect();
+                    for j in joins {
+                        j.await.unwrap();
+                    }
+                    std::hint::black_box(table.request(Q(0)).await.unwrap());
+                })
+            };
+            run(WARMUP * LEASE_CALLERS);
+            let start = Instant::now();
+            run(n);
+            start.elapsed()
+        }
+        "reads" => {
+            const WRITES_PER_READ: u64 = 16;
+            let actor = rt.block_on(async { spawn_actor!(a::Sink(0)) });
+            let run = |count: u64| {
+                rt.block_on(async {
+                    let writer = {
+                        let actor = actor.clone();
+                        tokio::spawn(async move {
+                            for i in 0..count {
+                                for w in 0..WRITES_PER_READ {
+                                    actor.send(Hit(i + w)).unwrap();
+                                }
+                                tokio::task::yield_now().await;
+                            }
+                        })
+                    };
+                    for i in 0..count {
+                        std::hint::black_box(actor.request(Q(i)).await.unwrap());
+                    }
+                    writer.await.unwrap();
+                    std::hint::black_box(actor.request(Q(0)).await.unwrap());
+                })
+            };
+            run(WARMUP);
+            let start = Instant::now();
+            run(n);
+            start.elapsed()
+        }
+        _ => panic!("unknown benchmark async_ethrex_{shape}"),
+    }
 }
 
 fn run_threads(name: &str, n: u64) -> Duration {
