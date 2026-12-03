@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A skipped `stopped()` is a `warn` once per actor type when the actor
+  overrides it (`#[stopped]` in `#[actor]`, or `const HAS_STOPPED: bool =
+  true` on a hand-written impl): a kill or an untrapped exit signal, such as
+  a supervisor's shutdown of an actor that does not trap exits, no longer
+  skips cleanup silently. The message names the remedies (`trap_exit` in
+  `started()`, or `Drop`). Other skips stay at `debug`; no behaviour changes.
 - `#[actor]` expands with absolute paths to `Actor`, `Handler` and
   `Context` (the runtime inferred from its methods), so a module no longer
   imports them just for the macro; examples drop the now-unused imports
@@ -71,6 +77,25 @@
   `blocking_genserver`, `busy_genserver_warning` and `exit_reason` are
   binaries of `spawned-capability-examples`. examples/README.md has the
   new commands.
+- Supervised `ignore` with OTP semantics (unified start, section 9): a
+  child whose `started()` returns `Init::ignore()`, or whose factory returns
+  the new `Ok(ChildStart::Ignore)` (`From<A> for ChildStart<A>` keeps
+  `Ok(actor)` factories compiling), is no longer a failed start. The spec
+  stays with no generation (`ChildState::Ignored`, OTP's `undefined` pid):
+  the ignore completes the child's first start, OneForOne never restarts it,
+  a OneForAll/RestForOne round that covers it starts it again with the
+  cohort (a replacement that ignores completes the round's readiness
+  barrier), an ignored Temporary child is removed, a replacement that
+  ignores keeps its restart grant (V5), `wait_ready()`/`current()` answer
+  `ChildUnavailable(Ignored)` at once and shutdown finishes it at once. It
+  is observed only once the instance's owned cleanup joined (until then the
+  slot is `Stopping`; an owned cleanup past `shutdown_timeout` gets #315's
+  kill first and is stuck only after a second interval, V3).
+  `Supervision.tla` and `Cohorts.tla`
+  gain the `Ignored` state (`Ignore`, `IgnoredNotRestarted`,
+  `RoundCoversRange`; inductive invariants updated), traces gain an
+  `Ignore(c, g)` event, with negative controls `IgnoreRetried` and
+  `IgnoreSkippedInCohort` and planted bugs 41-42.
 - CI: AI review runs Codex, Claude and Grok automatically; Kimi, DeepSeek and
   Gemini only on demand (`/review`, `/kimi`, `/deepseek`, `/gemini`).
 - Remove the settled backend experiments: the `benchmarks/experiments` crate

@@ -478,6 +478,7 @@ mod managed {
             ChildState::Stopping => "stopping",
             ChildState::Stopped => "stopped",
             ChildState::Failed => "failed",
+            ChildState::Ignored => "ignored",
         }
     }
 
