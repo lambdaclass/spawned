@@ -75,6 +75,10 @@ pub(crate) struct ActorCleanup<C: Fn()> {
     /// drop: if it is abnormal, it is reported once every obligation is
     /// answered (a subscriber is user code).
     own_reason: bool,
+    /// The instance's entry in the process-wide actor table (`console`),
+    /// removed at publication.
+    #[cfg(any(feature = "console", feature = "introspection"))]
+    listed: Option<crate::introspection::table::Listed>,
 }
 impl<C: Fn()> ActorCleanup<C> {
     pub(crate) fn new(
@@ -104,6 +108,8 @@ impl<C: Fn()> ActorCleanup<C> {
             name: None,
             report: None,
             own_reason: false,
+            #[cfg(any(feature = "console", feature = "introspection"))]
+            listed: None,
         }
     }
     /// The instance's startup cell and its start edge's parent.
@@ -123,6 +129,21 @@ impl<C: Fn()> ActorCleanup<C> {
     /// Emit the `spawned::crash` report for this instance (introspection).
     pub(crate) fn with_report(mut self, signal: std::sync::Arc<crate::link::SignalTarget>) -> Self {
         self.report = Some(signal);
+        self
+    }
+    /// List the instance in the process-wide actor table until publication
+    /// (`console` feature; a no-op without it). Called once its start has
+    /// committed: one shard write lock now and one at publication, nothing
+    /// on send, dispatch or a turn.
+    #[cfg_attr(
+        not(any(feature = "console", feature = "introspection")),
+        allow(unused_mut)
+    )]
+    pub(crate) fn with_listing(mut self, _handle: &crate::ChildHandle) -> Self {
+        #[cfg(any(feature = "console", feature = "introspection"))]
+        {
+            self.listed = Some(crate::introspection::table::insert(_handle));
+        }
         self
     }
     /// Seal `replies` with the final reason at D, inside the exit-table
@@ -186,6 +207,12 @@ impl<C: Fn()> ActorCleanup<C> {
         if let Some(replies) = &self.replies {
             replies.fence();
         }
+        // Tier 1: the activity word is DEAD from here (no activity begins
+        // after D; a runtime drop's open activity ends here).
+        #[cfg(feature = "introspection")]
+        if let Some(signal) = &self.report {
+            signal.meta.activity().die();
+        }
         let id = self.id.raw();
         let mut skipped = false;
         let mut own_reason = false;
@@ -232,6 +259,19 @@ impl<C: Fn()> ActorCleanup<C> {
             replies.close();
         }
         reason
+    }
+
+    /// The instance's tier 1 slot, for the run loop's poll stamps.
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
+    pub(crate) fn activity_ref(&self) -> crate::introspection::ActivityRef<'_> {
+        #[cfg(feature = "introspection")]
+        {
+            self.report.as_deref().map(|signal| signal.meta.activity())
+        }
+        #[cfg(not(feature = "introspection"))]
+        {
+            std::marker::PhantomData
+        }
     }
 
     /// The owner's registry (none for an actor without replies).
@@ -373,6 +413,10 @@ impl<C: Fn()> Drop for ActorCleanup<C> {
                 edge.deliver();
             }
         });
+        // Unlisted just before publication: once `wait_exit()` is ready,
+        // `introspection::info(id)` is `None` (OTP: `undefined`).
+        #[cfg(any(feature = "console", feature = "introspection"))]
+        drop(self.listed.take());
         self.completion.send_replace(Some(reason.clone()));
         // Answers become available only now that wait_exit is published.
         if let Some((cell, _)) = &self.startup {

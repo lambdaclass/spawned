@@ -1048,7 +1048,9 @@ pub enum ActorError {
 Wraps tokio primitives. Under `--cfg spawned_sim` every timer and task here
 runs on the deterministic simulator (virtual time), so code that uses these
 instead of `tokio::time` / `tokio::spawn` directly is testable with
-`#[sim_test]` ([docs/TESTING.md](TESTING.md)):
+`#[spawned_concurrency::sim_test]` (`cargo sim-test` in this repository;
+`#[sim_test(sim_only)]` for a test that exists only under the simulator; see
+[docs/TESTING.md](TESTING.md#seeds-and-decision-tapes-under---cfg-spawned_sim)):
 
 | Item | Description |
 |------|-------------|
@@ -1721,12 +1723,43 @@ handler is wedged (an ordinary request would time out). Each field of one
 | `supervisor` | `ChildSpec` name, generation and restarts of a supervised instance |
 | `system`, `placement` | the `ActorSystem` (`system.id()`) and the backend or execution group |
 | `deferred_outstanding`, `jobs_running` | live `ReplyTo` tokens and running pipe-to-self jobs |
-| `activity`, `mailbox` | turn ids, ages, message type and mailbox counters: `Unavailable(Feature)` until the `introspection` feature lands |
+| `activity`, `mailbox` | tier 1, with the `introspection` feature (below); `Unavailable(Feature)` without it |
 
 `Dead { published: false }` is the window between the death point and
 publication: every caller is already answered and sends get `NoProc`, but the
 state's destructor (or a queued payload's) is still running, so `wait_exit()`
 is not ready yet. A destructor that hangs shows up here.
+
+**Tier 1: what the turn is and how much is queued.** With
+`features = ["introspection"]`, `info()` also answers "stuck on what, for
+how long, with how much queued":
+
+```rust
+use spawned_concurrency::introspection::{ActivityKind, Rank};
+
+let info = actor.info();
+if let Some(activity) = info.activity.value() {
+    // kind: Started, MessageTurn, ExitReceived, Status, Stopped or Idle
+    println!("{:?} turn {} handling {:?} for {:?}",
+        activity.kind, activity.turn.0, activity.message, activity.age);
+}
+if let Some(mailbox) = info.mailbox.value() {
+    println!("{} queued ({} accepted, {} dequeued, {} discarded)",
+        mailbox.len, mailbox.accepted, mailbox.dequeued, mailbox.discarded);
+}
+// recon-style rankings over a process-wide snapshot:
+let deepest = spawned_concurrency::introspection::snapshot().top(Rank::MailboxLen, 10);
+```
+
+The activity is one consistent read of the current (or last) turn: its id
+(one per activity, `started()` is 1), the message type, the age, and for
+tasks-mode actors whether the turn is inside a poll (`InPoll { age }`, a
+handler blocking its thread) or suspended at an await. Ages come from a
+5 ms clock and are for display. The cost is a few relaxed stores per turn
+and per poll, and one relaxed increment per send; without the feature none
+of it is compiled. The old `diagnostics` feature is now an alias of
+`introspection` (its `ShutdownReport` message type and turn age read the
+same slot).
 
 Label actors that exist in large numbers so operators can tell them apart:
 
@@ -1826,6 +1859,53 @@ carries on. Spawned kills it too, but Rust cannot preempt a task or thread
 stuck in code that never yields, so the kill takes effect only when that code
 returns, and a slot whose child the kill does not end fails the supervisor
 instead of being reused (semantics V3).
+
+### Listing every actor (`processes`, `snapshot`)
+
+With the `console` feature (in `default`), a process-wide table lists every
+actor, bare or managed, from its start until its exit is published (OTP
+`erlang:processes/0` and `process_info/1` by pid):
+
+```rust
+use spawned_concurrency::introspection;
+
+for id in introspection::processes() {            // sorted by ActorId
+    if let Some(info) = introspection::info(id) { // None once published
+        println!("{id} {} {:?}", info.actor_type, info.lifecycle);
+    }
+}
+// Keyset pages (at most introspection::MAX_PAGE = 1,000 per call):
+let mut after = None;
+loop {
+    let page = introspection::actors_page(after, 100);
+    // ... page.actors ...
+    match page.next { Some(last) => after = Some(last), None => break }
+}
+let snapshot = introspection::snapshot();   // systems, groups, trees, bare actors
+std::fs::write("actors.json", snapshot.to_json())?;
+```
+
+`snapshot()` holds every live `ActorSystem` (its groups with their actors,
+and its root supervisors' `tree()`) and the bare actors in `unmanaged`, in
+the spirit of an `erlang:system_info` dump. Without the `console` feature
+there is still the tier 0 view of one system: `system.actors()`,
+`system.snapshot()`, `group.actors()` and `group.snapshot()`.
+
+Listings are in `ActorId` order. An actor alive for the whole call appears
+exactly once (a page walk included), one starting or ending meanwhile may or
+may not; one between its death point and publication reads
+`Dead { published: false }`. Each row is read out of band like `info()`; the
+listing is not one instant. `ChildHandle::is_alive()` is false from the death
+point.
+
+`to_json()` (on `ActorInfo`, `ActorPage` and `Snapshot`) writes one line of
+the console's JSON (schema `introspection::SCHEMA`): every `u64` is a
+string, a field that cannot be given is `{"unavailable":"feature",...}`,
+never `null` or missing. The cost is one shard lock when an actor starts and
+one when it is published, nothing on send, dispatch or a turn; turn
+`default-features = false` (or drop `console`) to compile it out. The
+console socket that serves this data (`SPAWNED_CONSOLE=off` turns it off;
+the tables stay) comes in a later release step.
 
 ### Crash reports
 

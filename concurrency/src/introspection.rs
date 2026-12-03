@@ -14,15 +14,74 @@
 //! (`ActorRef::info`, `Context::info`, `Context::set_label`,
 //! `ChildHandle::info`, `ChildHandle::links`, `ChildHandle::monitors`).
 //!
-//! Tier 1 fields (`activity`, `mailbox`) need the `introspection` feature,
-//! which is not implemented yet: they read [`Field::Unavailable`] with
-//! [`Unavailable::Feature`], so "not compiled" and "could not read" differ.
+//! Tier 1 fields (`activity`, `mailbox`) need the `introspection` feature;
+//! without it they read [`Field::Unavailable`] with [`Unavailable::Feature`],
+//! so "not compiled" and "could not read" differ.
+//!
+//! Listings: `ActorSystem::actors`/`snapshot` and
+//! `ExecutionGroup::actors`/`snapshot` (tier 0, from the groups' scopes),
+//! and, with the `console` feature (in `default`), the process-wide
+//! `processes` (OTP `erlang:processes/0`), `info`, `actors_page` and
+//! `snapshot`, which also cover bare actors, plus the JSON form of each
+//! (`to_json`, schema `SCHEMA`).
 
 use crate::child_handle::ActorId;
 use crate::error::ExitReason;
 use crate::link::SignalTarget;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
+
+#[cfg(any(feature = "console", feature = "introspection", feature = "async"))]
+mod listing;
+#[cfg(any(feature = "console", feature = "introspection", feature = "async"))]
+pub use listing::*;
+/// Tier 1: the activity slot, mailbox counters, clock and interner.
+#[cfg(feature = "introspection")]
+pub(crate) mod activity;
+/// The process-wide actor and system tables.
+#[cfg(any(feature = "console", feature = "introspection"))]
+pub(crate) mod table;
+/// The JSON wire form.
+#[cfg(any(feature = "console", feature = "introspection"))]
+mod wire;
+
+/// An instance's tier 1 slot, shared by its mailbox and its metadata; `()`
+/// without the `introspection` feature.
+#[cfg(feature = "introspection")]
+pub(crate) type ActivityHandle = activity::Slot;
+/// An instance's tier 1 slot, shared by its mailbox and its metadata; `()`
+/// without the `introspection` feature.
+#[cfg(not(feature = "introspection"))]
+pub(crate) type ActivityHandle = NoActivity;
+
+/// The tier 1 slot of a build without the `introspection` feature.
+#[cfg(not(feature = "introspection"))]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NoActivity;
+
+/// A borrowed tier 1 slot for the run loop's writes (`None` where no
+/// instance metadata is at hand); zero-sized without the feature.
+#[cfg_attr(not(feature = "async"), allow(dead_code))]
+#[cfg(feature = "introspection")]
+pub(crate) type ActivityRef<'a> = Option<&'a activity::ActivitySlot>;
+/// A borrowed tier 1 slot for the run loop's writes (`None` where no
+/// instance metadata is at hand); zero-sized without the feature.
+#[cfg_attr(not(feature = "async"), allow(dead_code))]
+#[cfg(not(feature = "introspection"))]
+pub(crate) type ActivityRef<'a> = std::marker::PhantomData<&'a ()>;
+
+/// A new instance's tier 1 slot.
+#[inline]
+pub(crate) fn new_activity() -> ActivityHandle {
+    #[cfg(feature = "introspection")]
+    {
+        activity::new_slot()
+    }
+    #[cfg(not(feature = "introspection"))]
+    {
+        NoActivity
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -409,10 +468,16 @@ pub(crate) struct Meta {
     /// instance's system, group and supervisor position readable.
     #[cfg(feature = "async")]
     scope: OnceLock<Weak<crate::system::Scope>>,
+    /// Tier 1: the run loop's activity and the mailbox counters.
+    #[cfg(feature = "introspection")]
+    activity: activity::Slot,
 }
 
 impl Meta {
-    pub(crate) fn new(actor_type: &'static str, host: Host) -> Self {
+    /// `activity` is the instance's tier 1 slot, shared with its mailbox.
+    pub(crate) fn new(actor_type: &'static str, host: Host, activity: ActivityHandle) -> Self {
+        #[cfg(not(feature = "introspection"))]
+        let NoActivity = activity;
         Self {
             actor_type,
             host,
@@ -420,7 +485,30 @@ impl Meta {
             probe: OnceLock::new(),
             #[cfg(feature = "async")]
             scope: OnceLock::new(),
+            #[cfg(feature = "introspection")]
+            activity,
         }
+    }
+
+    /// The instance's activity slot for the run loop.
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
+    #[inline]
+    pub(crate) fn activity_ref(&self) -> ActivityRef<'_> {
+        #[cfg(feature = "introspection")]
+        {
+            Some(&self.activity)
+        }
+        #[cfg(not(feature = "introspection"))]
+        {
+            std::marker::PhantomData
+        }
+    }
+
+    /// The instance's activity slot.
+    #[cfg(feature = "introspection")]
+    #[inline]
+    pub(crate) fn activity(&self) -> &activity::ActivitySlot {
+        &self.activity
     }
 
     #[cfg(feature = "async")]
@@ -457,7 +545,7 @@ impl Meta {
 
 impl Default for Meta {
     fn default() -> Self {
-        Self::new("", Host::Native)
+        Self::new("", Host::Native, new_activity())
     }
 }
 
@@ -525,7 +613,13 @@ pub(crate) fn build(s: Sources<'_>) -> ActorInfo {
         placement,
         deferred_outstanding: s.replies.map_or(0, |r| r.deferred_tokens()),
         jobs_running: s.jobs_running,
+        #[cfg(feature = "introspection")]
+        activity: meta.activity().activity(meta.host != Host::Native),
+        #[cfg(feature = "introspection")]
+        mailbox: Field::Value(meta.activity().mailbox()),
+        #[cfg(not(feature = "introspection"))]
         activity: Field::Unavailable(Unavailable::Feature),
+        #[cfg(not(feature = "introspection"))]
         mailbox: Field::Unavailable(Unavailable::Feature),
     }
 }
@@ -661,7 +755,7 @@ mod tests {
 
     #[test]
     fn label_replaces_and_meta_starts_without_probe() {
-        let meta = Meta::new("T", Host::Native);
+        let meta = Meta::new("T", Host::Native, new_activity());
         assert!(meta.label().is_none());
         meta.set_label("a".into());
         meta.set_label("b".into());

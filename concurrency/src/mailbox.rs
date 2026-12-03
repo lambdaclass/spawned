@@ -139,10 +139,12 @@ pub(crate) fn dispose_panic(payload: Box<dyn std::any::Any + Send>) {
 mod admission;
 /// Also the death point's fences (reply and exit-signal admission).
 pub(crate) use admission::{SendGate, SendPermit};
-#[derive(Default)]
 struct Admission {
     gate: SendGate,
     failures: Arc<DropFailures>,
+    /// Tier 1: the mailbox counters (and the actor's activity slot).
+    #[cfg(feature = "introspection")]
+    activity: crate::introspection::ActivityHandle,
 }
 impl Admission {
     fn enter(&self) -> Option<admission::SendPermit<'_>> {
@@ -167,26 +169,50 @@ pub(crate) mod tasks {
     pub(crate) struct Sender<T> {
         inner: raw::Sender<T>,
         failures: Arc<DropFailures>,
+        /// Tier 1: the mailbox counters (and the actor's activity slot).
+        #[cfg(feature = "introspection")]
+        activity: crate::introspection::ActivityHandle,
     }
     impl<T> Clone for Sender<T> {
         fn clone(&self) -> Self {
             Self {
                 inner: self.inner.clone(),
                 failures: self.failures.clone(),
+                #[cfg(feature = "introspection")]
+                activity: self.activity.clone(),
             }
         }
     }
     impl<T> Sender<T> {
+        #[inline]
         pub(crate) fn send(&self, value: T) -> Result<(), SendError<T>> {
-            self.inner.send(value)
+            let result = self.inner.send(value);
+            #[cfg(feature = "introspection")]
+            if result.is_ok() {
+                self.activity.accepted();
+            }
+            result
         }
         pub(crate) fn failures(&self) -> Arc<DropFailures> {
             self.failures.clone()
+        }
+        /// The actor's tier 1 slot, for its metadata.
+        pub(crate) fn activity(&self) -> crate::introspection::ActivityHandle {
+            #[cfg(feature = "introspection")]
+            {
+                self.activity.clone()
+            }
+            #[cfg(not(feature = "introspection"))]
+            {
+                crate::introspection::ActivityHandle::default()
+            }
         }
     }
     pub(crate) struct Receiver<T> {
         inner: raw::Receiver<T>,
         failures: Arc<DropFailures>,
+        #[cfg(feature = "introspection")]
+        activity: crate::introspection::ActivityHandle,
         // A receive racing stop must retain its item until the death point
         // answers every caller. Empty and allocation-free on the normal path.
         held_for_shutdown: Vec<T>,
@@ -224,6 +250,8 @@ pub(crate) mod tasks {
         }
         /// Destroy drained items; a destructor panic is a cleanup failure.
         pub(crate) fn discard_all(&self, items: Vec<T>) {
+            #[cfg(feature = "introspection")]
+            self.activity.discarded(items.len());
             for item in items {
                 self.failures.discard_now(item);
             }
@@ -238,15 +266,21 @@ pub(crate) mod tasks {
     pub(crate) fn channel<T>() -> (Sender<T>, Receiver<T>) {
         let (inner, receiver) = raw::channel();
         let failures = Arc::new(DropFailures::default());
+        #[cfg(feature = "introspection")]
+        let activity = crate::introspection::new_activity();
         (
             Sender {
                 inner,
                 failures: failures.clone(),
+                #[cfg(feature = "introspection")]
+                activity: activity.clone(),
             },
             Receiver {
                 inner: receiver,
                 failures,
                 held_for_shutdown: Vec::new(),
+                #[cfg(feature = "introspection")]
+                activity,
             },
         )
     }
@@ -278,11 +312,26 @@ pub(crate) mod threads {
                 return Err(SendError(value));
             };
             let result = self.inner.send(value);
+            #[cfg(feature = "introspection")]
+            if result.is_ok() {
+                self.admission.activity.accepted();
+            }
             drop(permit);
             result
         }
         pub(crate) fn failures(&self) -> Arc<DropFailures> {
             self.admission.failures.clone()
+        }
+        /// The actor's tier 1 slot, for its metadata.
+        pub(crate) fn activity(&self) -> crate::introspection::ActivityHandle {
+            #[cfg(feature = "introspection")]
+            {
+                self.admission.activity.clone()
+            }
+            #[cfg(not(feature = "introspection"))]
+            {
+                crate::introspection::ActivityHandle::default()
+            }
         }
     }
     pub(crate) struct Receiver<T> {
@@ -308,6 +357,8 @@ pub(crate) mod threads {
         }
         /// Destroy drained items; a destructor panic is a cleanup failure.
         pub(crate) fn discard_all(&self, items: Vec<T>) {
+            #[cfg(feature = "introspection")]
+            self.admission.activity.discarded(items.len());
             for item in items {
                 self.admission.failures.discard_now(item);
             }
@@ -321,7 +372,12 @@ pub(crate) mod threads {
     }
     pub(crate) fn channel<T>() -> (Sender<T>, Receiver<T>) {
         let (send, recv) = raw::channel();
-        let admission = Arc::new(Admission::default());
+        let admission = Arc::new(Admission {
+            gate: SendGate::default(),
+            failures: Arc::default(),
+            #[cfg(feature = "introspection")]
+            activity: crate::introspection::new_activity(),
+        });
         (
             Sender {
                 inner: send,

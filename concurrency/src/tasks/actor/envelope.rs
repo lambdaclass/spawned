@@ -17,9 +17,17 @@ pub(super) trait Envelope<A: Actor>: Send {
     fn intro_kind(&self) -> &'static str {
         "msg"
     }
-    #[cfg(any(feature = "diagnostics", spawned_sim))]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<Self>()
+    }
+    /// Tier 1: the activity this envelope's turn begins.
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::MessageTurn,
+            self.message_type(),
+        )
     }
     #[cfg(feature = "metrics")]
     fn observation(&mut self) -> Option<crate::instrumentation::MessageObservation> {
@@ -140,7 +148,7 @@ where
             crate::lifecycle_trace::life_kind::<M>()
         }
     }
-    #[cfg(any(feature = "diagnostics", spawned_sim))]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<M>()
     }
@@ -196,7 +204,7 @@ where
             crate::lifecycle_trace::life_kind::<M>()
         }
     }
-    #[cfg(any(feature = "diagnostics", spawned_sim))]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<M>()
     }
@@ -230,7 +238,7 @@ impl<A: Actor + Handler<Down>> Envelope<A> for DownEnvelope {
     fn trace_kind(&self) -> &'static str {
         "down"
     }
-    #[cfg(any(feature = "diagnostics", spawned_sim))]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<Down>()
     }
@@ -381,7 +389,7 @@ pub(super) struct InTurnEnvelope<A: Actor, R: Send + 'static> {
 }
 
 impl<A: Actor, R: Send + 'static> Envelope<A> for InTurnEnvelope<A, R> {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "InTurn"
     }
@@ -418,11 +426,15 @@ pub(super) struct StatusEnvelope<A: Actor, R: Send + 'static> {
 }
 
 impl<A: Actor, R: Send + 'static> Envelope<A> for StatusEnvelope<A, R> {
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Status
+    }
     #[cfg(feature = "lifecycle-trace")]
     fn intro_kind(&self) -> &'static str {
         "status"
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "Status"
     }
@@ -443,7 +455,7 @@ impl<A: Actor, R: Send + 'static> Envelope<A> for StatusEnvelope<A, R> {
 // Nested supervisor adapters have no public mailbox traffic to bury this signal.
 pub(super) struct FailureEnvelope(pub(super) Option<String>);
 impl<A: Actor> Envelope<A> for FailureEnvelope {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "Exit"
     }
@@ -468,12 +480,19 @@ pub(super) struct ExitEnvelope {
 }
 
 impl<A: Actor> Envelope<A> for ExitEnvelope {
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::ExitReceived,
+            <Self as Envelope<A>>::message_type(self),
+        )
+    }
     /// The model's mailbox item kind (`Lifecycle.tla`), for the trace.
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {
         "exit"
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "Exit"
     }
@@ -501,7 +520,7 @@ impl<A: Actor> Envelope<A> for ParentExitEnvelope {
     fn trace_kind(&self) -> &'static str {
         "pexit"
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "ParentExit"
     }
@@ -524,12 +543,19 @@ pub(super) struct HeldEnvelope {
 }
 
 impl<A: Actor> Envelope<A> for HeldEnvelope {
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::ExitReceived,
+            <Self as Envelope<A>>::message_type(self),
+        )
+    }
     /// The model's mailbox item kind (`Lifecycle.tla`), for the trace.
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {
         "held"
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "Exit"
     }
