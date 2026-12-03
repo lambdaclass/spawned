@@ -284,8 +284,42 @@ mod tasks_mode {
         assert_eq!(counts(&actor.child_handle().info()).accepted, c.accepted);
     }
 
+    /// Return once the coarse clock is running. It starts at the first spawn
+    /// but writes its first value only when its thread runs, and a turn
+    /// stamped before that has no age (`ClockNotStarted`) for its whole
+    /// life. When this is the first test of the process to spawn, a turn
+    /// could begin that early; hold probe turns until one is stamped.
+    fn wait_for_clock() {
+        let until = Instant::now() + LIMIT;
+        loop {
+            let probe = Worker.spawn();
+            let ((entered_tx, entered), (release_tx, release)) = gate();
+            probe
+                .send(Hold {
+                    entered: entered_tx,
+                    release,
+                })
+                .unwrap();
+            entered.recv_timeout(LIMIT).unwrap();
+            let stamped = probe
+                .info()
+                .activity
+                .value()
+                .is_some_and(|a| a.age.value().is_some());
+            release_tx.send(()).unwrap();
+            probe.child_handle().stop();
+            if stamped {
+                return;
+            }
+            assert!(Instant::now() < until, "the introspection clock never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn top_and_window_rank_by_tier1_values() {
+        // Only turns stamped by a running clock have a turn age to rank by.
+        wait_for_clock();
         let busy = Worker.spawn();
         let quiet = Worker.spawn();
         let ((entered_tx, entered), (release_tx, release)) = gate();
@@ -298,6 +332,9 @@ mod tasks_mode {
         for _ in 0..5 {
             busy.send(Ping).unwrap();
         }
+        // `spawn` does not wait for `started()`: until that turn ends, quiet
+        // is in a turn and has a turn age.
+        eventually(|| quiet.info(), |i| i.lifecycle == Lifecycle::Idle);
         let before = snapshot();
         // The snapshot is process-wide (other tests' actors are in it):
         // compare ours.
