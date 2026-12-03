@@ -160,6 +160,8 @@ mod tasks_mode {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn activity_names_the_message_and_turn() {
+        // The age assertion below needs turns stamped by a running clock.
+        wait_for_clock();
         for backend in [Backend::Async, Backend::Blocking, Backend::Thread] {
             let actor = Worker.with_options(backend).spawn().unwrap();
             let a = actor.clone();
@@ -178,7 +180,7 @@ mod tasks_mode {
             assert_eq!(activity.turn.0, 2, "started() is turn 1");
             assert_eq!(activity.message, Some(std::any::type_name::<Hold>()));
             assert!(matches!(activity.poll, Some(PollState::InPoll { .. })));
-            assert!(activity.age.value().is_some(), "the clock started at spawn");
+            assert!(activity.age.value().is_some(), "the clock was running");
             release_tx.send(()).unwrap();
 
             let ((entered_tx, entered), (release_tx, release)) = gate();
