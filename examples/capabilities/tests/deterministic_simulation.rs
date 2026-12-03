@@ -18,7 +18,7 @@
 //! for what the simulator does not model. Tests marked
 //! `#[sim_test(sim_only)]` exist only under the simulator; the crate needs
 //! no `#[cfg(spawned_sim)]` and no `unexpected_cfgs` configuration.
-use spawned_concurrency::tasks::{Actor, ActorStart as _, Context, Handler};
+use spawned_concurrency::tasks::{ActorStart as _, Context};
 use spawned_concurrency::{actor, error::ActorError, protocol, Response};
 use spawned_rt::tasks as rt;
 
