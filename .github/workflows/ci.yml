@@ -37,12 +37,16 @@ jobs:
         run: cargo test --locked --verbose
       - name: Run capability examples
         run: |
-          for example in execution_groups execution_profiles supervision_recovery supervision_tree dedicated_thread runtime_isolation byte_budget_pipeline timeout_outcomes graceful_drain protocol_timeouts streams_and_recipients registrations_and_fakes native_lifecycle coordinated_shutdown test_kit exit_signals; do
+          for example in execution_groups execution_profiles supervision_recovery supervision_tree dedicated_thread runtime_isolation byte_budget_pipeline timeout_outcomes graceful_drain protocol_timeouts streams_and_recipients registrations_and_fakes native_lifecycle coordinated_shutdown test_kit exit_signals introspection; do
             timeout 60s cargo run --locked -p spawned-capability-examples --bin "$example"
           done
           timeout 60s cargo run --locked -p spawned-capability-examples --features metrics --bin framework_metrics
       - name: Test optional framework metrics
         run: cargo test --locked -p spawned-concurrency --features metrics
+      - name: Test tier 1 introspection
+        run: |
+          cargo test --locked -p spawned-concurrency --features introspection
+          timeout 60s cargo run --locked -p spawned-capability-examples --features introspection --bin introspection
       - name: Parse Prometheus exposition and check canary diagnostics
         run: |
           set -o pipefail
@@ -129,7 +133,7 @@ jobs:
       # panic = "abort" (chat_room has two actors, so exactly one warning).
       - name: '#[actor] warns once per crate under panic = "abort"'
         run: |
-          out=$(cargo build --locked -p chat_room --profile panic-abort 2>&1) || { echo "$out"; exit 1; }
+          out=$(cargo build --locked -p chat_room --bin chat_room --profile panic-abort 2>&1) || { echo "$out"; exit 1; }
           echo "$out"
           test "$(grep -c 'PanicAbortInActorCrate' <<<"$out")" = 1
 
@@ -163,6 +167,8 @@ jobs:
           cargo test --locked -p spawned-concurrency --no-default-features
           cargo test --locked -p spawned-test --no-default-features
           cargo test --locked -p spawned-concurrency --no-default-features --features threads,metrics
+          cargo test --locked -p spawned-concurrency --no-default-features --features threads,introspection
+          cargo clippy --locked -p spawned-concurrency --no-default-features --features threads,introspection --all-targets -- -D warnings
           cargo clippy --locked -p spawned-rt -p spawned-concurrency -p spawned-test --no-default-features --all-targets -- -D warnings
           cargo clippy --locked -p spawned-rt -p spawned-concurrency -p spawned-test --no-default-features --features spawned-concurrency/metrics --all-targets -- -D warnings
           cargo run --locked --manifest-path examples/thread_only/Cargo.toml --features metrics,async
@@ -241,6 +247,7 @@ jobs:
         run: |
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --features spawned-concurrency/metrics -- -D warnings
+          cargo clippy --locked --workspace --all-targets --features spawned-concurrency/introspection,spawned-concurrency/metrics -- -D warnings
 
   publish-dry-run:
     runs-on: ubuntu-latest

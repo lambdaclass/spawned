@@ -48,13 +48,6 @@ pub trait RouterProtocol: Send + Sync {
 pub struct Router {
     backend: ActorRef<Backend>,
 }
-struct Delegated {
-    res: JobOutcome<Result<u64, ActorError>>,
-    token: ReplyTo<u64>,
-}
-impl Message for Delegated {
-    type Result = ();
-}
 
 #[actor(protocol = RouterProtocol)]
 impl Router {
@@ -71,12 +64,13 @@ impl Router {
         let downstream = self
             .backend
             .send_request(backend_protocol::Lookup { millis: msg.millis }, deadline);
-        let work = async move { downstream?.await };
-        if let Err(e) = ctx.pipe_reply(
+        // The job's result answers the caller in a later turn of this actor
+        // (fenced at stop); `pipe_reply` is the general form, when the
+        // result needs this actor's state before the answer.
+        if let Err(e) = ctx.forward(
             JobOptions::new(),
             token,
-            |_| work,
-            |res, token| Delegated { res, token },
+            |_| async move { downstream?.await },
         ) {
             e.into_token().overloaded();
         }
@@ -85,16 +79,6 @@ impl Router {
     #[request_handler]
     async fn ping(&mut self, _: router_protocol::Ping, _: &Context<Self>) -> &'static str {
         "pong"
-    }
-
-    #[send_handler]
-    async fn delegated(&mut self, msg: Delegated, _: &Context<Self>) {
-        match msg.res {
-            Ok(Ok(v)) => {
-                msg.token.reply(v);
-            }
-            _ => msg.token.overloaded(),
-        }
     }
 }
 
@@ -323,11 +307,11 @@ impl Parker {
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     // 1. Delegation: the slow request does not block the router.
-    let backend = Backend.start();
+    let backend = Backend.spawn();
     let router = Router {
         backend: backend.clone(),
     }
-    .start();
+    .spawn();
     let slow = router.route(300);
     assert_eq!(router.ping().await.unwrap(), "pong");
     assert_eq!(router.route(1).await.unwrap(), 1);
@@ -338,7 +322,7 @@ async fn main() {
     let verifier = Verifier {
         verdicts: Vec::new(),
     }
-    .start();
+    .spawn();
     verifier
         .send(Verify {
             id: 1,
@@ -364,7 +348,7 @@ async fn main() {
     let conn = Connection {
         current_requests: PendingReplies::with_capacity(2),
     }
-    .start();
+    .spawn();
     let a = conn
         .send_request(
             Outgoing { id: 1 },
@@ -414,7 +398,7 @@ async fn main() {
         free: 0,
         waiters: VecDeque::new(),
     }
-    .start();
+    .spawn();
     let first = table
         .send_request(WaitForPeer, spawned_concurrency::DEFAULT_REQUEST_TIMEOUT)
         .unwrap();
@@ -434,7 +418,7 @@ async fn main() {
         parked: Vec::new(),
         answer_first: 0,
     }
-    .start();
+    .spawn();
     let one = parker.send_request(Park, Deadline::Never).unwrap();
     let two = parker.send_request(Park, Deadline::Never).unwrap();
     parker.request(StopAnswering(1)).await.unwrap();

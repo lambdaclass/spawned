@@ -12,7 +12,7 @@ this fits with Loom, Shuttle, Miri, ThreadSanitizer and mutation testing.
 | `MCSupervisionDeep.tla/.cfg` | Deep instance (weekly, `--deep`): three children, one per restart mode, safety and action properties. |
 | `TraceSupervision.tla` | Trace validation: replays a lifecycle trace recorded from real Rust runs as a behavior of `Supervision.tla`. |
 | `Cohorts.tla`, `MCCohorts*.tla/.cfg` | OneForAll/RestForOne range selection, reverse cleanup, whole-cohort join barrier, ordered resume, stale notifications, superseding rounds and retired slots. Three-child mixed-mode and two-round configurations. |
-| `Introspection.tla`, `MCIntrospection.tla/.cfg` | Introspection v1 design model, revision 4 (not implemented, [design](../../docs/design/introspection.md)): one actor whose every activity (`started()`, messages, the status turn, `stopped()`) opens a turn id on an activity word; activities that may suspend forever; panics in `started()`, handlers and `stopped()`, and a caught status-callback panic; the status request with a deadline, callback admission, answer and turn end as separate steps, and the skip of abandoned callbacks; stop, unfenced kill, the runtime drop's swap and D as separate steps, publication; the watchdog's observe, CAS (successful and failed) and record. Each action is one implementation linearization point; ghosts are derived from state changes, never from the fault selector. Twenty named negative controls. 47,968 states (4 messages: 80,482). |
+| `Introspection.tla`, `MCIntrospection.tla/.cfg`, `TraceIntrospection.tla` | Introspection v1 model, revision 4 ([design](../../docs/design/introspection.md); the status turn is implemented and trace-validated, the activity word, watchdog and console are not): one actor whose every activity (`started()`, messages, the status turn, `stopped()`) opens a turn id on an activity word; activities that may suspend forever; panics in `started()`, handlers and `stopped()`, and a caught status-callback panic; the status request with a deadline, callback admission, answer and turn end as separate steps, and the skip of abandoned callbacks; stop, unfenced kill, the runtime drop's swap and D as separate steps, publication; the watchdog's observe, CAS (successful and failed) and record. Each action is one implementation linearization point; ghosts are derived from state changes, never from the fault selector. Twenty named negative controls. 47,968 states (4 messages: 80,482). Trace-validated (schema `introspection-v1`, `tests/introspection_trace.rs`: activities, the status turn, exit decision, stops, kills, the drop, D, publication), with seven recorded-trace controls (`negative_checks.py`). |
 | `Coordinator.tla`, `MCCoordinator.tla/.cfg` | System shutdown coordinator: ordered stop of admitted roots, grace expiry with the kill of the remaining roots, panic fallback that signals all remaining roots, records failure and retains runtime ownership until joins; ordered-shutdown invariants, cooperative cleanup liveness and six negative mutations (`ReleaseEarly`, `ForgetFailure`, `ForgetSignal`, `RollbackReady`, `NoKillAtGrace`, `KillEarly`). |
 | `TraceCoordinator.tla` | Trace validation of `Coordinator.tla`: replays the shutdown coordinator events recorded from real `ActorSystem::shutdown` runs (`coordinator_trace`). |
 | `NestedSupervision.tla`, `MCNested.tla/.cfg` | Dynamic subtree ownership and shutdown delivery; parent scope completion waits for descendant completion. Bounded three-node/two-generation model with fair cleanup. |
@@ -86,7 +86,7 @@ runs real actors through the scenarios below and writes each trace as JSON;
 TLC then checks that each trace is a behavior of `Supervision.tla`.
 
 ```bash
-cargo test -p spawned-concurrency --features lifecycle-trace,failpoints --test supervision_trace --test cohort_trace --test tree_trace --test nested_supervision --test coverage_trace --test job_trace --test reply_trace --test lifecycle_trace --test coordinator_trace
+cargo test -p spawned-concurrency --features lifecycle-trace,failpoints --test supervision_trace --test cohort_trace --test tree_trace --test nested_supervision --test coverage_trace --test job_trace --test reply_trace --test lifecycle_trace --test start_trace --test coordinator_trace
 nix run .#check-tla -- --traces-only target/lifecycle-traces --negative-controls   # or --traces DIR to also model-check
 nix develop -c python3 verification/tla/trace_check.py target/lifecycle-traces
 ```
@@ -105,7 +105,8 @@ during the initial start (`DeferExit`/`Undefer`, S1); non-restartable startup
 failure; restart budget exhaustion and disabled retries; shutdown during
 backoff; replacement startup timeout;
 `Supervisor::shutdown` with a short deadline and a hanging `stopped()`
-(`ShutdownDeadline`, `SupChildTimeout`, `CleanupStuck`); and seeded random
+(`ShutdownDeadline`, `SupChildTimeout`, `CleanupKill`, `CleanupStuck`); a stop
+turn whose child dies after the kill (`CleanupKill`, `StopExited`); and seeded random
 crashes, normal exits and external shutdowns racing a stop or shutdown.
 
 How it works:
@@ -178,9 +179,10 @@ action keys only `Lifecycle`, `DeferredJobs`, `DeferredReplies`,
 `Coordinator`, `Disposal`).
 
 **Action-only models.** For `Lifecycle.tla`, `DeferredJobs.tla`,
-`DeferredReplies.tla`, `Coordinator.tla` and `Disposal.tla` the keys are the
-log-event arms of their trace spec (`TraceLifecycle.tla`, `TraceJobs.tla`,
-`TraceReplies.tla`, `TraceCoordinator.tla`, `TraceDisposal.tla`; each arm is one
+`DeferredReplies.tla`, `Coordinator.tla`, `Disposal.tla` and `Introspection.tla`
+the keys are the log-event arms of their trace spec (`TraceLifecycle.tla`,
+`TraceJobs.tla`, `TraceReplies.tla`, `TraceCoordinator.tla`, `TraceDisposal.tla`,
+`TraceIntrospection.tla`; each arm is one
 model action or a named group of them, `A|Send`, `A|Fire`, ...): the model
 side is the set of arms, a trace covers the arms its accepted replay takes,
 and no state space is explored for them. `coverage-baseline.json` and the
@@ -189,7 +191,7 @@ Model actions without an arm are listed in the map's `[trace.unlogged]` with
 the reason.
 
 ```bash
-cargo test -p spawned-concurrency --features lifecycle-trace,failpoints --test supervision_trace --test cohort_trace --test tree_trace --test nested_supervision --test coverage_trace --test job_trace --test reply_trace --test disposal_trace --test lifecycle_trace
+cargo test -p spawned-concurrency --features lifecycle-trace,failpoints --test supervision_trace --test cohort_trace --test tree_trace --test nested_supervision --test coverage_trace --test job_trace --test reply_trace --test disposal_trace --test lifecycle_trace --test start_trace --test introspection_trace
 nix develop -c python3 verification/tla/trace_coverage.py --traces dedicated=target/lifecycle-traces \
     --model-keys verification/tla/coverage-model.json.gz --baseline verification/tla/coverage-baseline.json
 # every test binary: each finished supervisor dumps its traces
@@ -355,6 +357,10 @@ Action and temporal properties:
 - `ReverseShutdown`: ready children get their stop turn only after every later
   child finished or timed out, unless the shutdown deadline forced `stop_remaining`.
 - `NeverReopens`, and liveness `ClosedLeadsToDone` assuming cleanup completes.
+- `StuckOnlyAfterKill` (V3): a generation the supervisor stopped leaves
+  "stopping" only through its actor's death point (`StopExited`) or the kill
+  at `shutdown_timeout` (`CleanupKill`); it is stuck only after the kill and a
+  second interval.
 
 ## Inductive invariants (Apalache)
 
@@ -373,7 +379,7 @@ not, so it has no depth bound; together the two checks imply the invariants
 hold in every reachable state, however long the run. For `Supervision`,
 generation numbers are unbounded SMT integers and no `GenBound` constraint is
 used; the action properties (`NoStartAfterClose`, `RestartFollowsPolicy`,
-`ReverseShutdown`, `NeverReopens`) are checked as one-step action invariants
+`ReverseShutdown`, `NeverReopens`, `StuckOnlyAfterKill`) are checked as one-step action invariants
 from `IndInv`. "Unbounded" still means one instance size: the checks hold for
 the declared constants, not for all N.
 
@@ -560,7 +566,7 @@ admission check with the push, D with the exit-table close. A
 recorded actor's sections take the process-wide trace section first, so the
 log is a linearization. `TraceLifecycle.tla` replays it with no unlogged
 steps; its header lists the mapping (actors `a1`, `a2` in spawn order,
-`start_linked` parents as `LinkParent`, every send a request from `Ext`,
+`start_link` parents as `LinkParent`, every send a request from `Ext`,
 folded request panics, the late `NoProc` notice of a non-trapping caller,
 and `Hook` "skip" accepted after a kill that arrived before `stopped()`
 began, which the model's `Kill` leaves out). Phase 0 (signals held during
@@ -571,7 +577,7 @@ request answered `Killed` and a later `NoProc`, kill during `stopped()`,
 untrapped and `Normal` signals, trapped exits (also from an actor, then a
 kill), late link/try_link/monitor (`NoProc`), a late link ending a
 non-trapping caller, the unlink and demonitor fences between D and
-publication, a monitor's `Down`, a `start_linked` parent exit to a trapping
+publication, a monitor's `Down`, a `start_link` parent exit to a trapping
 child, a link notice ending a non-trapping peer, runtime drop (`Killed`), and
 one threads-mode run. Controls (`lifecycle_trace_controls`): `stopped()`
 after a kill or after an untrapped signal, `Kill` instead of `Killed`,
@@ -837,21 +843,48 @@ five edited traces (a wake-up before its expiry, a payload run before the
 hand-off, a handed-off payload dropped while held, a required worker start
 not taken, and a worker running an item it never took).
 
-## Unified start (0.9 design)
+## Unified start (0.9)
 
 `Start.tla` backs the [unified start design](../../docs/design/unified-start.md)
-(approved after three review rounds). It was written before the implementation, as the
+(approved after three review rounds), written before the implementation, as the
 deferred-replies models were. Design section 15 lists what it covers, its
-invariants and what it leaves out. It is TLC-only in
-`verification/model-map.toml` until the implementation adds trace
-validation (design section 16.2).
+invariants and what it leaves out.
+
+**Change with the implementation.** A group slot is released when the
+instance's scope completes, after publication and its owned work (the job
+join, helpers): `ReleaseSlot` now follows `Publish` and `WorkDoneC`, and P's
+slot is held until P is published and its work joined. The code holds a
+thread group's slot until then because the slot is the native worker that
+still runs the join; the design's release before publication would admit a
+new actor onto a busy worker. Every per-PR configuration and all 40 controls
+were rerun after the change.
+
+**Trace validation** (`TraceStart.tla`, schema `start-v1`). With
+`lifecycle-trace`, `lifecycle_trace::record_start_parent(&p)` records, for
+every start made from then on and for the parent P, one `StartEvent` per
+model action at its linearization point (the table in `TraceStart.tla`'s
+header and design 16.2): `SBegin`, `SCommit`/`SRefuse` under the commit's
+locks, `SResolve` under the exit-request and cell locks, `SPublish` with the
+notice's disposition under the cell lock, `SAnswer`/`SReady`/`SAbandon`,
+`STimer`, `SDeadline`, `SExit`/`SDie`, `SReleaseName` under the registry
+lock, `SWorkDone`/`SReleaseSlot` at the scope's completion, `PExitBegin`,
+`PDie`, `PPublish` and `PNotice` for the parent. `concurrency/tests/start_trace.rs`
+records 16 scenarios (link, monitor, failed and ignored starts, names,
+continuations, the init timer, kills and stops during `started()`, the
+parent's exit during a child's `started()`, abandonment, unlink, an
+inherited thread group's capacity, threads mode); each waits for the events
+it needs before taking the trace. `negative_checks.py`
+(`start_trace_controls`) requires 15 edits of recorded traces to be rejected
+(design 16.2's list). Coverage: all 28 arms (`coverage-baseline.json`, floor
+28 in `model-map.toml`). Not mapped: scope ownership (S8: `OwnerClose`,
+`ScopeDeadline`, `GenDone`), group closure, a second group `G2`.
 
 | Configuration | Run | Instance |
 |---|---|---|
 | `MCStart` | per PR | one child (`start_link`, `start_monitor`) of a managed parent that may trap and exit: every init outcome, every notice disposition, abandonment, the cleanup deadline |
 | `MCStartNames` | per PR | two named `start` children in a group with room for both and the parent: lookups, refusals, release, retry |
 | `MCStartCap` | per PR | three children spawned into P's group of three: capacity binds, slots are held until release, a retry gets the slot |
-| `MCStartTimeout` | per PR | one child of each waiting variant, managed or unmanaged parent; the init timer, outside kills (also before D), administrative stops, group closure |
+| `MCStartTimeout` | per PR | one child of each waiting variant, managed or unmanaged parent; the init timer, outside kills (also before D), administrative stops, group closure, a killed parent (its waits abandoned) |
 | `MCStartContinue` | per PR | one child of every variant with every explicit placement, two messages, trapping |
 | `MCStartScope` | per PR | a managed parent and one linked child (owned in `G` or `G2`, or unmanaged), trapping, unlink, owner closure; P's D and publication, the polite Shutdown, the scope deadline; liveness `OwnedScopeFinishes` |
 | `MCStartLive` | per PR | one child of each waiting variant, trapping; liveness `ParentExitReachesChild`, `StartAnswered` |
@@ -888,6 +921,7 @@ validation (design section 16.2).
 | `MCStartTimeout` | `ReadyAfterClose` | `ReadyOnlyWhileOpen` |
 | `MCStartTimeout` | `SkipEscalation` | `KillBeforeDIsKilled` |
 | `MCStartTimeout` | `SplitResolutionD` | `IgnoredExitsNormal` |
+| `MCStartTimeout` | `AdminStopFailsInit` | `ReadyReturnCommitsReady` |
 | `MCStartCap` | `AdmitClosed` | `AdmittedOnlyOpen` |
 | `MCStartCap` | `IgnoreCap` | `CapacityRespected` |
 | `MCStartCap` | `EarlySlotRelease` | `SlotHeldUntilReleased` |

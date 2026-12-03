@@ -861,8 +861,11 @@ place keep compiling. `Message::weight` is a provided method.
 **Ethrex** (pinned to 0.8.0 in its draft PR):
 
 - **The per-connection actor** (`rlpx/connection/server.rs`) is where the
-  1.5 GB/day leak was. It is the first adopter:
-  `#[actor(mailbox = N)]`. Its `spawn_listener` over the RLPx stream then
+  1.5 GB/day leak was. It is the first adopter, with a byte budget:
+  `#[actor(mailbox = N)]` with each inbound message weighted by its
+  encoded size (`#[weight(...)]`, §4.2), so N is a number of bytes. A
+  message count says little about memory when devp2p payloads range from
+  a ping to a block body. Its `spawn_listener` over the RLPx stream then
   waits instead of queueing, so a slow connection actor stops reading its
   socket and TCP flow control pushes back on the peer.
   - The broadcast listener (`BroadcastStream`) already drops on lag.
@@ -876,9 +879,17 @@ place keep compiling. `Message::weight` is a provided method.
 - **`get_best_peer` under pressure** (63167661a). A bounded peer table
   answers `MailboxFull` at once instead of timing out, and the caller
   retries knowing the request did not run (`is_transient`).
-- **Expected effect.** Memory per connection is bounded by the credit
-  count times the message size. Measure it in a paired memory run against
-  the unbounded build before choosing N.
+- **Expected effect.** Memory queued per connection is bounded by N
+  bytes (one message heavier than N fails `TooLarge` at once, so N must
+  exceed the largest devp2p message the actor accepts). Choose N from a
+  paired run against the unbounded build. Because that floor is large
+  and there are up to 150 connections, a `CreditPool` shared by all
+  connection actors (§4.2) is the better bound on total queued bytes:
+  one slow peer then still stops at its own floor, while the node's sum
+  stays fixed. Which of the two Ethrex wants is part of the experiment.
+- **Acceptance** (ROADMAP rank 17): on the live-tip workload with one
+  slow peer, flat peak memory and bounded mailbox delay, and no
+  `newPayload` p95 regression against the unbounded build.
 
 **Ethlambda** (pinned to 0.8.0 in its draft PR):
 

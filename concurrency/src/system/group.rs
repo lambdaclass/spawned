@@ -15,6 +15,8 @@ struct Target {
 }
 pub(crate) struct GroupInner {
     pub(super) name: String,
+    /// The owning system (introspection).
+    pub(super) system: crate::introspection::SystemId,
     pub(super) profile: ExecutionProfile,
     pub(super) state: Mutex<GroupState>,
     targets: Vec<Target>,
@@ -32,6 +34,7 @@ impl GroupInner {
     /// need OS threads and are rejected.
     #[cfg(spawned_sim)]
     pub(super) fn new(
+        system: crate::introspection::SystemId,
         name: String,
         profile: ExecutionProfile,
         borrowed: Option<Handle>,
@@ -46,6 +49,7 @@ impl GroupInner {
         let (done_tx, done) = watch::channel(false);
         let handle = borrowed.unwrap_or_else(rt::sim::ambient_handle);
         Ok(Arc::new(Self {
+            system,
             name,
             profile,
             state: Mutex::new(GroupState {
@@ -67,6 +71,7 @@ impl GroupInner {
     }
     #[cfg(not(spawned_sim))]
     pub(super) fn new(
+        system: crate::introspection::SystemId,
         name: String,
         profile: ExecutionProfile,
         borrowed: Option<Handle>,
@@ -131,10 +136,14 @@ impl GroupInner {
                                     if let Err(payload) = std::panic::catch_unwind(
                                         std::panic::AssertUnwindSafe(|| handle.block_on(future)),
                                     ) {
-                                        tracing::error!(
-                                            "native actor root unwound: {}",
-                                            crate::error::panic_message(&*payload)
-                                        );
+                                        // User code (the payload's destructor,
+                                        // a subscriber) must not end this
+                                        // worker: later actors run on it.
+                                        let message = crate::error::panic_message(&*payload);
+                                        crate::mailbox::dispose_panic(payload);
+                                        crate::actor_cleanup::log_safely(|| {
+                                            tracing::error!("native actor root unwound: {message}");
+                                        });
                                     }
                                 }
                             })
@@ -193,6 +202,7 @@ impl GroupInner {
             None
         };
         Ok(Arc::new(Self {
+            system,
             name,
             profile,
             state: Mutex::new(GroupState {
@@ -231,20 +241,69 @@ impl GroupInner {
             Ok(start)
         }
     }
+    /// The attached actors not yet published, and the scopes whose actor is
+    /// published while helpers keep them (introspection, tier 0). The group
+    /// lock is held only to copy the scopes; each scope's lock only to take
+    /// its handle; no lock is held across `info()`.
+    fn listing(&self) -> (bool, Vec<crate::ChildHandle>, usize) {
+        let (closing, scopes) = {
+            let state = lock(&self.state);
+            (
+                state.closing,
+                state.scopes.values().cloned().collect::<Vec<_>>(),
+            )
+        };
+        let mut live = Vec::new();
+        let mut draining = 0;
+        for child in scopes.iter().filter_map(|scope| scope.child()) {
+            if child.exit_reason().is_some() {
+                draining += 1;
+            } else {
+                live.push(child);
+            }
+        }
+        live.sort_by_key(crate::ChildHandle::id);
+        (closing, live, draining)
+    }
+    pub(super) fn actors(&self) -> Vec<crate::introspection::ActorInfo> {
+        self.listing()
+            .1
+            .iter()
+            .map(crate::ChildHandle::info)
+            .collect()
+    }
+    pub(super) fn snapshot(&self) -> crate::introspection::GroupSnapshot {
+        use crate::introspection::{Field, Unavailable};
+        let (closing, live, helpers_draining) = self.listing();
+        crate::introspection::GroupSnapshot {
+            name: self.name.clone(),
+            profile: self.profile.clone(),
+            worker_budget: self.profile.workers(),
+            closing,
+            actors: live.iter().map(crate::ChildHandle::info).collect(),
+            busy_workers: Field::Unavailable(Unavailable::Feature),
+            scheduling_delay: Field::Unavailable(Unavailable::Feature),
+            helpers_draining,
+        }
+    }
     pub(super) fn handle(&self, target: usize) -> Handle {
         self.targets[target].handle.clone()
     }
     pub(super) fn shard_count(&self) -> usize {
         self.targets.len()
     }
-    pub(super) fn dispatch<F>(&self, target: usize, future: F) -> Result<(), SystemError>
+    /// Hands the future back when the worker is gone.
+    pub(super) fn dispatch<F>(&self, target: usize, future: F) -> Result<(), WorkFuture>
     where
         F: Future<Output = ()> + Send + 'static,
     {
         match &self.targets[target].native {
             Some(sender) => sender
                 .send(Work::Actor(Box::pin(future)))
-                .map_err(|_| SystemError::Runtime("native worker is unavailable".into())),
+                .map_err(|refused| match refused.0 {
+                    Work::Actor(future) => future,
+                    Work::Stop => unreachable!("dispatch sends actors only"),
+                }),
             None => {
                 drop(self.targets[target].handle.spawn(future));
                 Ok(())
@@ -255,10 +314,13 @@ impl GroupInner {
         lock(&self.state).closing = true;
         self.maybe_finish();
     }
-    pub(super) fn remove_scope(&self, id: u64) {
+    pub(super) fn remove_scope(&self, id: u64, _trace: u64) {
         let removed = {
             let mut state = lock(&self.state);
             let removed = state.scopes.remove(&id);
+            crate::lifecycle_trace::start_emit(_trace, || {
+                crate::lifecycle_trace::StartEvent::new("SReleaseSlot", _trace)
+            });
             if let Some(scope) = &removed {
                 if let Some(free) = &mut state.free {
                     free.insert(scope.target);

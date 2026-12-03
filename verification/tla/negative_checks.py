@@ -333,6 +333,7 @@ START_CONTROLS = [
     ("MCStartTimeout", "ReadyAfterClose", "ReadyOnlyWhileOpen"),
     ("MCStartTimeout", "SkipEscalation", "KillBeforeDIsKilled"),
     ("MCStartTimeout", "SplitResolutionD", "IgnoredExitsNormal"),
+    ("MCStartTimeout", "AdminStopFailsInit", "ReadyReturnCommitsReady"),
     ("MCStartCap", "AdmitClosed", "AdmittedOnlyOpen"),
     ("MCStartCap", "IgnoreCap", "CapacityRespected"),
     ("MCStartCap", "EarlySlotRelease", "SlotHeldUntilReleased"),
@@ -357,6 +358,152 @@ def start_controls(tlc):
         named_fault(module, fault, invariant, tlc)
     for module, fault, prop in START_TEMPORAL_CONTROLS:
         named_temporal(module, fault, prop, tlc)
+
+
+def start_trace_controls(traces, tlc):
+    """Edits of recorded unified-start traces that Start.tla must reject
+    (design 16.2): each reintroduces a bug the start protocol excludes."""
+    by_name = {t["name"]: t for t in traces if t.get("schema") == "start-v1"}
+
+    def at(events, action, x=None, after=0, nth=1):
+        hits = [i for i, e in enumerate(events)
+                if i >= after and e["a"] == action and (x is None or e["x"] == x)]
+        return hits[nth - 1]
+
+    def move(events, src, dst):
+        events.insert(dst, events.pop(src))
+
+    def commit_after_started(events):
+        move(events, at(events, "SCommit"), at(events, "SStartedBegin"))
+    require_rejected(by_name["start_link_ready_then_stop"], commit_after_started,
+                     "edge committed after started() began", tlc)
+
+    def overlapping_names(events):
+        refused = events[at(events, "SRefuse", "already")]
+        refused["a"], refused["x"] = "SCommit", "U"
+    require_rejected(by_name["start_named_start_clash_and_release"], overlapping_names,
+                     "two children hold one name", tlc)
+
+    def release_after_competitor(events):
+        release = at(events, "SReleaseName")
+        competitor = at(events, "SCommit", after=release, nth=1)
+        move(events, release, competitor)
+    require_rejected(by_name["start_named_start_clash_and_release"], release_after_competitor,
+                     "name released after a competing commit of it", tlc)
+
+    def slot_before_publish(events):
+        move(events, at(events, "SReleaseSlot"), at(events, "SPublish"))
+    require_rejected(by_name["start_inherited_thread_group_capacity"], slot_before_publish,
+                     "slot released before publication", tlc)
+
+    def notice_without_delivery(events):
+        c = events[at(events, "SAnswer")]["c"]
+        events.append({"a": "PNotice", "c": c, "x": "monitor", "y": "", "z": "Normal", "f": False})
+    require_rejected(by_name["start_monitor_error_consumes_down"], notice_without_delivery,
+                     "Down of a failed start_monitor delivered", tlc)
+
+    def second_notice(events):
+        notice = at(events, "PNotice")
+        events.insert(notice + 1, dict(events[notice]))
+    require_rejected(by_name["start_link_ready_then_stop"], second_notice,
+                     "one notice delivered twice", tlc)
+
+    def managed_as_unmanaged(events):
+        events[at(events, "SCommit", "G")]["x"] = "U"
+    require_rejected(by_name["start_inherited_thread_group_capacity"], managed_as_unmanaged,
+                     "linked child not in its parent's group", tlc)
+
+    def exit_after_error(events):
+        answer = events[at(events, "SAnswer", "failed")]
+        events.append({"a": "PNotice", "c": answer["c"], "x": "link", "y": "",
+                       "z": "Panic", "f": False})
+    require_rejected(by_name["start_link_panic_in_started_trapping_parent"], exit_after_error,
+                     "Exit to a trapping parent after the start's error", tlc)
+
+    def answer_before_publication(events):
+        move(events, at(events, "SAnswer", "failed"), at(events, "SPublish"))
+    require_rejected(by_name["start_monitor_error_consumes_down"], answer_before_publication,
+                     "error answered before publication without a deadline", tlc)
+
+    def timer_after_ready(events):
+        resolved = at(events, "SResolve", "ready")
+        c = events[resolved]["c"]
+        events.insert(resolved + 1, {"a": "STimer", "c": c, "x": "won", "y": "", "z": "",
+                                     "f": False})
+    require_rejected(by_name["start_link_ready_then_stop"], timer_after_ready,
+                     "init timer wins after a ready commitment", tlc)
+
+    def requested_reason_reported(events):
+        events[at(events, "SAnswer", "failed")]["z"] = "Normal"
+    require_rejected(by_name["start_kill_and_admin_stop_during_started"],
+                     requested_reason_reported,
+                     "answer reports a reason other than the final Killed", tlc)
+
+    def admin_stop_fails_start(events):
+        # Revision 3's row 3: a stop during started() failed the start.
+        stop = at(events, "SAdminStop")
+        answer = events[at(events, "SAnswer", "ok", after=stop)]
+        answer["x"], answer["z"] = "failed", "Shutdown"
+    require_rejected(by_name["start_kill_and_admin_stop_during_started"],
+                     admin_stop_fails_start,
+                     "an administrative stop during started() fails the start", tlc)
+
+    def resolve_ignores_return(events):
+        # Review #291 item 2a: started() returned ready, yet the start
+        # resolved as an error (the decision must follow the return).
+        events[at(events, "SResolve", "error")]["x"] = "ready"
+    require_rejected(by_name["start_monitor_error_consumes_down"],
+                     resolve_ignores_return,
+                     "a ready return resolved as an error", tlc)
+
+    def deliver_as_drop(events):
+        # Review #291 item 2b/2c: the Normal notice owed to P is dropped.
+        events[at(events, "SPublish", "deliver")]["x"] = "drop"
+        del events[at(events, "PNotice")]
+    require_rejected(by_name["start_link_ready_then_stop"], deliver_as_drop,
+                     "a delivered notice recorded as dropped (and never delivered)", tlc)
+
+    def notice_never_delivered(events):
+        # Item 2c: the log ends with the notice disposed but not delivered.
+        del events[at(events, "PNotice")]
+    require_rejected(by_name["start_link_ready_then_stop"], notice_never_delivered,
+                     "a disposed notice never delivered to the live P", tlc)
+
+    def dispatch_failure_answered_ready(events):
+        # Review #291 item 1: the committed child the dispatch lost must
+        # resolve killed; a waiter answered `ok` with no ready child is wrong.
+        events[at(events, "SAnswer", "failed")]["x"] = "ok"
+    require_rejected(by_name["start_dispatch_failure_after_commit_kills_child"],
+                     dispatch_failure_answered_ready,
+                     "a lost dispatch answers the start ok", tlc)
+
+    def dispatch_failure_unkilled(events):
+        del events[at(events, "SKill")]
+    require_rejected(by_name["start_dispatch_failure_after_commit_kills_child"],
+                     dispatch_failure_unkilled,
+                     "a lost dispatch resolves killed without a kill", tlc)
+
+    def abandon_drops_diverted(events):
+        events[at(events, "SAbandon")]["f"] = False
+    require_rejected(by_name["start_abandon_after_publication_hands_on_exit"],
+                     abandon_drops_diverted, "abandoned wait drops the diverted Exit", tlc)
+
+    def continuation_after_message(events):
+        move(events, at(events, "SContinue"), at(events, "SHandle") + 1)
+    require_rejected(by_name["start_continuation_precedes_queued_messages"],
+                     continuation_after_message, "a message handled before the continuation", tlc)
+
+    def stopped_after_failed_init(events):
+        # v0.8: a ctx.stop in started() was a ready start that then exited.
+        resolved = events[at(events, "SResolve", "stopS")]
+        resolved["x"], resolved["y"], resolved["z"] = "ready", "ready", ""
+    require_rejected(by_name["start_link_stop_in_started_ends_nontrapping_parent"],
+                     stopped_after_failed_init, "Init::stop answered as a ready start", tlc)
+
+    def pending_without_deadline(events):
+        events.pop(at(events, "SDeadline"))
+    require_rejected(by_name["start_stuck_ignore_answers_pending"], pending_without_deadline,
+                     "pending answer before the cleanup deadline", tlc)
 
 INTROSPECTION_CONTROLS = [
     ("MCIntrospection", "CheckThenAct", "NoChargeFinishedTurn"),
@@ -412,6 +559,60 @@ def admission_controls(tlc):
         named_fault(module, fault, invariant, tlc)
     for module, fault, prop in ADMISSION_TEMPORAL_CONTROLS:
         named_temporal(module, fault, prop, tlc)
+
+
+def introspection_trace_controls(traces, tlc):
+    """Recorded status-turn traces (TraceIntrospection.tla), edited into the
+    bugs the design lists: each edit must be rejected."""
+    by_name = {t["name"]: t for t in traces if t.get("schema") == "introspection-v1"}
+
+    def at(events, action, x=None):
+        return next(i for i, e in enumerate(events)
+                    if e["a"] == action and (x is None or e["x"] == x))
+
+    def answer_after_skip(events):
+        # The callback runs although its admission found the slot closed.
+        events.insert(at(events, "Admit", "skip") + 1, {"a": "Answer", "x": "ok"})
+    require_rejected(by_name["introspection_status_skipped_after_timeout"], answer_after_skip,
+                     "status answered after its admission skipped it", tlc)
+
+    def answer_outside_turn(events):
+        # The status answered before its turn (inside another one).
+        answer = events.pop(at(events, "Answer"))
+        events.insert(at(events, "Dispatch", "status"), answer)
+    require_rejected(by_name["introspection_status_between_turns"], answer_outside_turn,
+                     "status answered outside its own turn", tlc)
+
+    def panic_ends_actor(events):
+        # A caught callback panic treated as a handler panic.
+        events[at(events, "End", "status")] = {"a": "Panic", "x": "turn"}
+    require_rejected(by_name["introspection_callback_panic_contained"], panic_ends_actor,
+                     "a caught callback panic ends the actor", tlc)
+
+    def answered_twice(events):
+        # A queued status request answered in a turn after D answered it.
+        events.insert(at(events, "Die"), {"a": "Answer", "x": "ok"})
+    require_rejected(by_name["introspection_status_queued_at_death_after_kill"], answered_twice,
+                     "a status request answered besides its discharge at D", tlc)
+
+    def dispatch_after_kill(events):
+        # The kill recorded before the dispatch it must prevent.
+        kill = events.pop(at(events, "Kill"))
+        events.insert(at(events, "Dispatch"), kill)
+    require_rejected(by_name["introspection_status_queued_at_death_after_kill"],
+                     dispatch_after_kill, "dispatch after a kill", tlc)
+
+    def stopped_after_kill(events):
+        # stopped() decided after a kill.
+        events[at(events, "Exit", "skip")]["x"] = "run"
+    require_rejected(by_name["introspection_status_queued_at_death_after_kill"],
+                     stopped_after_kill, "stopped() run after a kill", tlc)
+
+    def wrong_reason(events):
+        # A kill during stopped() lost to Normal.
+        events[at(events, "Die")]["x"] = "Shutdown"
+    require_rejected(by_name["introspection_kill_during_stopped"], wrong_reason,
+                     "a kill during stopped() not the final reason", tlc)
 
 
 def disposal_trace_controls(traces, tlc, directory):
@@ -843,9 +1044,58 @@ def main():
     model_fault("MCCohortsAll", "FirstStartRetry", args.tlc, invariant="Safety")
     # Rank 5f: v0.7 charged every rebuilt child of a round.
     named_fault("MCCohortsAll", "PerChildCharge", "RoundCharged", args.tlc)
+    # V3: a round gave up on a stopped child after one interval, without
+    # the kill (the bug fixed with CKill/CStuck).
+    named_fault("MCCohortsAll", "StuckWithoutKill", "StuckOnlyAfterKill", args.tlc)
+    stuck = next(t for t in traces if t["name"] == "collateral-stuck-OneForAll")
+    def stuck_without_kill(events):
+        events.remove(next(e for e in events if e["a"] == "CKill"))
+    require_rejected(stuck, stuck_without_kill,
+                     "a collateral child's slot stuck without its kill", args.tlc)
+    killed = next(t for t in traces if t["name"] == "collateral-killed-RestForOne")
+    def stuck_before_its_kill(events):
+        kill = next(i for i, e in enumerate(events) if e["a"] == "CKill")
+        events.insert(kill, dict(events[kill], a="CStuck"))
+    require_rejected(killed, stuck_before_its_kill,
+                     "a collateral child's slot stuck before its kill", args.tlc)
     for label, pattern, replacement in SUPERVISION_S1_CONTROLS:
         spec_mutation("MCSupervision", "Supervision.tla", label, pattern, replacement,
                       "RestartFollowsPolicy", args.tlc)
+    # V3 under OneForOne: a stopped child given up on (stuck) after one
+    # interval, without the kill (the round-stop bug, here on a stop turn).
+    spec_mutation("MCSupervision", "Supervision.tla", "StuckWithoutKill",
+                  r'(CleanupStuck\(c\) ==\s*/\\ pc\[c\] \\in \{"cleanup", "killing")\}',
+                  r'\1, "stopping"}', "StuckOnlyAfterKill", args.tlc)
+    # v0.8's supervisor wait: it gave up on a stopped child at one
+    # shutdown_timeout, racing the controller's kill.
+    spec_mutation("MCSupervision", "Supervision.tla", "AbandonBeforeKill",
+                  r'pc\[sidx\] \\notin \{"stopping", ', r'pc[sidx] \\notin {',
+                  "StuckOnlyAfterKill", args.tlc)
+    # V3 for a generation stopped before publication: its cleanup stuck
+    # after one interval without the kill (planted bug 40), and the
+    # supervisor's wait giving up on it before the kill.
+    spec_mutation("MCSupervision", "Supervision.tla", "UnpublishedStuckWithoutKill",
+                  r'(CleanupStuck\(c\) ==\s*/\\ pc\[c\] \\in \{"cleanup", "killing")\}',
+                  r'\1, "abandoned"}', "StuckOnlyAfterKill", args.tlc)
+    spec_mutation("MCSupervision", "Supervision.tla", "AbandonUnpublishedBeforeKill",
+                  r'pc\[sidx\] \\notin \{"stopping", "abandoned", "constructing"\}',
+                  r'pc[sidx] \\notin {"stopping"}', "StuckOnlyAfterKill", args.tlc)
+    unpublished = next(t for t in traces if t.get("name") == "unpublished_stuck")
+    def unpublished_stuck_without_kill(events):
+        events.remove(next(e for e in events if e["a"] == "CleanupKill"))
+    require_rejected(unpublished, unpublished_stuck_without_kill,
+                     "an unpublished generation stuck without its kill", args.tlc)
+    stuck = next(t for t in traces if t.get("name") == "shutdown_deadline_slow_stop")
+    def stop_stuck_without_kill(events):
+        events.remove(next(e for e in events if e["a"] == "CleanupKill"))
+    require_rejected(stuck, stop_stuck_without_kill,
+                     "a stopped child's slot stuck without its kill", args.tlc)
+    killed = next(t for t in traces if t.get("name") == "shutdown_kill")
+    def stop_stuck_before_its_kill(events):
+        kill = next(i for i, e in enumerate(events) if e["a"] == "CleanupKill")
+        events.insert(kill, dict(events[kill], a="CleanupStuck"))
+    require_rejected(killed, stop_stuck_before_its_kill,
+                     "a stopped child's slot stuck before its kill", args.tlc)
     deferred = next(t for t in traces if t["name"] == "ready_exit_deferred")
     def decide_at_once(events):
         # v0.7: no deferral; the restart decision is taken during startup,
@@ -885,6 +1135,8 @@ def main():
     reply_trace_controls(traces, args.tlc)
     disposal_trace_controls(traces, args.tlc, args.traces)
     lifecycle_trace_controls(traces, args.tlc)
+    start_trace_controls(traces, args.tlc)
+    introspection_trace_controls(traces, args.tlc)
     for module, fault, invariant in LIFECYCLE_CONTROLS:
         named_fault(module, fault, invariant, args.tlc)
     for module, fault, invariant in INTROSPECTION_CONTROLS:

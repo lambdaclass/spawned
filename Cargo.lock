@@ -33,15 +33,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bank_threads"
-version = "0.1.0"
-dependencies = [
- "spawned-concurrency",
- "spawned-rt",
- "tracing",
-]
-
-[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -69,28 +60,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "blocking_genserver"
-version = "0.1.0"
-dependencies = [
- "spawned-concurrency",
- "spawned-rt",
- "tracing",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "46c5e41b57b8bba42a04676d81cb89e9ee8e859a1a66f80a5a72e1cb76b34d43"
-
-[[package]]
-name = "busy_genserver_warning"
-version = "0.1.0"
-dependencies = [
- "spawned-concurrency",
- "spawned-rt",
- "tracing",
-]
 
 [[package]]
 name = "bytes"
@@ -133,15 +106,6 @@ dependencies = [
 
 [[package]]
 name = "chat_room"
-version = "0.1.0"
-dependencies = [
- "spawned-concurrency",
- "spawned-rt",
- "tracing",
-]
-
-[[package]]
-name = "chat_room_threads"
 version = "0.1.0"
 dependencies = [
  "spawned-concurrency",
@@ -240,16 +204,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "exit_reason"
-version = "0.1.0"
-dependencies = [
- "spawned-concurrency",
- "spawned-rt",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
 name = "fastrand"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -284,9 +238,9 @@ checksum = "00b0228411908ca8685dba7fc2cdd70ec9990a6e753e89b6ac91a84c40fbaf4b"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -967,15 +921,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ping_pong_threads"
-version = "0.1.0"
-dependencies = [
- "spawned-concurrency",
- "spawned-rt",
- "tracing",
-]
-
-[[package]]
 name = "pkg-config"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1291,7 +1236,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
 dependencies = [
  "serde_core",
- "serde_derive",
 ]
 
 [[package]]
@@ -1391,15 +1335,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "signal_test_threads"
-version = "0.1.0"
-dependencies = [
- "spawned-concurrency",
- "spawned-rt",
- "tracing",
-]
-
-[[package]]
 name = "slab"
 version = "0.4.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1431,6 +1366,8 @@ dependencies = [
  "spawned-rt",
  "spawned-test",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1914,20 +1851,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "updater_threads"
-version = "0.1.0"
-dependencies = [
- "reqwest",
- "spawned-concurrency",
- "spawned-rt",
- "tracing",
-]
-
-[[package]]
 name = "url"
-version = "2.5.7"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08bc136a29a3d1758e07a9cca267be308aeebf5cfd5a10f3f67ab2097683ef5b"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",

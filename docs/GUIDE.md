@@ -26,6 +26,7 @@ or model that checks each one, are collected in the
 - [spawned-rt](#spawned-rt)
 - [Links, monitors and exit signals](#links-monitors-and-exit-signals) (v0.8)
 - [Execution groups and supervision](#execution-groups-and-supervision) (v0.7)
+- [Introspection](#introspection) (v0.9)
 - [Metrics](#metrics)
 - [Testing your actors](#testing-your-actors)
 - [Experimental in 0.8](#experimental-in-08)
@@ -37,7 +38,7 @@ or model that checks each one, are collected in the
 
 Every actor goes through three phases:
 
-1. **`started()`** — called once before the actor begins processing messages. Use this for initialization: starting timers, registering with the registry, etc.
+1. **`started()`** — called once before the actor begins processing messages. Use this for initialization: starting timers, opening resources, etc. It may fail or opt out (`Result`, `Init`; see [Starting an actor](#starting-an-actor-v09)); a failed start never runs `stopped()`.
 2. **Message loop** — the actor processes messages one at a time via `Handler<M>` implementations.
 3. **`stopped()`** — called once after the message loop exits, unless the exit was a kill or an exit signal (see [When `stopped()` does not run](#when-stopped-does-not-run)). Use this for cleanup.
 
@@ -161,7 +162,7 @@ As in OTP (`terminate/2` runs only for exits the process takes itself), `stopped
 
 - a kill (`ChildHandle::kill()`, `exit(Kill)`, a supervisor's kill escalation at `shutdown_timeout`), unless `stopped()` already began;
 - an untrapped exit signal or link notice (`ChildHandle::exit(reason)`, a linked peer's abnormal exit);
-- a supervisor's or system's shutdown, or a `start_linked` parent's exit, to an actor that does **not** trap exits: the parent's exit is an exit signal (design E3);
+- a supervisor's or system's shutdown, or a `start_link` parent's exit, to an actor that does **not** trap exits: the parent's exit is an exit signal (design E3);
 - the runtime dropping the actor (`Killed`).
 
 Every skip is logged at `debug` with `event = "stopped_skipped"`, the actor id and type, `cause` (`kill`, `exit_signal` or `runtime_drop`) and `reason`. The log is emitted whether or not the actor overrides `stopped()` (there is no cheap way to tell), so filter on the actor type. The lifecycle trace (feature `lifecycle-trace`) records the same decision as `Hook` `skip`.
@@ -185,6 +186,20 @@ async fn handle_work(&mut self, msg: Work, ctx: &Context<Self>) -> Result<(), Re
     // ...
 }
 ```
+
+A long-running handler (or a helper or piped job) that should wind down when the actor is asked to stop can await `ctx.stopping()` (tasks mode). It resolves once `exit_pending()` is `true`, for the same events, and is ready at once if it already is (including in `stopped()`). The future is `Send + 'static`, so it can go into `tokio::select!`, `ctx.pipe` or `ctx.spawn_helper`. It does not preempt anything: the handler chooses what to do, and the actor exits after the handler returns. A kill wakes it too, but a killed actor still waits for the handler to return. An actor that never calls it pays nothing.
+
+```rust
+#[request_handler]
+async fn handle_fetch(&mut self, msg: Fetch, ctx: &Context<Self>) -> Result<Page, Refused> {
+    tokio::select! {
+        page = self.fetch(msg) => Ok(page),
+        () = ctx.stopping() => Err(Refused::ShuttingDown),
+    }
+}
+```
+
+Threads mode has no `stopping()`: a blocking handler cannot wait for its work and a stop at the same time, so it checks `ctx.exit_pending()` between chunks of work.
 
 State that must be released on every exit, including kills and runtime drops, belongs in `Drop`.
 
@@ -211,6 +226,7 @@ State that must be released on every exit, including kills and runtime drops, be
 | `ctx.exit(&child_handle, reason)` | Send an exit signal from this actor (OTP `exit/2`) |
 | `ctx.trap_exit(bool)` | Receive exit signals and link notices as `Exit` messages instead of exiting |
 | `ctx.exit_pending()` | Whether this actor's exit has begun or a parent exit is queued |
+| `ctx.stopping()` | Future resolved once `exit_pending()` is `true` (tasks mode; `Send + 'static`, for `select!`) |
 | `ctx.spawn_helper(future)` / `ctx.spawn_blocking_helper(f)` | Actor-owned helper tasks, cancelled and joined before cleanup completes (v0.7) |
 | `ctx.register_name(name)` | Register this actor under a name, released with its generation (v0.7) |
 | `ctx.execution_group()` | The `ExecutionGroup` a managed actor runs on (v0.7) |
@@ -248,19 +264,113 @@ async fn handle_tick(&mut self, _msg: Tick, ctx: &Context<Self>) {
 | `actor_ref.id()` | The actor's `ActorId` |
 | `actor_ref.child_handle()` | Type-erased `ChildHandle` for monitors, links and exit observation |
 | `actor_ref.exit_reason()` / `actor_ref.wait_exit()` | The `ExitReason` once stopped |
-| `actor_ref.ready()` | Wait until a managed actor's `started()` completed (v0.7) |
+| `actor_ref.ready()` | The instance's committed startup result: `Ok(())` once ready, or the start's error (`StartError::Ignored` for `Init::ignore()`; every placement, v0.9) |
 | `actor_ref.mailbox_depth()` | Queued messages (with the `metrics` feature) |
 
-### Starting an actor
+### Starting an actor (v0.9)
+
+The verbs are OTP's ([design](design/unified-start.md)):
+
+| Verb | Waits for `started()` | Link/monitor | Placement | OTP |
+|---|---|---|---|---|
+| `a.spawn()` | no (`ready()` reports later) | no | unmanaged `Backend::Async` | `proc_lib:spawn` |
+| `a.start().await` | yes | no | unmanaged `Backend::Async` | `gen_server:start` |
+| `a.start_link(&ctx).await` | yes | linked to `ctx`'s actor before `started()` | the parent's | `gen_server:start_link` |
+| `a.start_monitor(&ctx).await` | yes | monitored by `ctx`'s actor | the parent's | `gen_server:start_monitor` |
+| `a.with_options(opts).<verb>` | as the verb | as the verb | `opts` (`group`, `backend`, `placement_of`), else as the verb | `spawn_opt`, `{local, Name}`, `{timeout, T}` |
 
 ```rust
-use spawned_concurrency::tasks::ActorStart as _;
+use spawned_concurrency::tasks::{ActorStart as _, Backend, StartOptions};
+use spawned_concurrency::{StartError, StartOutcome};
 
-let actor_ref = MyActor::new().start();
-
-// tasks mode: choose a backend
-let actor_ref = MyActor::new().start_with_backend(Backend::Thread);
+let actor = MyActor::new().spawn();                              // no wait
+let actor = MyActor::new().start().await?;                       // waits for started()
+let actor = MyActor::new().with_options(Backend::Thread).spawn()?;
+let actor = MyActor::new().with_options(&group).spawn()?;        // an ExecutionGroup
+let actor = MyActor::new()
+    .with_options(StartOptions::new().name("rpc").init_timeout(Duration::from_secs(5)))
+    .start()
+    .await?;
 ```
+
+A waiting start answers `Ok(actor)` when `started()` returned ready (`Ok((actor,
+monitor_ref))` for `start_monitor`), or a `StartError`. `Init::ignore()`
+answers `Err(StartError::Ignored { .. })`: OTP's `ignore`, not a failure
+(`StartError::is_ignored`), carried in the error so that the common case reads
+`a.start().await?`. A caller that treats `ignore` as a success converts any
+verb's result, or `ready()`'s, with `StartOutcome::from_result`:
+
+```rust
+match StartOutcome::from_result(Worker::new().start_link(&ctx).await)? {
+    StartOutcome::Started(worker) => self.worker = Some(worker),
+    StartOutcome::Ignored { .. } => {} // disabled by configuration
+}
+```
+
+Stage 1 runs in the call (before any `.await`), so a dropped
+`Starting` still started the actor; dropping it only abandons the wait.
+`Starting::actor_ref()` gives the not-yet-ready instance.
+
+**Results** (`StartError`). Stage 1 refusals create nothing: `Closed`,
+`Capacity`, `AlreadyStarted { name, existing }`, `ParentExited`,
+`InvalidOptions`, `System`. After the child existed: `InitFailed { cause }`
+(`Err(e)` or `Init::error(e)`, the child ended `Normal`), `InitExited {
+reason }` (a kill, an untrapped exit signal, a panic, `ctx.stop*` or
+`Init::stop` during `started()`; `reason` is the final one),
+`InitTimeout`, and `Ignored` (not a failure: the child ended `Normal`). An
+error is answered only after the child's publication: its
+state is dropped, its notices are sent and its name is free, so a retry never
+overlaps it. If its destructor hangs past the cleanup deadline (5 s
+unmanaged), the answer carries `pending: Some(handle)`.
+
+**Fallible `started()`.** It may return `()`, `Result<(), E: Display>`,
+`Result<Init<Self>, E>` or `Init<Self>`:
+
+```rust
+#[started]
+async fn started(&mut self, ctx: &Context<Self>) -> Result<Init<Self>, std::io::Error> {
+    let socket = bind(self.port).await?;            // Err(e): InitFailed
+    if self.disabled { return Ok(Init::ignore()); } // Err(StartError::Ignored)
+    self.socket = Some(socket);
+    Ok(Init::continue_with(Handshake))              // ready; Handshake runs first
+}
+```
+
+No failed start runs `stopped()` (OTP skips `terminate/2` when `init/1`
+fails): release what `started()` acquired before returning an error, or hold
+it in RAII guards. `ctx.stop()` inside `started()` is the same as returning
+`Init::stop(Normal)`. An administrative stop (`ChildHandle::stop`) that
+arrives while `started()` runs waits for it, as OTP's `gen_server:stop`: the
+start succeeds, then the actor stops through `stopped()`. `Init::continue_with(msg)` (OTP `handle_continue`) handles
+`msg` before any mailbox entry, including messages sent while `started()`
+ran; readiness is committed before it, so it is not a barrier against
+termination.
+
+**Links and monitors at start.** `start_link`/`start_monitor` commit the edge
+atomically with the start, before `started()`; a parent whose exit began is
+refused (`ParentExited`). A parent killed (or hit by an untrapped exit
+signal) while it waits for the child's `started()` stops waiting at once:
+the start answers `ParentExited` and the parent's turn ends, as in OTP the
+caller dies without waiting for `init/1`; the child gets the parent's exit
+through its link. A failed start's `Exit` (trapping parent) or `Down`
+is consumed by the error; a non-trapping parent still exits on a
+non-`Normal` failure, as the link kills the caller in OTP. An init timeout
+never reaches a waiting parent. The waiting parent's turn is blocked: a
+request from the child's `started()` back to its parent waits for its
+timeout (as `gen_server:call` from `init/1`).
+
+**Placement.** `start_link` and `start_monitor` place the child in the
+parent's placement (its group and shard, or its backend; no fallback: a
+closed or full group fails the start). `spawn` and `start` never inherit;
+`StartOptions::placement_of(&ctx)` opts in.
+
+**Names.** `StartOptions::name` takes a typed `Name<A>` (`Name::new("x")` is
+`const`): committed with the start (a clash is `AlreadyStarted` with the
+holder's handle), found with `Name::whereis()`, released at publication
+before any notice or answer.
+
+threads mode has the same verbs; the waiting ones block and return
+`Result<T, StartError>`, and `StartOptions` has no placement.
 
 ---
 
@@ -292,9 +402,9 @@ requirement, then measure the application.
 ```rust
 use spawned_concurrency::tasks::{ActorStart as _, Backend};
 
-let a = MyActor::new().start();                                // async on Tokio
-let b = MyActor::new().start_with_backend(Backend::Blocking);  // blocking I/O
-let c = MyActor::new().start_with_backend(Backend::Thread);    // dedicated thread
+let a = MyActor::new().spawn();                                   // async on Tokio
+let b = MyActor::new().with_options(Backend::Blocking).spawn()?;  // blocking I/O
+let c = MyActor::new().with_options(Backend::Thread).spawn()?;    // dedicated thread
 ```
 
 `Backend::Async` emits a tracing warning (debug builds only) if a poll takes
@@ -351,8 +461,9 @@ budgeted runtimes use [execution groups](#execution-groups-and-supervision).
 Public owned parked pinned shards and bounded native pools are described under
 [execution groups](#execution-groups-and-supervision). The private research
 selectors (pinned and spinning shards, alternative schedulers) are not part of
-the published crates; they live in `benchmarks/experiments` (see
-[benchmarks](../benchmarks/README.md#experiments)), and Tokio stays the default. Their measurements and reproduction guides are
+the published crates (they were removed after the study, last at `bf59ace0`;
+see [benchmarks](../benchmarks/README.md#removed-experiments)), and Tokio
+stays the default. Their measurements and reproduction guides are
 archived in [the backend notes](https://github.com/lambdaclass/spawned/blob/efba24340a01df82f872ec422b9dbaf48f897b04/legacy/docs/BACKENDS.md) and the
 [backend research index](https://github.com/lambdaclass/spawned/blob/efba24340a01df82f872ec422b9dbaf48f897b04/legacy/research/backend-experiments/README.md).
 
@@ -764,8 +875,16 @@ async fn on_checked(&mut self, msg: Checked, _ctx: &Context<Self>) {
 // Delegation: the obligation and its credit stay here.
 let token = reply.defer()?;
 let downstream = other.send_request(Lookup(key), token.deadline()); // same deadline as our caller
-ctx.pipe_reply(JobOptions::new(), token, |_| async move { downstream?.await }, |res, token| Delegated { res, token })?;
+ctx.forward(JobOptions::new(), token, |_| async move { downstream?.await })?;
 ```
+
+- `ctx.forward` (tasks mode) is delegation with no message type or
+  handler: the job's `Ok(value)` answers the caller in a later turn of this
+  actor, fenced at stop as any job result is (an exit first answers
+  `ActorStopped`). `Err(Overloaded)` answers `Overloaded`; any other error,
+  a panic or the job's deadline drops the token (`ReplyDropped`). Use
+  `ctx.pipe_reply` with your own `done` message when the answer needs the
+  actor's state.
 
 - Four calls, one per shape: `ctx.pipe` (async work), `ctx.pipe_blocking`,
   `ctx.pipe_reply` and `ctx.pipe_reply_blocking` (linked to a deferred
@@ -929,7 +1048,9 @@ pub enum ActorError {
 Wraps tokio primitives. Under `--cfg spawned_sim` every timer and task here
 runs on the deterministic simulator (virtual time), so code that uses these
 instead of `tokio::time` / `tokio::spawn` directly is testable with
-`#[sim_test]` ([docs/TESTING.md](TESTING.md)):
+`#[spawned_concurrency::sim_test]` (`cargo sim-test` in this repository;
+`#[sim_test(sim_only)]` for a test that exists only under the simulator; see
+[docs/TESTING.md](TESTING.md#seeds-and-decision-tapes-under---cfg-spawned_sim)):
 
 | Item | Description |
 |------|-------------|
@@ -1016,7 +1137,7 @@ produces `Killed`.
 
 Links are bidirectional. Use `ctx.link(&child_handle)` and
 `ctx.unlink(&child_handle)` for existing actors, or
-`child.start_linked(&parent_ctx)`, which links before the child's `started()`
+`child.start_link(&parent_ctx)`, which links before the child's `started()`
 and makes the caller its parent. Repeated links and links to oneself are
 no-ops. When a linked actor dies, each peer receives a link notice with its
 final reason, under the same rules as an exit signal except that a `Kill`
@@ -1062,8 +1183,8 @@ example from a helper that outlives it) is inert: no record and no notice.
 ### Parent exits
 
 An actor's parent is fixed when it starts: the actor passed to
-`start_linked`, the supervisor of a supervised child, or the `ActorSystem` of
-a standalone `start_on` actor; a plain `.start()` actor has none. A signal
+`start_link`, the supervisor of a supervised child, or the `ActorSystem` of
+a standalone actor started in a group; a plain `.spawn()` actor has none. A signal
 from the parent to a **trapping** actor is queued as a parent exit: when
 dispatched, the actor exits with that reason (`Normal` included) and
 `stopped()` runs; `exit_received` never sees it. A non-trapping actor treats
@@ -1117,7 +1238,7 @@ Callers see the same final reason: see [Error Handling](#error-handling)
 ## Execution groups and supervision
 
 Available in v0.7.0. These are opt-in capabilities for async actors;
-ordinary `.start()`, message types, handlers and protocols retain their behavior.
+ordinary `.spawn()`, message types, handlers and protocols retain their behavior.
 Parked async pools, persistent native actor-thread pools and parked Linux pinned
 shards share the same ownership API. Supervisors support nested child specs,
 OneForOne, OneForAll and RestForOne. Spinning remains experimental.
@@ -1132,8 +1253,7 @@ use std::time::Duration;
 let system = ActorSystem::new()?;
 let critical = system.async_group("critical", 1)?;
 let background = system.async_group("background", 3)?;
-let actor = MyActor::new().start_on(&critical)?;
-actor.ready().await?;
+let actor = MyActor::new().with_options(&critical).start().await?;
 let report = system.shutdown(Duration::from_secs(5)).await;
 assert!(report.complete);
 ```
@@ -1169,7 +1289,7 @@ or Flux broadcast/loss semantics are introduced.
 let roots = system.thread_group("blocking", 4)?;
 let cpus = spawned_rt::tasks::affinity::available_cpus()?; // Linux
 let pipeline = system.pinned_group("pipeline", cpus.into_iter().take(2).collect())?;
-let stage = MyActor::new().start_on(&pipeline.shard(0)?)?;
+let stage = MyActor::new().with_options(&pipeline.shard(0)?).spawn()?;
 ```
 
 Actors started through `ctx.execution_group()` retain explicit pinned-shard placement. Native thread slots are exclusive, so a native actor’s context-derived group admits a new actor on any free slot instead of inheriting its occupied slot. Use `group.shard(i)` when reserving a particular native slot explicitly.
@@ -1217,13 +1337,13 @@ threads/resources alive indefinitely; the host decides process-level escalation.
 
 To adopt ownership incrementally, use
 `system.async_group_on("client", &tokio::runtime::Handle::current())?` and
-`actor.start_on(&group)`. Group shutdown closes admission and joins only managed
+`actor.with_options(&group).spawn()`. Group shutdown closes admission and joins only managed
 actors and their registered helpers. It leaves the borrowed runtime and ambient
-`.start()`/`tokio::spawn` tasks running. Keep the runtime alive and driven until
+`.spawn()`/`tokio::spawn` tasks running. Keep the runtime alive and driven until
 cleanup completes; cloning a Tokio handle does not keep its runtime alive. On a
 current-thread runtime, keep calling `Runtime::block_on` while awaiting shutdown.
 Use an owned `async_group` for independent scheduling capacity and runtime
-lifetime guarantees. Ambient `.start()` remains unmanaged, including inside a
+lifetime guarantees. Ambient `.spawn()` remains unmanaged, including inside a
 managed handler; use `ctx.execution_group().start(...)` for owned child work.
 
 The restart limit counts restart actions across the supervisor, as OTP's
@@ -1289,7 +1409,7 @@ If a managed actor's admission closes before `started()` begins, neither
 `started()` nor `stopped()` runs; the unstarted state and queued messages are
 dropped. This applies to standalone `start_on` actors as well as supervised
 children. Resources acquired by a constructor must therefore be released by
-Drop, not only by `stopped()`. Legacy unmanaged `.start()` and synchronous
+Drop, not only by `stopped()`. Unmanaged `.spawn()` and synchronous
 `threads` actors retain their behavior of running both hooks after an early
 cooperative stop, provided startup itself succeeds.
 Failed readiness waits for the actual startup outcome, so a non-returning hook
@@ -1476,7 +1596,7 @@ automatic durable state recovery nor exactly-once effects.
 ### Owned helpers and registrations
 
 `Context::spawn_helper` and `spawn_blocking_helper` require an actor started with
-`start_on(&group)` (or by a supervisor). An ambient `.start()` returns
+`with_options(&group)` (or by a supervisor). An ambient `.spawn()` returns
 `SystemError::UnmanagedActor` from these methods, even inside a Tokio runtime.
 Use an ActorSystem to establish cleanup ownership; no detached fallback is used.
 
@@ -1504,7 +1624,7 @@ registered helpers finish cleanup. Guard removal checks an ownership nonce so
 an old generation cannot delete a newer registration. Named registry instances
 and transparent reference rebinding are not implemented.
 
-Arbitrary `tokio::spawn`, nested blocking/native work and ambient `.start()` do not
+Arbitrary `tokio::spawn`, nested blocking/native work and ambient `.spawn()` do not
 automatically enroll in a scope. Track them explicitly or accept their unmanaged
 lifetime. An ambient actor created inside a group may be aborted by runtime
 teardown without running `stopped()`. Actor `join()` still waits for that actor;
@@ -1536,8 +1656,234 @@ enable the test-only `failpoints` feature in dev-dependencies and arm named
 sites from tests; see [failpoints](TESTING.md#failpoints). Never enable it in
 production builds.
 
+## Introspection
 
+What is each actor doing, and what is it linked to? `info()` answers that
+on a live process, the way OTP's `process_info/1` does
+([design](design/introspection.md), semantics section 13). It is free on the
+default path: nothing is added to send, dispatch or a turn.
 
+```rust
+use spawned_concurrency::introspection::Lifecycle;
+
+let info = actor.info(); // on an ActorRef, a Context or a ChildHandle
+println!("{} {} {:?} {:?}", info.id, info.actor_type, info.label, info.lifecycle);
+if info.lifecycle == Lifecycle::InTurn { /* busy with a turn */ }
+```
+
+`info()` is **out of band**: it reads shared state and short metadata locks
+and never queues behind the mailbox or waits for a turn, so it answers while a
+handler is wedged (an ordinary request would time out). Each field of one
+`ActorInfo` is read once, not all at one instant.
+
+| Field | Meaning (OTP) |
+|---|---|
+| `id`, `actor_type` | identity and `type_name` (`initial_call`) |
+| `label` | set with `ctx.set_label(..)` (OTP 27 `proc_lib:set_label`) |
+| `name` | the first registry name the actor holds (`registered_name`); a value stored with plain `registry::register` is not tied to an actor |
+| `lifecycle` | `Starting` (in `started()`), `Idle`, `InTurn`, `Exiting` (exit began; `stopped()` may run), `Dead { reason, published }` |
+| `trap_exit`, `links`, `monitors` | as in OTP; `ChildHandle::links()` and `monitors()` list the ids |
+| `parent` | `None` (bare start), `Actor(id)` (`start_linked`), `System` (an execution group or a supervisor) |
+| `supervisor` | `ChildSpec` name, generation and restarts of a supervised instance |
+| `system`, `placement` | the `ActorSystem` (`system.id()`) and the backend or execution group |
+| `deferred_outstanding`, `jobs_running` | live `ReplyTo` tokens and running pipe-to-self jobs |
+| `activity`, `mailbox` | tier 1, with the `introspection` feature (below); `Unavailable(Feature)` without it |
+
+`Dead { published: false }` is the window between the death point and
+publication: every caller is already answered and sends get `NoProc`, but the
+state's destructor (or a queued payload's) is still running, so `wait_exit()`
+is not ready yet. A destructor that hangs shows up here.
+
+**Tier 1: what the turn is and how much is queued.** With
+`features = ["introspection"]`, `info()` also answers "stuck on what, for
+how long, with how much queued":
+
+```rust
+use spawned_concurrency::introspection::{ActivityKind, Rank};
+
+let info = actor.info();
+if let Some(activity) = info.activity.value() {
+    // kind: Started, MessageTurn, ExitReceived, Status, Stopped or Idle
+    println!("{:?} turn {} handling {:?} for {:?}",
+        activity.kind, activity.turn.0, activity.message, activity.age);
+}
+if let Some(mailbox) = info.mailbox.value() {
+    println!("{} queued ({} accepted, {} dequeued, {} discarded)",
+        mailbox.len, mailbox.accepted, mailbox.dequeued, mailbox.discarded);
+}
+// recon-style rankings over a process-wide snapshot:
+let deepest = spawned_concurrency::introspection::snapshot().top(Rank::MailboxLen, 10);
+```
+
+The activity is one consistent read of the current (or last) turn: its id
+(one per activity, `started()` is 1), the message type, the age, and for
+tasks-mode actors whether the turn is inside a poll (`InPoll { age }`, a
+handler blocking its thread) or suspended at an await. Ages come from a
+5 ms clock and are for display. The cost is a few relaxed stores per turn
+and per poll, and one relaxed increment per send; without the feature none
+of it is compiled. The old `diagnostics` feature is now an alias of
+`introspection` (its `ShutdownReport` message type and turn age read the
+same slot).
+
+Label actors that exist in large numbers so operators can tell them apart:
+
+```rust
+async fn started(&mut self, ctx: &Context<Self>) {
+    ctx.set_label(format!("peer {}", self.peer_id));
+}
+```
+
+A label is for people and tools, not for lookup (use the
+[registry](#registry)). Setting one takes a short lock at that call only.
+
+### State and status (`get_state`, `get_status`)
+
+`info()` never touches the actor's state. To read the state itself, ask the
+actor, like OTP's `sys:get_state` and `sys:get_status`:
+
+```rust
+let peers = actor.get_state(|server| server.peers.len()).await?;   // tasks
+let report = actor.get_status().await?;          // StatusReport { info, state }
+let slow = actor.with_request_timeout(Duration::from_secs(1)).get_state(|s| s.height).await;
+// threads: actor.get_state(|s| s.height).unwrap()
+```
+
+These run in a **status turn**: queued behind the messages already in the
+mailbox and run between handler turns, so the callback sees a consistent
+`&A`. On a stuck actor they time out (5 s by default) like any request; use
+`info()` there. Outcomes: the value, `RequestTimeout`, `ActorStopped(reason)`
+(the actor died with it queued), `NoProc` (it was already dead) or
+`CallbackFailed` if the callback (or the state formatter) panicked (its message is
+logged at WARN, target `spawned::status`, with `actor_id`, `actor_type`,
+`label` and `error`).
+A panicking callback does not end the actor, and nothing it did is undone. A
+status request whose caller already gave up is skipped when its turn comes.
+Status turns take no deferred-reply credit and are not counted as messages
+by `metrics`. A `ChildHandle` has `get_status()` and
+`get_status_with_timeout(d)`.
+
+`get_status()` returns the actor's `info()` (as it was between turns) and its
+state, **redacted by default**: status reports reach operators and logs. An
+actor opts in with `#[actor(inspect)]` and an `Inspect` impl (OTP
+`format_status/1`), or `#[actor(inspect = debug)]` for its `Debug` form:
+
+```rust
+use spawned_concurrency::introspection::Inspect;
+
+impl Inspect for PeerTable {
+    fn format_status(&self) -> String {
+        format!("{} peers, {} banned", self.peers.len(), self.banned.len())
+    }
+}
+#[actor(protocol = PeerTableProtocol, inspect)]
+impl PeerTable { /* ... */ }
+```
+
+Formatted state over 64 KiB comes back `StateView::Truncated`.
+
+### Supervision trees (`which_children`, `count_children`, `tree`)
+
+A running `Supervisor` lists its children as OTP's supervisor does:
+
+```rust
+for child in supervisor.which_children() {
+    println!("{} {:?} gen {} restarts {} actor {:?}",
+        child.key, child.state, child.generation, child.restarts, child.actor);
+}
+let counts = supervisor.count_children();   // specs, active, supervisors, workers
+let tree = supervisor.tree();                // the whole subtree, expanded
+```
+
+Each `ChildInfo` row is read under that child's lock; rows of one call can
+come from different instants. `actor` is the live instance (starting, ready
+or stopping), `None` between instances. `tree()` copies each level's rows
+and live instances, releases every lock, then expands them: a worker node
+is that instance's `info()`, a nested supervisor node its own `tree()`,
+`Unavailable(Starting)` for a nested supervisor whose instance is still
+starting its children, and `Unavailable(Dead)` when there was no live
+instance. A node always belongs to
+the generation of its row. `SupervisedChild::info()` is one child's row.
+Name a supervisor with `SupervisorConfig::name` (a nested one defaults to its
+`SupervisorSpec` name).
+
+Supervisors also emit `spawned::supervisor` events (OTP's SASL supervisor
+reports): `child_terminated` (WARN, an unexpected exit), `child_restarted`
+(INFO; `child_terminated`'s `action` is what the restart budget decided:
+`restart`, or `shutdown` when the intensity limit stops the supervisor), and
+at ERROR `start_failed`, `restart_intensity_reached` and `shutdown_error` (a
+child that missed its shutdown time when the supervisor stopped it, at
+shutdown or in a OneForAll or RestForOne round: `killed` when it is killed,
+then `stuck` if the kill does not end it within another interval), with the
+fields `supervisor`, `system`, `child`, `generation`, `reason`,
+`restarts_in_window`, `max_restarts`, `window_ms`, `action`.
+
+A `stuck` child is where Spawned differs from OTP on purpose: OTP's
+`brutal_kill` ends a process that ignores its shutdown and the supervisor
+carries on. Spawned kills it too, but Rust cannot preempt a task or thread
+stuck in code that never yields, so the kill takes effect only when that code
+returns, and a slot whose child the kill does not end fails the supervisor
+instead of being reused (semantics V3).
+
+### Listing every actor (`processes`, `snapshot`)
+
+With the `console` feature (in `default`), a process-wide table lists every
+actor, bare or managed, from its start until its exit is published (OTP
+`erlang:processes/0` and `process_info/1` by pid):
+
+```rust
+use spawned_concurrency::introspection;
+
+for id in introspection::processes() {            // sorted by ActorId
+    if let Some(info) = introspection::info(id) { // None once published
+        println!("{id} {} {:?}", info.actor_type, info.lifecycle);
+    }
+}
+// Keyset pages (at most introspection::MAX_PAGE = 1,000 per call):
+let mut after = None;
+loop {
+    let page = introspection::actors_page(after, 100);
+    // ... page.actors ...
+    match page.next { Some(last) => after = Some(last), None => break }
+}
+let snapshot = introspection::snapshot();   // systems, groups, trees, bare actors
+std::fs::write("actors.json", snapshot.to_json())?;
+```
+
+`snapshot()` holds every live `ActorSystem` (its groups with their actors,
+and its root supervisors' `tree()`) and the bare actors in `unmanaged`, in
+the spirit of an `erlang:system_info` dump. Without the `console` feature
+there is still the tier 0 view of one system: `system.actors()`,
+`system.snapshot()`, `group.actors()` and `group.snapshot()`.
+
+Listings are in `ActorId` order. An actor alive for the whole call appears
+exactly once (a page walk included), one starting or ending meanwhile may or
+may not; one between its death point and publication reads
+`Dead { published: false }`. Each row is read out of band like `info()`; the
+listing is not one instant. `ChildHandle::is_alive()` is false from the death
+point.
+
+`to_json()` (on `ActorInfo`, `ActorPage` and `Snapshot`) writes one line of
+the console's JSON (schema `introspection::SCHEMA`): every `u64` is a
+string, a field that cannot be given is `{"unavailable":"feature",...}`,
+never `null` or missing. The cost is one shard lock when an actor starts and
+one when it is published, nothing on send, dispatch or a turn; turn
+`default-features = false` (or drop `console`) to compile it out. The
+console socket that serves this data (`SPAWNED_CONSOLE=off` turns it off;
+the tables stay) comes in a later release step.
+
+### Crash reports
+
+An actor that ends with an abnormal reason it produced itself (a panic in
+`started()`, a handler or `stopped()`, or a self-exit such as
+`ctx.stop_with_reason(ExitReason::Kill)`) emits one `tracing` event at
+`ERROR` with target `spawned::crash`, once every caller is answered and before
+its state is destroyed (OTP's `proc_lib` crash report). A clean exit
+(`Normal`, `Shutdown`) is not reported, nor is a reason that a kill, an
+untrapped exit signal or a runtime drop imposed on the actor: as in OTP, a
+process killed by a signal runs no code. The fields are a contract (stable
+from 1.0): `actor_id`, `system`, `actor_type`, `label`, `name`, `reason`,
+`ancestors`, `generation`, `group`, `links`. Select them with
+`RUST_LOG=spawned::crash=error`.
 
 ## Metrics
 
@@ -1744,9 +2090,9 @@ use spawned_test::tasks::{Mock, Probe};
 
 let rates = Mock::new()
     .on::<rates_protocol::Rate>(|msg| if msg.currency == "EUR" { 110 } else { 100 })
-    .start();
+    .spawn();
 let out = Probe::<Converted>::new();
-let converter = Converter { rates: rates.to_rates_ref(), out: out.recipient() }.start();
+let converter = Converter { rates: rates.to_rates_ref(), out: out.recipient() }.spawn();
 
 assert_eq!(converter.convert("EUR".into(), 3).await.unwrap(), Ok(330));
 assert_eq!(out.expect(Duration::from_secs(1)).await.cents, 330);
@@ -1778,6 +2124,13 @@ out.expect_no_message(Duration::from_millis(20)).await;
   messages; a reply closure that panics logs its message as `Crashed`.
 - The log keeps one entry per message for the mock's lifetime, so it suits
   unit tests rather than soak runs with millions of messages.
+- Start behaviour (0.9): `on_started(|ctx| Init::error("no backend"))` makes
+  the mock's `started()` return that `Init` (continue, error, stop, ignore),
+  to test how the code under test handles a dependency that fails to start;
+  `start_delay(d)` makes `started()` take `d` first (virtual time under the
+  simulator in tasks mode), for `init_timeout` and waiting starts;
+  `drop_flag(flag)` sets `flag` when the mock's state is dropped, so a test
+  can check that a failed start answered only after the state was gone.
 
 `MockRef` dereferences to `ActorRef<Mock>`. Its own methods win over protocol
 methods with the same name; call those through `actor_ref()` or the `XRef`.
@@ -1932,10 +2285,10 @@ release's semver promise.
 - `spawned-rt`'s re-exports of Tokio and std types (beyond `run`,
   `block_on`, `ctrl_c`, `time::Instant` and the simulation entry points).
 
-`start_linked` always starts an unmanaged `Backend::Async` actor, even from
-a managed parent: the child is outside the parent's execution group and
-ordered shutdown (the unified start API, planned for 0.9, will inherit the
-parent's placement).
+`start_link` and `start_monitor` admit the child to its managed parent's
+execution group, but in 0.9 the child is not yet owned by the parent's scope
+(design section 4.1, S8): the group's ordered shutdown stops it as any
+member, and the parent's own exit reaches it only through the link.
 
 ## Further reading
 

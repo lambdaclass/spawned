@@ -128,7 +128,7 @@ async fn bump_all(noises: &[u32]) -> Vec<Access> {
         value: 0,
         log: Vec::new(),
     }
-    .start();
+    .spawn();
     let workers: Vec<_> = noises
         .iter()
         .map(|&noise| {
@@ -136,7 +136,7 @@ async fn bump_all(noises: &[u32]) -> Vec<Access> {
                 store: store.clone(),
                 noise,
             }
-            .start()
+            .spawn()
         })
         .collect();
     let replies: Vec<_> = workers
@@ -615,6 +615,14 @@ async fn sim_test_pct_finds_lost_update() {
 /// bounded space exhausted.
 #[spawned_macros::sim_test(explore = "dfs:bound=1", iterations = 10_000)]
 async fn sim_test_dfs_passes_bug_free_body() {
+    assert_eq!(writes(&bump_all(&[0]).await), vec![1]);
+}
+
+/// `sim_only` and `crate = path` (for a renamed dependency) together; the
+/// expansion goes through `spawned_concurrency::__private`.
+#[spawned_macros::sim_test(sim_only, crate = spawned_concurrency, seeds = 2)]
+async fn sim_test_takes_sim_only_and_a_crate_path(seed: u64) {
+    assert!(seed < 2);
     assert_eq!(writes(&bump_all(&[0]).await), vec![1]);
 }
 

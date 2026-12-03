@@ -94,7 +94,7 @@ layer_T() {
 }
 
 layer_S() {
-    timed env RUSTFLAGS="$sim_flags" CARGO_TARGET_DIR="$root/target/sim" \
+    timed env RUSTFLAGS="$sim_flags" CARGO_TARGET_DIR="$root/target/sim-suites" \
         python3 "$root/scripts/run-sim-tests.py" -p spawned-concurrency --jobs 4 --timeout 120
     if grep -qE '^error(\[E[0-9]+\])?:' "$log" && ! grep -qE '[0-9]+ passed' "$log"; then
         verdict=build; detail=""; return
@@ -153,6 +153,7 @@ layer_V() {
     LIFECYCLE_TRACE_DIR="$traces" cargo test -p spawned-concurrency \
         --features lifecycle-trace,failpoints --no-fail-fast --test supervision_trace \
         --test cohort_trace --test tree_trace --test nested_supervision --test coverage_trace \
+        --test lifecycle_trace --test start_trace \
         > "$log" 2>&1
     if grep -qE '^error(\[E[0-9]+\])?:' "$log" && ! grep -q '^test result' "$log"; then
         verdict=build; secs=0; detail=""; return

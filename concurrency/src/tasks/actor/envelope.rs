@@ -11,9 +11,23 @@ pub(super) trait Envelope<A: Actor>: Send {
     fn trace_kind(&self) -> &'static str {
         "other"
     }
-    #[cfg(any(feature = "diagnostics", spawned_sim))]
+    /// `Introspection.tla`'s mailbox item kind: every envelope is a message
+    /// turn except a status request.
+    #[cfg(feature = "lifecycle-trace")]
+    fn intro_kind(&self) -> &'static str {
+        "msg"
+    }
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<Self>()
+    }
+    /// Tier 1: the activity this envelope's turn begins.
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::MessageTurn,
+            self.message_type(),
+        )
     }
     #[cfg(feature = "metrics")]
     fn observation(&mut self) -> Option<crate::instrumentation::MessageObservation> {
@@ -134,7 +148,7 @@ where
             crate::lifecycle_trace::life_kind::<M>()
         }
     }
-    #[cfg(any(feature = "diagnostics", spawned_sim))]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<M>()
     }
@@ -190,7 +204,7 @@ where
             crate::lifecycle_trace::life_kind::<M>()
         }
     }
-    #[cfg(any(feature = "diagnostics", spawned_sim))]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<M>()
     }
@@ -224,7 +238,7 @@ impl<A: Actor + Handler<Down>> Envelope<A> for DownEnvelope {
     fn trace_kind(&self) -> &'static str {
         "down"
     }
-    #[cfg(any(feature = "diagnostics", spawned_sim))]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<Down>()
     }
@@ -342,6 +356,7 @@ pub(super) fn admit<A: Actor, M: 'static>(
             #[cfg(feature = "metrics")]
             envelope.reject();
             crate::lifecycle_trace::life_send::<M>(owner, false, _from);
+            crate::lifecycle_trace::intro(owner, "Send", "noproc");
             return Err(ActorError::NoProc);
         }
         match sender.send(envelope) {
@@ -349,6 +364,7 @@ pub(super) fn admit<A: Actor, M: 'static>(
                 #[cfg(feature = "metrics")]
                 crate::instrumentation::accepted();
                 crate::lifecycle_trace::life_send::<M>(owner, true, _from);
+                crate::lifecycle_trace::intro(owner, "Send", "queued");
                 Ok(())
             }
             Err(_error) => {
@@ -357,6 +373,7 @@ pub(super) fn admit<A: Actor, M: 'static>(
                     _error.0.reject();
                 }
                 crate::lifecycle_trace::life_send::<M>(owner, false, _from);
+                crate::lifecycle_trace::intro(owner, "Send", "noproc");
                 Err(ActorError::NoProc)
             }
         }
@@ -372,7 +389,7 @@ pub(super) struct InTurnEnvelope<A: Actor, R: Send + 'static> {
 }
 
 impl<A: Actor, R: Send + 'static> Envelope<A> for InTurnEnvelope<A, R> {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "InTurn"
     }
@@ -395,11 +412,50 @@ impl<A: Actor, R: Send + 'static> Envelope<A> for InTurnEnvelope<A, R> {
     }
 }
 
+/// The callback of a status turn (`get_state` / `get_status`).
+pub(super) type StatusFn<A, R> = Box<dyn FnOnce(&A, &Context<A>) -> R + Send>;
+
+/// A status request (introspection I4): a turn of its own, between handler
+/// turns, in mailbox order. Unlike `InTurnEnvelope` its callback's panic is
+/// caught and answered `CallbackFailed`; the turn returns normally. It
+/// completes in dispatch (no future), and bypasses `metrics` accounting (no
+/// observation).
+pub(super) struct StatusEnvelope<A: Actor, R: Send + 'static> {
+    pub(super) slot: SlotHandle<crate::response::StatusAnswer<R>>,
+    pub(super) f: Option<StatusFn<A, R>>,
+}
+
+impl<A: Actor, R: Send + 'static> Envelope<A> for StatusEnvelope<A, R> {
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Status
+    }
+    #[cfg(feature = "lifecycle-trace")]
+    fn intro_kind(&self) -> &'static str {
+        "status"
+    }
+    #[cfg(any(feature = "introspection", spawned_sim))]
+    fn message_type(&self) -> &'static str {
+        "Status"
+    }
+    fn discharge(&mut self, replies: Option<&Registry>) {
+        self.slot.dispose(replies);
+        drop(std::mem::replace(&mut self.slot, SlotHandle::detached()));
+    }
+    fn handle<'a>(&'a mut self, actor: &'a mut A, ctx: &'a Context<A>) -> Dispatch<'a> {
+        let f = dispatched(&mut self.f);
+        let reply = PendingReply::new(self.slot.take(), &ctx.shared.replies);
+        let actor: &A = actor;
+        crate::introspection::run_status(&ctx.shared.signal, reply, || f(actor, ctx));
+        (None, None)
+    }
+}
+
 // Private lifecycle signal, excluded from application message/handler metrics.
 // Nested supervisor adapters have no public mailbox traffic to bury this signal.
 pub(super) struct FailureEnvelope(pub(super) Option<String>);
 impl<A: Actor> Envelope<A> for FailureEnvelope {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "Exit"
     }
@@ -424,12 +480,19 @@ pub(super) struct ExitEnvelope {
 }
 
 impl<A: Actor> Envelope<A> for ExitEnvelope {
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::ExitReceived,
+            <Self as Envelope<A>>::message_type(self),
+        )
+    }
     /// The model's mailbox item kind (`Lifecycle.tla`), for the trace.
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {
         "exit"
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "Exit"
     }
@@ -457,7 +520,7 @@ impl<A: Actor> Envelope<A> for ParentExitEnvelope {
     fn trace_kind(&self) -> &'static str {
         "pexit"
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "ParentExit"
     }
@@ -480,12 +543,19 @@ pub(super) struct HeldEnvelope {
 }
 
 impl<A: Actor> Envelope<A> for HeldEnvelope {
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::ExitReceived,
+            <Self as Envelope<A>>::message_type(self),
+        )
+    }
     /// The model's mailbox item kind (`Lifecycle.tla`), for the trace.
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {
         "held"
     }
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         "Exit"
     }
@@ -508,6 +578,7 @@ impl<A: Actor> Envelope<A> for HeldEnvelope {
 }
 
 /// Build the signal target of a new actor instance.
+#[allow(clippy::too_many_arguments)] // one per field of the signal target
 pub(super) fn signal_target<A: Actor>(
     id: ActorId,
     parent: Option<ActorId>,
@@ -515,6 +586,8 @@ pub(super) fn signal_target<A: Actor>(
     trap: TrapExitFlag,
     request: LinkedExitReason,
     token: StopToken,
+    startup: Arc<crate::start::StartupCell>,
+    meta: crate::introspection::Meta,
 ) -> Arc<SignalTarget> {
     let exit_tx = sender.clone();
     let parent_tx = sender.clone();
@@ -544,5 +617,7 @@ pub(super) fn signal_target<A: Actor>(
         send_exit,
         send_parent_exit,
         send_held,
+        startup,
+        meta,
     })
 }

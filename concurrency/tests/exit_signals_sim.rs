@@ -136,6 +136,22 @@ impl Handler<Probe> for Node {
     }
 }
 
+/// Waits for `ctx.stopping()`, at most 50 virtual ms.
+struct WaitStop;
+impl Message for WaitStop {
+    type Result = ();
+}
+impl Handler<WaitStop> for Node {
+    async fn handle(&mut self, _: WaitStop, reply: PendingReply<'_, ()>, ctx: &Context<Self>) {
+        let woke = tokio::select! {
+            () = ctx.stopping() => "woke",
+            () = sleep(ms(50)) => "timeout",
+        };
+        push(&self.log, format!("wait:{woke}:{}", ctx.exit_pending()));
+        reply.reply(());
+    }
+}
+
 async fn on(actor: &ActorRef<Node>, f: impl FnOnce(&Context<Node>) + Send + 'static) {
     actor.request(Do(Box::new(f))).await.unwrap();
 }
@@ -185,8 +201,8 @@ async fn kill_vs_stopped(seed: u64) {
     let (log, watched) = (Log::default(), Log::default());
     let mut node = Node::new(&log, false);
     node.slow_stop = 2;
-    let target = node.start();
-    let watcher = Node::new(&watched, false).start();
+    let target = node.spawn();
+    let watcher = Node::new(&watched, false).spawn();
     let handle = target.child_handle();
     let h = handle.clone();
     on(&watcher, move |ctx| {
@@ -251,8 +267,8 @@ async fn late_signal_vs_death(seed: u64) {
     let (log, observed) = (Log::default(), Log::default());
     let mut node = Node::new(&log, false);
     node.slow_stop = 2;
-    let target = node.start();
-    let observer = Node::new(&observed, true).start();
+    let target = node.spawn();
+    let observer = Node::new(&observed, true).spawn();
     let handle = target.child_handle();
     let h = handle.clone();
     on(&observer, move |ctx| {
@@ -272,12 +288,25 @@ async fn late_signal_vs_death(seed: u64) {
     signalling.await.unwrap();
     let log = entries(&log);
     let signal = position(&log, "signal").unwrap();
-    let end = position(&log, "stopped:end").expect("a self-exit runs stopped()");
-    outcome(format!("late signal: {reason:?}"));
-    match reason {
-        ExitReason::Shutdown(_) => {}
-        ExitReason::Normal => assert!(end < signal, "a signal before D was lost: {log:?}"),
-        other => panic!("unexpected reason {other:?}: {log:?}"),
+    // The administrative stop waits for started() (OTP gen_server:stop). If
+    // the untrapped signal arrives while started() still runs, it fails the
+    // start without stopped() (an exit signal kills an initialising
+    // process); otherwise the stop's exit runs stopped().
+    let end = position(&log, "stopped:end");
+    outcome(format!(
+        "late signal: {reason:?}{}",
+        if end.is_none() {
+            " (during started)"
+        } else {
+            ""
+        }
+    ));
+    match (reason.clone(), end) {
+        (ExitReason::Shutdown(None), _) => {}
+        (ExitReason::Normal, Some(end)) => {
+            assert!(end < signal, "a signal before D was lost: {log:?}")
+        }
+        (other, _) => panic!("unexpected reason {other:?}: {log:?}"),
     }
     let downs = downs(&observer, &observed).await;
     assert_eq!(
@@ -288,14 +317,49 @@ async fn late_signal_vs_death(seed: u64) {
     stop(&observer).await;
 }
 
+/// `ctx.stopping()` racing its trigger (an administrative stop, a kill or
+/// an untrapped exit signal): a handler waiting on it wakes whether the
+/// trigger comes before or during the turn (never the 50 ms timeout), sees
+/// `exit_pending()`, and a waiter outside the actor wakes too.
+async fn stopping_vs_trigger(seed: u64) {
+    let log = Log::default();
+    let target = Node::new(&log, false).start().await.unwrap();
+    let handle = target.child_handle();
+    let outside = spawn(target.context().stopping());
+    let (trigger, at) = (seed % 3, (seed / 3) % 4);
+    let h = handle.clone();
+    let triggering = spawn(async move {
+        sleep(ms(at)).await;
+        match trigger {
+            0 => h.stop(),
+            1 => h.kill(),
+            _ => h.exit(ExitReason::Shutdown(None)),
+        }
+    });
+    let _ = target.send(WaitStop);
+    let reason = handle.wait_exit_async().await;
+    triggering.await.unwrap();
+    outside.await.unwrap();
+    let expected = match trigger {
+        0 => ExitReason::Normal,
+        1 => ExitReason::Killed,
+        _ => ExitReason::Shutdown(None),
+    };
+    assert_eq!(reason, expected);
+    let log = entries(&log);
+    let waits = notices(&log, "wait:");
+    assert!(waits.is_empty() || waits == ["wait:woke:true"], "{log:?}");
+    outcome(format!("stopping {expected:?}: handled={}", waits.len()));
+}
+
 /// E4/E5: `link` + `monitor` (even seeds) or `try_link` (odd seeds) racing
 /// the target's D. Each registration gets exactly one notice, the real
 /// reason before D or `NoProc` after it; registrations made in one turn
 /// agree; `try_link` after D gets `Err(NoProc)` and no notice.
 async fn link_vs_death(seed: u64) {
     let observed = Log::default();
-    let target = Node::new(&Log::default(), false).start();
-    let observer = Node::new(&observed, true).start();
+    let target = Node::new(&Log::default(), false).spawn();
+    let observer = Node::new(&observed, true).spawn();
     let handle = target.child_handle();
     let stopper = handle.clone();
     let stop_at = seed % 3;
@@ -363,8 +427,8 @@ async fn unlink_demonitor_fence(seed: u64) {
         }
     }
     let observed = Log::default();
-    let target = Node::new(&Log::default(), false).start();
-    let observer = Node::new(&observed, true).start();
+    let target = Node::new(&Log::default(), false).spawn();
+    let observer = Node::new(&observed, true).spawn();
     let handle = target.child_handle();
     let monitor: Arc<Mutex<Option<MonitorRef>>> = Arc::default();
     let (h, m) = (handle.clone(), monitor.clone());
@@ -613,4 +677,9 @@ fn supervisor_shutdown_races_a_trapping_childs_queue() {
 #[test]
 fn ready_child_exit_races_the_tree_commit() {
     check("deferred exit vs commit", deferred_exit_vs_commit);
+}
+
+#[test]
+fn stopping_wakes_for_a_racing_trigger() {
+    check("stopping vs trigger", stopping_vs_trigger);
 }

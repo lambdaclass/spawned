@@ -144,7 +144,7 @@ section maps each one to what spawned does and lists where it is still behind.
 | Fault injection | Failpoints at named sites in the lifecycle code; suites that panic in every user callback and drop every public future at every await point |
 | Formal specifications | TLA+ models of every lifecycle protocol, each invariant with a negative control that must fail; Apalache proofs of the safety invariants |
 | Specs tied to the code | Trace validation of real runs against the models, trace coverage, and the required `model-sync` check: code that changes modelled behaviour without its model fails CI |
-| Proving the tests work | The [planted-bug matrix](#planted-bug-sensitivity) (all 24 realistic bugs caught, each by two or more layers), `cargo-mutants`, and the [semantics coverage](#semantics-coverage) matrix (a check that fails for all 50 guarantees) |
+| Proving the tests work | The [planted-bug matrix](#planted-bug-sensitivity) (all 24 realistic bugs of the six-layer run caught, each by two or more layers; each later bug, added with the fix it guards, caught by the layers it targets), `cargo-mutants`, and the [semantics coverage](#semantics-coverage) matrix (a check that fails for all 50 guarantees) |
 | Fuzzing, metamorphic testing | The coverage-guided [scenario fuzzer](#scenario-fuzzing-fuzz) with contract oracles; one workload on every backend must give the same result |
 | Linearizability checking | A Porcupine-style checker over concurrent request histories |
 | Memory-model checking | Loom, ThreadSanitizer, LeakSanitizer and Kani proofs |
@@ -204,7 +204,7 @@ Status of each layer. "Planned" items are tracked in the
 | Full functional proofs | Verus or Creusot | Restart budget, backoff window and generation logic wrong for inputs beyond Kani's bound | Later, once the APIs settle |
 | Pure arithmetic | Kani | Overflow, panics and off-by-one in backoff, jitter, the restart window and recovery ids, for all inputs in a bound | `concurrency/src/kani_proofs.rs`, weekly and on `concurrency/src` PRs |
 | Test quality | cargo-mutants | Tests that still pass when the code is broken | Weekly over supervision and system code |
-| Resource budgets | `future_layout`, `stack_budget` | Growth of handles, futures and lifecycle stack depth (a real client stack overflow before v0.7.1) | Sizes in CI; stack budgets in review (PR #220) |
+| Resource budgets | `future_layout`, `stack_budget` | Growth of handles, futures and lifecycle stack depth (a real client stack overflow before v0.7.1) | Sizes and stack budgets in CI (`future_layout`, `stack_budget`) |
 | Compatibility | cargo-semver-checks | Unexpected public API removals | In CI |
 | Macro misuse | trybuild compile-fail tests | `#[protocol]` and `#[actor]` misuse that compiles or gives an unclear error | In CI on the pinned toolchain ([macro diagnostics](#macro-diagnostics)) |
 | Feature separation | cargo-hack | Missing dependencies hidden by dev-dependency feature unification | CI builds each library feature, default, no-default and all features without dev dependencies |
@@ -336,18 +336,22 @@ giving collateral children their own backoff fails
 | R3 | `protocol_timeouts` precedence; `tasks_contract::default_request_timeout_*` (4.9 s Ok, 5.1 s timeout, no timer before first poll) | A N, Sim | partial → covered | send-only methods: by type (no `Response`) |
 | R4 | `cancellation_safety`; `request_histories` pending ops | A B T G TG, Sim | covered | |
 | R5 | `semantics_gaps::*::panicking_request_handler_*`; `cross_backend` | A B T N G TG P | covered | |
-| L1 | `sim_ordering::turns_*`; `*_contract::hooks_and_turns_*`; Fz | A B T N G TG, Sim (PCT, DFS) | covered (A only) → covered | |
-| L2 | `startup_admission`; `execution_groups::failed_startup_*`; `tasks_contract::managed_readiness_*` (historical `ready()`) | G TG, Sim (G) | partial → covered | |
+| L1 | `sim_ordering::turns_*`; `*_contract::hooks_and_turns_*`; Fz; v0.9: `start_contract::*::init_outcomes_*` (no `stopped()` after any failed start), `early_stop_regression::stop_in_started_*` | A B T N G TG, Sim (PCT, DFS) | covered (A only) → covered | |
+| L2 | `startup_admission`; `execution_groups::failed_startup_*`; `tasks_contract::managed_readiness_*` (historical `ready()`); v0.9 every placement: `start_contract::*::ready_then_immediate_crash_*`, `Start!ReadyIsFinal`, `Start!ReadyOnlyWhileOpen` | A N G TG, Sim (G), Model | partial → covered | |
 | L3 | `context_exit` (first reason wins); `sim_ordering::turns_*` (stop never splits a turn); `*_partial::stop_reason_precedence_through_cleanup` (every requested reason x second request, `stopped()` panic, kill then `stopped()` panic, destructor panic after D) | A B T N G TG, Sim | partial → covered | |
 | L4 | `exit_signal_matrix`, `context_exit`, `panic_safety`; `shutdown_payload` (`{shutdown, Term}`: `join`, `Down`, trapped `Exit`, untrapped linked peer, exit signals, metrics class) | A B T N G TG | covered | owned by #240 |
 | L5 | `foreign_panics` (strict); `tasks_contract::panics_in_hooks_*` | A B T N G TG | covered (B, T unchecked) → covered | |
 | L6 | `mailbox_drop_panic` (5 placements x 1/2/256), `native_mailbox_drop`, lifecycle traces | A B T N G TG | covered | not simulated (subprocesses) |
 | L7 | `shutdown_publication`; `*_contract::stop_window_*`; `sim_ordering::stop_discards_*`; `src/tasks/actor/monitor_cleanup_regressions.rs::observer_cancels_its_monitors_before_publishing_its_exit` (wake order on a current-thread runtime) | A B T N G TG, Sim | partial → covered | monitor ordering only on A (the cleanup is shared with threads mode) |
+| L8 (v0.9) | `Start.tla` (8 configurations, 40 controls); start traces (16 scenarios, 15 recorded-trace controls); `start_contract::*::{init_outcomes_*, names_*}`, `tasks_mode::{start_link_through_dead_context_is_refused, stuck_started_reports_pending_*}`; `link_fence_loom::start_edge_commit_races_parent_exit_begin` | A T N G TG, Model, Loom | new: covered | the sim and fuzz layers of design 16.3-16.4 |
+| L9 (v0.9) | `Start!KillBeforeDIsKilled`, `Start!IgnoredExitsNormal`, `Start!ReadyReturnCommitsReady` (control `AdminStopFailsInit`: a held administrative stop waits for the start); traces `kill_and_admin_stop_during_started`, `parent_exit_during_child_started`; `start_contract::*::init_outcomes_*` (every row but 1-3 per mode), `trapping_child_with_parent_exit_*` | A N, Model | new: covered | rows 2-3 not in threads mode tests |
+| L10 (v0.9) | `Start!ContinueFirst`; trace `continuation_precedes_queued_messages` and its control; `start_contract::*::continuation_*` | A N, Model | new: covered | |
 | X1 | `actor_scenarios` monitor races; `exit_signal_matrix`; Fz | A B T N, Sim | covered | owned by #240 |
 | X2 | unit `demonitor_*`, `closed_monitor_table_*`; `leaks` | A N | covered | demonitor checks use a bounded window |
 | X3 | unit link tests; `exit_signal_matrix`; Fz | A N, Sim | covered | owned by #240; threads lacks the Normal and chain variants (after #240) |
 | X4 | `kill_links` | A N | covered | owned by #240 |
-| X5 | unit link tests; `link_regression_tests` | A N | covered | owned by #240 |
+| X5 | unit link tests; `link_regression_tests`; v0.9: `Start!LinkBeforeStarted`, `Start!EdgeOnlyToRunningParent`, the trace control "edge committed after started() began", `link_fence_loom::start_edge_commit_races_parent_exit_begin`, `start_contract::*::start_link_through_dead_context_is_refused`/`names_and_refusals` | A N, Model, Loom | covered | owned by #240 |
+| X8 (v0.9) | `Start!{FailureFlushed, NoticeOnce, NoLostNotice, TimeoutContained, AbandonedNoticeDelivered}`; traces with diverted, dropped and handed-on notices and their controls; `start_contract::*::failed_start_notices_*`, `tasks_mode::{abandoned_start_monitor_*, init_timeout_never_reaches_the_parent}` | A N, Model | new: covered | |
 | X6 | `link_regression_tests` | A | covered | owned by #240 |
 | X7 | `semantics_gaps::*::exit_and_down_follow_*`; `sim_ordering::exit_and_down_follow_the_last_message_*`; `*_partial::linked_stop_waits_for_the_running_handler_*`; Fz | A B T N G TG, Sim (PCT, DFS) | partial → covered | |
 | V1 | `supervisor_policies` oracle; `supervision::restart_modes_*` (real `Normal`, `Shutdown`, `Shutdown` with a payload and panic exits); `shutdown_payload::*_restart_table_*` (payload on G and TG); `Supervision!RestartFollowsPolicy`, `TemporaryStartsOnce` (`MCSupervisionTemporary`) | G, Sim, Model | covered | |
@@ -365,12 +369,23 @@ giving collateral children their own backoff fails
 | S4 | `src/system.rs::coordinator_fault_*`; failpoints | G, Model | covered | not simulated (failpoints) |
 | S5 | `execution_groups`, `supervision`, `src/registry.rs` tests; Fz | G, Sim | covered | |
 | S6 | `execution_groups::ambient_actor_*`; `tasks_contract::unmanaged_tasks_and_threads_*` | G | partial → covered | |
+| S7 (v0.9) | `Start!InheritedPlacement`, `CapacityRespected`; trace `inherited_thread_group_capacity` and its control; `start_contract::tasks_mode::{link_and_monitor_inherit_*, inherited_start_into_full_thread_group_*}` | G TG, Model | new: covered | pinned shards and the Blocking/Thread backends are not asserted (no backend query) |
+| S9 (v0.9) | `Start!{NameUnique, NameKeptWhileLive, NoOverlapOnReuse, NameFreeBeforeObservation}`; trace `named_start_clash_and_release` and its controls; `start_contract::*::names_*` | A N, Model | new: covered | |
 | T1 | `semantics_gaps::tasks::send_after_fires_once_*` (paused time); `resource_cleanup`; `cross_backend::timers_match` | A B T N G TG P | covered | |
 | T2 | `semantics_gaps::tasks::send_interval_is_fixed_delay_*` (paused time) | A | covered | threads by construction |
 | T3 | `semantics_gaps::tasks::timers_are_not_carried_*`; `tasks_contract::managed_timers_run_on_the_group_*` | G | partial → covered | `send_message_on` in threads |
+| T5 (v0.9) | `Start!TimeoutNeverKillsReady`; traces `init_timeout_waiting`, `abandoned_timeout_delivers_killed` and the control "init timer wins after a ready commitment"; `start_contract::tasks_mode::{init_timeout_never_reaches_the_parent, stuck_started_reports_pending_*}` | A, Model | new: covered | threads mode; the timer under the simulator's virtual time |
 | T4 | paused-time tests and the simulator clock; `src/threads/timer_tests.rs::threads_send_*`; `supervision::native_restart_window_expires_on_the_monotonic_clock` | A N TG, Sim | partial → covered | |
 | P1 | `panic_safety`; `foreign_panics`; `mailbox_drop_panic`; failpoints | A B T N G TG | covered | not simulated |
 | P2 | `panic-abort` CI job; `foreign_panics::panicking_panic_hook_*` | A N | covered | no observer for `Down`/`Exit` |
+| I1 | `introspection::*::info_returns_during_a_wedged_turn`; `introspection::sim_mode::reads_do_not_change_the_tape` | A B T N G TG, Sim | new (0.9) | console reads: later steps |
+| I2 | `introspection_tier1::*::activity_names_the_message_and_turn`; `::*::activity_fields_are_from_one_turn` (reader racing 40,000 turns); unit `introspection::activity::*` | A B T N | new (0.9, step 2b) | `activity_slot_loom` with the fenced kill (step 4); groups not asserted separately (same run loop) |
+| I3 | `introspection::*::lifecycle_walks_*` (a destructor held between D and publication); `child_handle_info_after_every_ref_is_dropped`; `introspection_tier1::*::mailbox_counts_every_transition`, the monotonic reader of `activity_fields_are_from_one_turn` | A B T N G TG, Sim | new (0.9) | `paused_sender_after_d` needs a failpoint between push and count |
+| I4 | `status::*` (order, every outcome, abandoned requests not run, callback panic contained, no credit, during `stopped()` and destruction, no `metrics` accounting); `seeded::get_status_races_stop`; `Introspection.tla` status invariants; `introspection_trace` replayed by `TraceIntrospection.tla` with seven recorded-trace controls | A N, Sim, Model | new (0.9) | |
+| I5 | `status::*::state_is_redacted_*`, `inspect_formats_state`; unit `state_view_*` | A N | new (0.9) | trybuild for `inspect` misuse |
+| I7 | `supervision_introspection::tree_rows_and_counts_agree`; `tree_during_restarts` (`#[sim_test]`) | G, Sim | new (0.9) | lock-order stress under nested restart storms |
+| I10 | `crash_reports` (panics in every hook, abnormal self-exit, no report for clean exits, kills and untrapped signals, supervised fields; supervisor reports: terminated, restarted, start failed, intensity, shutdown error) | A N G | new (0.9) | sessions |
+| I11 | perf gate (`hotpath.py gate`, against the merge base and the last release); `benches/introspection_overhead.rs` for tier 1's own cost | A N | new (0.9) | `cargo asm` codegen diff not automated |
 
 Bugs found: none. Every gap test passed on the first correct run in both
 builds; the two initial `sim_ordering` failures were test errors (a stop
@@ -410,8 +425,7 @@ child after a panic and must violate it.
 
 ```sh
 cargo test --locked -p spawned-concurrency --test semantics_gaps --test sim_ordering
-RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim \
-  cargo test --locked -p spawned-concurrency --test semantics_gaps --test sim_ordering
+cargo sim-test --locked -p spawned-concurrency --test semantics_gaps --test sim_ordering
 ```
 
 ## Controlled failures, histories and simulations
@@ -438,25 +452,11 @@ rejection permits no effect. Normal successful replies require their matching
 effect; the checker never treats ambiguous operations as acknowledged success.
 No automatic retry or exactly-once guarantee is introduced.
 
-The Linux campaign driver runs isolated owned process groups with CPU affinity,
-nice level, wall-time, sampled RSS, thread and descriptor budgets. Builds have a
-separate memory allowance from stress executables. It kills only its own process
-group on failure and writes commands, source revision, environment and resource
-peaks. The default 768-thread ceiling accommodates 256 offered-load producers
-and their collectors; they still share the declared CPU mask. Shared-page RSS
-can be counted more than once and short peaks can escape sampling.
-
-```sh
-python3 benchmarks/run_reliability.py --source . --out /tmp/spawned-reliability --cpus 2,3,4,5 --phase all --seconds 30 --replicates 3
-```
-
-Use an available CPU set appropriate to the machine. The benchmark phase records
-closed-loop requests, actor-to-actor graphs, concentrated offered load and actor
-churn/idle soaks. Benchmarks describe their generator as well as actor work; high
-producer counts do not imply that many actor workers. See the
-[recorded campaign](https://github.com/lambdaclass/spawned/blob/efba24340a01df82f872ec422b9dbaf48f897b04/legacy/research/reliability/2026-11-06/README.md) for results,
-excluded preflights and reproducibility details. No throughput threshold is
-enforced in shared CI. Nightly CI retains failure coverage and stress logs.
+The isolated Linux reliability campaign (closed-loop requests, actor graphs,
+offered load, churn) and its runner were removed with the benchmark
+experiments; they are at `bf59ace0`, and the
+[recorded campaign](https://github.com/lambdaclass/spawned/blob/efba24340a01df82f872ec422b9dbaf48f897b04/legacy/research/reliability/2026-11-06/README.md)
+is archived. No throughput threshold is enforced in shared CI.
 
 The suite generates 2–8 worker actors and an observer, with sequences of sends,
 requests, and dropped reply receivers. Every generated scenario runs on Tokio
@@ -509,11 +509,36 @@ simulator seeds Tokio's thread-local RNG (`select!` branch order, `watch`
 waiter shards) per run, and Tokio only exposes that seed under its own cfg; a
 build with `spawned_sim` alone fails with a `compile_error!`.
 
+In this repository `cargo sim-test` (an alias in `.cargo/config.toml`) is
+`cargo test` with those flags and the `sim` profile, a copy of `dev` whose
+artifacts live in `target/sim`, so a simulator build does not evict the
+normal one (a `RUSTFLAGS` environment variable overrides the alias's flags):
+
+```sh
+cargo sim-test -p spawned-concurrency --test exit_signals_sim
+SPAWNED_SIM_SEED=3 cargo sim-test -p spawned-capability-examples --test deterministic_simulation
+```
+
+The flags stay cfgs rather than a Cargo feature: `spawned-sim-libc`
+replaces the libc clock and entropy, and a feature enabled by any crate in a
+graph is enabled for all of them, so a test-only feature could reach a
+production build. A user crate copies the alias and adds
+`[profile.sim] inherits = "dev"` to its workspace `Cargo.toml`.
+
 Tests written with `#[spawned_concurrency::sim_test]` (re-exported from
-`spawned-macros`; the expansion calls `spawned_rt::tasks::SimTest`, so the
-test crate also depends on `spawned-rt`), or with the plain function
+`spawned-macros`; the expansion goes through
+`spawned_concurrency::__private`, so the test crate needs no direct
+`spawned-rt` dependency, and `crate = path` names a renamed
+`spawned-concurrency`), or with the plain function
 `spawned_rt::tasks::sim_test`, run once on Tokio in normal builds and over
-seeds `0..SPAWNED_SIM_SEEDS` (default 8) under the cfg. A failure prints the
+seeds `0..SPAWNED_SIM_SEEDS` (default 8) under the cfg.
+`#[sim_test(sim_only)]` compiles the test only under the cfg (the cfg is
+evaluated inside `spawned-concurrency`, so the calling crate needs no
+`#[cfg(spawned_sim)]` and no `unexpected_cfgs` entry): for a test that only
+makes sense there, such as hours of virtual time or a `#[should_panic]`
+check that the explorer finds a race Tokio only hits now and then. Outside
+the cfg its body is not compiled, so imports it alone uses belong inside the
+body. A failure prints the
 seed, a `SPAWNED_SIM_SEED=n` replay command (carrying `SPAWNED_SIM_SPIN`,
 `SPAWNED_SIM_MAX_STEPS`, `SPAWNED_SIM_FAIR_AFTER` and
 `SPAWNED_SIM_TURN_BUDGET` if they were set), and the path of a decision tape
@@ -749,8 +774,7 @@ threads-mode tests run their native threads unsimulated even in a simulator
 build.
 
 ```sh
-RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim \
-  cargo test -p spawned-concurrency --test supervision --test sim
+cargo sim-test -p spawned-concurrency --test supervision --test sim
 ```
 
 `deferred_sim` explores deferred-reply and job races with PCT (`d=3`) and
@@ -763,8 +787,7 @@ bugs (no cancel fence at dispatch; a late reply reported `Delivered`) are
 found within the first runs.
 
 ```sh
-RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim \
-  cargo test -p spawned-concurrency --test deferred_sim --test deferred_replies --test deferred_jobs
+cargo sim-test -p spawned-concurrency --test deferred_sim --test deferred_replies --test deferred_jobs
 ```
 
 `exit_signals_sim` explores the exit-signal orderings with PCT (`d=3`, 1,000
@@ -788,8 +811,7 @@ bugs (a late signal ignored, a kill that does not skip `stopped()`, a monitor
 that ignores the death point) are found in the first run.
 
 ```sh
-RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim \
-  cargo test -p spawned-concurrency --test exit_signals_sim -- --nocapture
+cargo sim-test -p spawned-concurrency --test exit_signals_sim -- --nocapture
 ```
 
 ### Simulated suites in CI
@@ -808,7 +830,7 @@ seed reached its window). Larger sweeps (`SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_ITERA
 ignored `explore_budget_table`) stay manual. Same run locally:
 
 ```sh
-RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim \
+RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim-suites \
   python3 scripts/run-sim-tests.py -p spawned-concurrency -p spawned-rt:lib --jobs 4 --timeout 120
 ```
 
@@ -915,7 +937,7 @@ replays from the input alone.
 | Part | Contents |
 |---|---|
 | Schedule | `Random` (seeded walk), `Pct { d = 1..4, k = 1..4000 }` (one PCT run) or `Canonical` (smallest ready task), all from `sim::explore` |
-| Actors | spawn unmanaged (`start`), managed (`start_on` an async group of up to three systems) or `start_linked`; hooks that sleep (virtual time) or panic in `started()`, `stopped()` or the state destructor |
+| Actors | spawn unmanaged (`spawn`), managed (`with_options(&group)` an async group of up to three systems) or `start_link`; hooks that sleep (virtual time) or panic in `started()`, `stopped()` or the state destructor |
 | Messages | `send` (by `ActorRef` or `Recipient`), requests inline or in their own task with no or any timeout; handler commands: no-op, panic, sleep, stop self with any `ExitReason`, send a `Note`, link, unlink, monitor, trap exits, register a name, stop another actor |
 | Signals | link, unlink, monitor, demonitor and `trap_exit` from outside; `stop`, `shutdown`, `stop_with_reason(Kill/Panic)` |
 | Timers and time | `send_after`, `send_interval`, cancel; advance virtual time; yield |
@@ -941,7 +963,7 @@ oracle's name, so shrinking can match it):
 | X2 (flush) | No `Down` of a monitor is handled after the driver's `demonitor` of it returned (dispatch and the handler's record are one poll, so a `Down` whose dispatch began earlier is already recorded) |
 | X3, X5 | `Exit` carries the peer's published reason; a trapping, still-linked actor gets it (no more often than links were made); a non-trapping one does not survive a peer's abnormal exit |
 | X7 | No `Note` from a source after its `Down`/`Exit` at the same receiver |
-| X8 | An actor whose only possible stop cause was one driver `stop`, `shutdown` or `stop_with_reason` on it while alive publishes exactly that reason (skipped if a hook or the state destructor panicked) |
+| X8 | An actor whose only possible stop cause was one driver `stop`, `shutdown` or `stop_with_reason` on it while alive publishes exactly that reason (skipped if a hook panicked; a destructor panic after D is no excuse, L6) |
 | X3 (reason) | A standalone, non-trapping actor whose only possible stop cause was its link to a peer survives the peer's `Normal` exit, and after `Shutdown`, `Panic` or `Kill` publishes the peer's reason, so the crash keeps propagating |
 | X5 (unlink) | After the driver unlinks two running actors (and does not link them again), neither receives an `Exit` from the other, and a standalone actor whose only stop causes were links to that peer outlives it |
 | T1 (cancel) | A timer cancelled at time `c` delivers at most the ticks due by `c` (`send_after`: at most one, none if cancelled before its period; `send_interval`: one per elapsed period) |
@@ -956,6 +978,9 @@ oracle's name, so shrinking can match it):
 | V4, V9 | `current()` never returns an exited generation; a finished supervisor has every child `Stopped` or `Failed`, no live generation, and runs no factory afterwards; children stop in reverse declaration order |
 | S1-S4 | A complete system shutdown leaves no managed actor running and no coordinator failure; a shut-down system admits nothing; targets stop in reverse admission order |
 | M5, S3, S5 | After teardown: every actor state dropped, no registered name left, and the simulator's task count back to its starting value |
+| M6 (panic injection) | Every injected-fault payload (message, reply, job result, `done` captures, emit, helper locals, panic payload) is destroyed exactly once: never leaked, never twice |
+| L6 (panic injection) | A payload destructor that panics on its owner's own task (a queued message at the death point, a fenced or cancelled job's result, `done` or emit, a reply payload outside the actor's own `reply()` call) is that actor's recorded `cleanup_failure()`; with one stop request as the only cause, the published reason is still the requested one (X8 no longer excuses destructor panics) |
+| R1, R6 (panic injection) | Every `Fx` request resolves exactly once, deferred ones included (unbounded deadline; collected at a fence once resolved, at the latest after teardown): `Ok` with its own nonce, `ActorStopped`/`NoProc`, `RequestTimeout` not before its timeout, or `ReplyDropped`/`Overloaded` only for a deferred reply |
 
 Order checks run only after quiescing (timers cancelled, requests collected,
 every actor fenced, no child starting or backing off) and when every
@@ -1008,10 +1033,146 @@ for `Supervision.tla`, OneForAll and RestForOne, cohort actions only, for
 `fuzz/tla-sample.sh CORPUS [MAX] [OUT]` replays a corpus and runs
 `trace_check.py` on them (`nix develop -c fuzz/tla-sample.sh ...`).
 
+#### Panic injection
+
+The fuzz target reads its input in the fault format (`Format::Faults`): an
+operation whose 4-byte discriminant is `7 (mod 8)` is a fault step instead,
+and everything else decodes as before, so the committed seeds and the older
+regressions (`Format::Base`, `decode`, `assert_passes`, `repro --base`) keep
+their meaning. Fault steps arm entry points (`FaultOp::Arm`, each site about
+one time in four), send or request `Fx` commands (answer, defer, answer or
+drop deferred tokens, start a job, panic, spawn a helper) and arm `Fx`
+timers. Payloads are `Bomb`s: armed when their site was armed at creation,
+defused by the user code that takes them, so an armed one goes off only where
+the framework destroys or copies it on its own. Nothing goes off in the
+driver, its request tasks, or inside a handler's own call into the framework
+(a refused `pipe` drops `work` and `done` there by design, R7): those are the
+caller's context. All of it is harness code: the framework and the default
+build are untouched.
+
+Every place spawned runs user code, and how the harness reaches it:
+
+| Entry point | Runs on | Injection | Expected (contract) |
+|---|---|---|---|
+| `started()` | actor task | `Hooks` bits 0-2 (panic), `started_sleep` | `Panic`, no `stopped()` (L5) |
+| handlers (`Do`, `Fx`) | actor task | `Cmd::Panic`, `FaultCmd::Panic` | `Panic`, then `stopped()` (L5) |
+| `stopped()` | actor task | `Hooks` bits 3-5, `stopped_sleep`; answers deferred tokens | `Panic` unless killed (L3, L5) |
+| `exit_received` | actor task | `EXIT_PANIC` | handler panic (L4) |
+| `Down` handler | actor task | `DOWN_PANIC` | handler panic (L4) |
+| `Note` handler | actor task | `NOTE_PANIC` | handler panic (L4) |
+| state `Drop` | actor task, after D | `Hooks` bits 6-7 | cleanup failure, reason unchanged (L6) |
+| queued message `Drop` | actor task, after D | `MSG_DROP` | cleanup failure, reason unchanged (L6) |
+| refused message `Drop` | sender (driver, handler or timer task) | `MSG_DROP` | the sender's context |
+| timer message `Clone` (`send_interval`) | timer task | `MSG_CLONE` | the timer task ends; the actor is unaffected |
+| cancelled timer's message `Drop` | timer task | `MSG_DROP` | the timer task ends |
+| reply payload `Drop` (immediate and deferred replies) | wherever the slot dies: caller, deadline service, disposal worker | `REPLY_DROP` | contained off the caller (P1) |
+| deferred `ReplyTo`: answered in a turn, a job's `done`, `stopped()`, or dropped | actor task | `FaultCmd::{Defer, Answer, DropToken}`, `Pipe { answer }` | every caller answered once (R6) |
+| job work (async, blocking) | job task | `WORK_PANIC` | `JobError::Panicked` (R7) |
+| job `done` | actor task (a turn) | `DONE_PANIC` | handler panic |
+| job `done` dropped unrun (fenced, cancelled) | actor task or deadline service | `DONE_DROP` | contained; on the owner's task, a cleanup failure |
+| job result `Drop` (fenced, cancelled, keyed replacement, deadline, owner exit) | actor task, job task or deadline service | `RESULT_DROP` | contained (R7, L6) |
+| job emit `Drop` (`emit`, `emit_at`, fenced or expired) | actor task, job task or deadline service | `EMIT_DROP` | contained |
+| panic payload `Drop` | wherever the panic is caught | `PAYLOAD_DROP` (every injected panic) | `dispose_panic` forgets the secondary (L6) |
+| `tracing` subscriber | every task that logs | `TRACING` | contained where the contract says so (P1) |
+| `Debug` / `Display` of user payloads | none on main | `FMT` | armed for introspection (#301, #304, #305) |
+| `ChildSpec` factory (error, panic) | supervisor task | `WorkerDef::{fail_mask, panic_mask}` | a failed attempt (V1-V5) |
+| nested `configure` | supervisor task | `CONFIGURE_PANIC` | a failed attempt |
+| helper future body, `Drop` | helper task | `Cmd::Helper`, `HELPER_DROP` | `HelperError`, joined by the scope |
+
+Not reachable from the harness (single-threaded simulator, `tasks` mode
+only): `threads` mode, `Backend::Blocking`/`Thread` and native groups (their
+panic paths are covered by `panic_safety`, `native_mailbox_drop` and
+`foreign_panics`), stream listeners (`spawn_listener`, `send_message_on`),
+`spawned-test`'s `in_actor` closures, and wakers of user futures.
+
+`cargo run --release --example sites -- CORPUS` replays a corpus and counts,
+per site, the runs that armed it and made it go off. On the corpus of a
+40-minute run (2026-11-21, fede, 6 workers, 10.6 million executions, no
+failure with #309; 5,769 inputs), replayed with the harness of 2026-11-23
+(no failure), the runs in which each site went off:
+`MSG_DROP` 113, `MSG_CLONE` 36, `REPLY_DROP` 8, `RESULT_DROP` 23,
+`DONE_DROP` 47, `DONE_PANIC` 34, `WORK_PANIC` 34, `DOWN_PANIC` 5,
+`EXIT_PANIC` 9, `PAYLOAD_DROP` 425, `TRACING` 478, `CONFIGURE_PANIC` 298,
+`EMIT_DROP` 50, `NOTE_PANIC` 3, `HELPER_DROP` 6, and `FMT` 0 (the
+framework formats no user payload yet). Each site was armed in 400 to 743
+runs. (An earlier count also credited a `Clone` panic to the payload's
+`MSG_DROP`; subscriber and `configure` panics now carry an exploding
+payload too.)
+
+Findings: the payload of a caught panic was dropped in place at the
+`started()`, handler and `stopped()` boundaries (both modes), at helpers,
+factories and native group roots, so a payload whose destructor panicked
+unwound the lifecycle (no `stopped()` after a handler panic, reason "actor
+lifecycle unwound"); fixed in #309, regression
+`exploding_panic_payload_keeps_stopped` (45 bytes after `tmin`). Harness
+false positives kept as regressions: `refused_job_drops_in_handler_call`
+(a refused `pipe` drops `work` and `done` in the caller's call, R7) and
+`transient_restarts_on_job_payload_cleanup` (a job payload's destructor
+failed on the deadline service: still the owner's cleanup failure, which
+restarts a Transient child).
+
 CI (`fuzz.yml`) runs rustfmt, clippy and the harness tests (seeds,
 regressions, generated inputs) and a 60 s single-process smoke run on pull
 requests that touch `rt`, `concurrency`, `macros` or `fuzz`; longer
 campaigns are `workflow_dispatch` only. There is no scheduled run.
+
+#### Release fuzz campaign
+
+Sixty seconds per pull request is a smoke test, not a search: the V1/V2
+oracle fixed in #303 was wrong on main and only a long local run found it.
+Before each release a multi-hour campaign runs by hand
+([release checklist](#release-checklist)), with
+`fuzz/release-campaign.sh`:
+
+1. `campaign.sh` in fork mode (default 4 h, 8 workers) from `fuzz/seeds`
+   plus the previous campaign's minimized corpus;
+2. every crash, timeout and OOM artifact is replayed with `repro` (no
+   libFuzzer) and grouped by the failure it reproduces (`OUT/triage.tsv`); a
+   wall-clock timeout that does not reproduce under the simulator is reported,
+   not emitted;
+3. for each distinct failure the smallest inputs are minimized (`cargo fuzz
+   tmin`; a minimized input that now fails differently is dropped for its
+   original) and the smallest becomes a regression,
+   `fuzz/regressions/campaign_<oracle>_<hash>.{input,tape}` and
+   `fuzz/tests/campaign_<oracle>_<hash>.rs`: the strict replay of its shrunk
+   decision tape (permissive once a fix changes the task structure), plus 32
+   other seeds. The test fails until the framework bug or the oracle is
+   fixed; it is committed with the fix (and the TLA+ change, if the behaviour
+   is modelled), renamed after the cause;
+4. the corpus is reduced with `cargo fuzz cmin` (libFuzzer's smallest subset
+   with the same coverage, run on a copy) and, if that succeeded and kept
+   inputs, replaces the persistent corpus directory
+   (`-c`, default `~/spawned-work/fuzz-corpus` on fede), so the next campaign
+   starts where this one stopped. It is not committed: `fuzz/seeds` stays the
+   small checked-in corpus. A re-triage (`-T`) leaves it alone;
+5. `OUT/summary.txt` records the commit, host, time, executions, coverage,
+   failures and emitted regressions.
+
+```sh
+# on fede, in a spawned checkout under ~/spawned-work, at the release commit
+export CARGO_INCREMENTAL=0
+nice -n 10 fuzz/release-campaign.sh -t 14400 -j 8 -o ~/spawned-work/fuzz-release-<version>
+fuzz/release-campaign.sh -T -o ~/spawned-work/fuzz-release-<version>   # re-triage after a fix
+rm -rf fuzz/target                                                      # about 3 GB
+```
+
+**First release campaign** (2026-11-21, fede, 2.5 h, 8 workers at `nice
+10` on a shared 30-core host, main at `96803e5e` plus the #303 oracle fix):
+40.2 million executions (330-1,100 per second), edge coverage 11,380 after
+one minute and 12,170 at the end, corpus 6,513 inputs reduced to 4,660
+(19 MB). Nine failing inputs, all one failure: the L4 oracle misread the
+trap flag of an actor the driver called `trap_exit` on after it had exited, a
+harness false positive (regression `untrapped_shutdown_after_late_trap`, the
+script's 51-byte minimization; see the table below). No framework bug. With
+the oracle fixed, a re-triage (`-T`) of all nine reproduces none.
+
+The script exits non-zero when any failure reproduces, or when a replay is
+unresolved: `repro` hung past `REPRO_TIMEOUT` (900 s) or died without an
+oracle verdict (a crash outside the oracles is a failure too). Triage each one as a
+framework bug (fix it with the emitted test, and the model in the same PR if
+the behaviour is modelled) or a wrong oracle (fix the oracle; the emitted
+test stays as its regression). A campaign is clean only when a re-triage
+(`-T`) of all its artifacts, on the fixed tree, emits nothing.
 
 **First campaign** (2026-11-11, a shared 30-core Linux server, libFuzzer fork
 mode with 4 then 2 workers at `nice 19`, `-s none`): about 3 h 10 min and
@@ -1043,6 +1204,7 @@ input and, for random schedules, its tape:
 | X3 | `ctx.link` from an exited actor's context is a no-op (`register_link` sees its own table closed), while linking to an exited peer delivers its reason (X5); found by the generated-input test before the campaign. The asymmetry is not stated in the semantics contract. |
 | livelock | a nested subtree that restarts more slowly than its parent's budget refills retries forever; the start is now bounded at 30 s |
 | V5 exhaustion | the oracle measured the window at the end of the exhausting child's last attempt, but a collateral OneForAll child reserves only after its round's cleanup, and a superseding round (a sibling's failed rebuild) makes it reserve again later; the oracle now takes the most grants at any moment up to the tree's last grant (`budget_reserved_after_round`) |
+| L4 (release campaign) | an actor panicked, then an untrapped `Shutdown` replaced the reason during `stopped()` (allowed for a non-trapping actor), but the oracle took the driver's later `trap_exit(true)` on the exited actor as its flag; a trap flag set on an exiting or exited actor is now unknown (`untrapped_shutdown_after_late_trap`) |
 
 ## Scope
 
@@ -1262,9 +1424,10 @@ restart generations and factory calls, supervisor and system shutdown order.
 (mapped to logical indices), cross-sender interleaving at one actor, and
 arrival order between distinct timer deadlines. One lifecycle difference is
 the intended contract, asserted by
-`stop_before_first_poll_follows_managed_and_legacy_contract`: a managed actor
-canceled before startup skips both hooks and drops its state; legacy unmanaged
-tasks and threads actors retain their existing behavior of running both hooks.
+`stop_before_first_poll_follows_managed_and_legacy_contract`: since 0.9 every
+placement runs both hooks when stopped (`ChildHandle::stop`) before startup
+(the stop waits for `started()`, OTP); a managed actor whose admission closes
+before startup skips both and drops its state (`startup_admission`).
 
 **Cancellation contract observed:** `request`-family futures are `async fn`
 and enqueue nothing until first polled; after that, dropping the caller never
@@ -1550,8 +1713,14 @@ python3 -m unittest scripts/tests/test_model_sync.py            # self-tests and
 
 Mutation testing breaks one operator at a time. To measure whether the stack
 catches the bugs a reviewer would actually miss, 24 realistic bugs were written
+(plus 10 for the 0.9 unified start, patches 25-34: the init timer, the
+notice disposition table, the answer after publication, the held administrative stop,
+held signals, the stage-1 parent check, the decision precedence and row 9)
 by hand (`verification/planted/patches/`, one patch each, listed in
-`INDEX.tsv`) and each was run, alone, against six layers:
+`INDEX.tsv`) and each was run, alone, against six layers. Later bugs are
+added with the fix they guard, numbered by PR (25-34 #293, 35 #310, 36 #311,
+37-39 #308, 40 #315), and run on the layers that target them (their rows say
+which):
 
 | Layer | What runs | Budget |
 |---|---|---|
@@ -1564,7 +1733,7 @@ by hand (`verification/planted/patches/`, one patch each, listed in
 
 ```sh
 verification/planted/run.sh -l TSCFVK -f 900 -o /tmp/planted baseline   # control: every layer must miss
-verification/planted/run.sh -l TSCFVK -f 600 -o /tmp/planted             # all 24 patches
+verification/planted/run.sh -l TSCFVK -f 600 -o /tmp/planted             # every patch
 verification/planted/run.sh -l TS -o /tmp/planted verification/planted/patches/09-*.patch
 ```
 
@@ -1635,13 +1804,28 @@ times the other rows'); its unpatched control missed in C and in F (300 s,
 | 22 | `send_interval` keeps ticking after its actor stops | 149 (2 tests) | 66 (1 test) | 30 | 52 (T2) | - | - |
 | 23 | System shutdown stops targets in admission order | 65 | 12 | 8 | <1 (S2) | - | - |
 | 24 | System shutdown ignores admission order between actors and trees | 40 | 13 | - | 11 (S2) | - | - |
+| 35 | A round's collateral stop is never killed; stuck after one interval (V3) | 116 (2 tests) | 55 (1 test) | n/r | n/r | 50 (1 trace rejected) | n/r |
+| 36 | Shutdown loop gives up on a stopped child at one interval, racing its kill (V3) | 104 (1 test) | 52 (1 test) | n/r | n/r | 25 | n/r |
+| 40 | A generation stopped before publication is never killed; stuck after one interval (V3) | <1 (2 tests) | 4 (2 tests) | n/r | n/r | 3 (1 trace rejected) | n/r |
 | | **Caught** | **24** | **18** | **14** | **22** | **4** | **2** |
+
+Rows 35, 36 and 40 ran layers T, S and V only, so they are not in the totals
+(n/r: not run). Row 35: T and S on 2026-11-21 at `c08d3202`; V on
+2026-11-23 on a laptop, the collateral trace test and its check only. V
+catches it because the trace scenario runs its stuck case first and writes
+each trace before checking the exit reason, so the bug's `CStuck` without
+a `CKill` reaches the model. Before, the scenario failed waiting for the
+kill and wrote no trace. Row 36: 2026-11-21 at `4efd08ab`.
+Row 40 (2026-11-23, on a laptop) ran only the targeted tests in each layer:
+`collateral_kill`'s two unpublished tests for T and S, and the unpublished
+trace scenario and its check for V; it is not in the totals either.
 
 Before the follow-ups (2026-11-11, `cc60801d`, five layers, no K): caught
 T 22, S 15, C 6, F 9, V 4; bugs 08 and 20 hung T; F missed every
 restart-decision, budget, backoff and exit-reason bug (01-04, 06, 08, 13, 14).
-Now all 24 are caught by at least one layer and every bug by at least two
-(15, which used to escape everything, by T, S, C and F; see below).
+Now all 24 of this matrix are caught by at least one layer and every one by at least two
+(15, which used to escape everything, by T, S, C and F; see below). The
+panic-injection bugs 37-39 have their own table below.
 
 - **F now catches 22 of 24** (was 9), all but one within 60 s. The new oracles
   (see "Scenario fuzzing") check which children a restart rebuilds (03, 04:
@@ -1695,6 +1879,17 @@ Now all 24 are caught by at least one layer and every bug by at least two
 | 15 | Fuzzer **X2** (flush): no `Down` is handled after the driver's `demonitor` of it returned; the minimized input is the regression `down_after_demonitor` | F, C, T (was none in the matrix; see below) |
 | 17 | Fuzzer **L7** (monitor waiters): after the leak checks, an observer that exits while monitoring a live target leaves the task count where it was before the observer started. A fixed end-of-run probe, so every input catches it | F, C, T, S (was T, S) |
 | 22 | Fuzzer **T2** (stop): a `send_interval` task starts no round after its actor's exit is published (the harness counts clones of the timer message) | F, C, T, S (was T, S) |
+
+**Panic-injection bugs (37-39).** Three patches plant containment bugs on
+the paths the [panic injection](#panic-injection) reaches, each run against
+C and F (600 s) on the injection branch with the payload-disposal fix (#309),
+after a clean baseline (C and F missed, 636,000 executions):
+
+| Bug | Planted fault | C (s) | F (s, oracle) |
+|---|---|---|---|
+| 37 | A payload destroyed after the death point (queued message, discarded job result or callback) is dropped without containment | - | 9 (L6: not recorded as a cleanup failure) |
+| 38 | A fenced job terminal drops `done` and its result in the owner's turn | - | 269 (M: an actor stopped without any cause) |
+| 39 | The handler-panic diagnostic calls the subscriber unguarded (a panicking subscriber skips `stopped()`) | 30 (`exploding_panic_payload_keeps_stopped`) | 3 (L5: `stopped()` did not run after a handler panic) |
 
 Bug 15 used to be unobservable: before 0.8 `demonitor` was best-effort ("the
 message may still arrive"), so a `Down` after it returned was allowed. Since
@@ -2086,6 +2281,111 @@ nice -n 19 taskset -c 26-29 target/release/deps/soak-<hash> \
 Runs are by hand only: no schedule. Run a 4-hour soak before each release
 ([release checklist](#release-checklist)).
 
+## Client qualification
+
+The soak harness churns spawned alone; client qualification runs the two
+production clients on a release candidate for a day or two on a real network.
+`benchmarks/qualification/` is the checked-in harness, consolidated from the
+hand-built canaries of 0.7.x and 0.8.0 (the ethlambda 24 h paired canary, the
+combined 0.8.0 canary and the ethrex 48 h memory run), so every release runs
+the same test with the same thresholds.
+
+**What one run does.** `qualify.py build` clones the client, checks out the
+candidate (a commit, branch or `pull/<N>/head`) and the control (the client's
+`main`), and builds both in release with `CARGO_INCREMENTAL=0` and the
+client's own `rust-toolchain.toml`; the target directory is deleted afterwards.
+With `SPAWNED_REV` the candidate is pointed at that spawned commit by
+[`client-compat-patch.sh`](#client-compatibility), so the same version rules
+apply. It then checks the candidate contains **exactly one spawned**: one
+`spawned-concurrency` in `Cargo.lock`, and one spawned source root among the
+panic-location paths embedded in the binary (crates.io `spawned-concurrency-X/`,
+git `checkouts/spawned-*/<rev>/` or a local path). The 0.8.0 canary's first
+ethlambda build passed every test with spawned 0.5.0 linked next to 0.8.0
+through `ethrex-p2p`; that binary fails this check.
+
+`qualify.py launch` runs the preflight (ports free, disk, binaries, a fault
+hook in the candidate) and starts the controller detached with `setsid`; the
+nodes run in a tmux session named after the run directory. The plan:
+
+1. start control and candidate side by side on the same host (ports
+   `prefix * 10000 + base`, control prefix 1, candidate 2; ethrex nodes each
+   get their own Lighthouse), wait until their APIs answer;
+2. warm up (`WARMUP_S`, 15 min); with `WAIT_SYNC=1` also wait until every node
+   is synced for 10 probes in a row;
+3. paired shutdown cycles: for each of `TERM INT TERM INT TERM INT`, stop
+   control then candidate with that signal, restart both, wait 120 s; each stop
+   is bounded (`STOP_TIMEOUT_S`, 40 s, then SIGKILL) and recorded with the
+   elapsed time, exit code and the client's logged shutdown time;
+4. fault injection on the candidate (`ETHLAMBDA_FAULT_INJECTION` /
+   `ETHREX_FAULT_INJECTION`, SIGUSR1 crashes a supervised actor): three
+   spaced crashes that must each log a supervised restart (and, for ethlambda,
+   the HTTP API must answer again), then a burst that must exhaust the restart
+   budget and log a give-up; then the candidate restarts clean;
+5. soak to `DURATION_S` after launch (or after sync with `SOAK_ANCHOR=sync`),
+   with jemalloc heap profiles every `HEAP_EVERY_S` when `HEAP_PROFILE=1`;
+6. bounded stop of everything, a final sample, and the analysis.
+
+A sampler records every `SAMPLE_S` (30 s): per node CPU, RSS (anon/file),
+threads, fds, head, sync distance, peers, API health, datadir size and the core
+spawned counters (`results/samples.csv`); every `spawned_*` series in long
+form (`spawned_metrics.csv`); host RAM as the operator sees it (MemTotal -
+MemAvailable), `/proc/meminfo` and the anon RSS of every other process, since
+the host is shared (`host.csv`); and the full `/metrics` every 10 minutes.
+With `HEAP_PROFILE=1` (ethrex), the build adds `jemalloc_profiling` and line
+tables, `patches/ethrex-jemalloc-stats.patch` adds jemalloc's counters to the
+samples, and the summary attributes heap growth between profiles to RocksDB,
+the client, spawned, Tokio or other code by the first non-allocator frame.
+
+**Pass/fail** (`results/SUMMARY.md`, `results/verdict.json`; `qualify.py
+analyze` reruns it any time). The soak window starts `SETTLE_S` (1 h) after
+the soak began, on the process that ran the whole window. The run FAILs on:
+
+| Check | Fails when |
+|---|---|
+| single spawned version | the candidate binary or lock holds a second spawned |
+| bounded shutdown | any candidate stop needed SIGKILL |
+| fault injection | an expected restart or give-up was not logged, or the API did not come back |
+| panics outside injected faults | any panic line in a candidate log, excluding the fault-phase process after the phase began |
+| unexpected exits | the candidate exited without being stopped (the run stops early) |
+| RSS drift | paired: candidate RSS slope more than 10 MB/h (or 10% of the control's slope, if larger) above the control's; alone: above 25 MB/h |
+| fd slope | paired: candidate fd slope more than 5/h (or 10% of the control's) above the control's; alone: above 5/h |
+| sync distance | under 99% of samples within 2 slots (ethlambda) or 2 blocks behind the CL (ethrex), unless within 1 point of the control |
+| API answers | under 99% of samples |
+| spawned counters | any `messages_rejected` or `handlers_panicked` (fault process excluded), or any `requests_timed_out` in the soak window; missing spawned metrics fail too |
+
+Trends on windows shorter than `MIN_TREND_S` (1 h) are reported but not
+judged. Every threshold is a `TH_*` setting. A run stopped early (STOP file,
+disk guard, a candidate crash) is INCOMPLETE, never a pass. The comparison is
+the client's port against its `main`, so a difference can be the client's
+change as well as spawned's; a failure is investigated, never waved through by
+raising a threshold. Calibration on the 0.8.0 ethlambda canary: both nodes had
+an fd slope of about +19/h (the client's own growth) and RSS slopes of -1.5 and
+-5.9 MB/h, which pass the paired checks.
+
+```sh
+H=benchmarks/qualification        # a spawned checkout on the qualification host
+D=~/spawned-work/qual-ethlambda-0.9.0
+python3 $H/qualify.py init $D PRESET=ethlambda-paired-24h \
+  CANDIDATE_REF=pull/783/head SPAWNED_REV=<release commit> \
+  BUILD_ENV=$D/build.env PUBLIC_IP=<host address>
+python3 $H/qualify.py build $D
+python3 $H/qualify.py launch $D
+python3 $H/qualify.py status $D   # any time
+python3 $H/qualify.py stop $D     # bounded early stop (or: touch $D/STOP)
+```
+
+Presets: `ethlambda-paired-24h`; `ethrex-memory-48h` (one ethrex node with
+its Lighthouse, fresh datadirs, 48 h after sync, heap profiles every 4 h, no
+cycles or faults; needs `LIGHTHOUSE_BIN` and disk for a hoodi node pair); and
+`smoke` (every phase shortened to 45 minutes; a harness check, not a
+qualification). Run `qualify.py --help` and see `DEFAULTS` in `qualify.py` for
+every setting. Host-specific values (`BUILD_ENV` with `LIBCLANG_PATH` or
+OpenSSL paths, `PUBLIC_IP`, an existing datadir in `DATA_CANDIDATE`) are given
+per run and never committed. jwt secrets and node keys are generated per run
+under `$D/secrets` (mode 0600) unless given. The harness never deletes or
+regenerates chain data, and never installs cron, systemd or any schedule:
+every run is started by hand.
+
 ## Performance gate
 
 Robustness features must add no cost on the default path, and a performance
@@ -2103,7 +2403,11 @@ queue). Wall-clock numbers on shared runners are too noisy, so the gate counts
 instructions with callgrind. Each benchmark runs at two sizes (2,000 and 6,000
 operations); instructions per operation is the difference divided by the
 extra operations, so process start, runtime and actor setup cancel, and the
-gate takes the median over run pairs. Only deterministic benchmarks are
+gate takes the median over run pairs. Every measured binary is built with one
+codegen unit: with the default sixteen, how generic code is split across
+units changes with unrelated code size, and with it which futures are
+inlined, which moved the same workload by up to ±5% between builds (more
+than the budget). Only deterministic benchmarks are
 gated: the async ones on a Tokio current-thread runtime (`async_ct_*`: burst,
 sequential and 16-task `request()`, `send` from one and two producer tasks;
 identical counts run to run, three pairs) and threads-mode sequential
@@ -2225,6 +2529,18 @@ publishes to crates.io):
 4. The wall-clock [performance](#performance-gate) A/B against the previous
    release on a quiet machine: no hot-path benchmark more than 5% slower.
    Link the table in the release PR.
+5. [Client qualification](#client-qualification) for both clients on the
+   release commit (`SPAWNED_REV`), each a PASS: a 24 h paired ethlambda run
+   (`PRESET=ethlambda-paired-24h`, the client's port PR against its `main`)
+   and a 48 h ethrex memory run (`PRESET=ethrex-memory-48h`, heap profiles
+   attributed by owner). Link both `SUMMARY.md` files in the release PR. Start
+   them by hand; the two runs use different ports and can share a host if the
+   disk allows.
+6. A 4-hour [release fuzz campaign](#release-fuzz-campaign) on fede at the
+   release commit (`fuzz/release-campaign.sh -t 14400 -j 8`), started by hand.
+   Every failure it finds is triaged and fixed (framework or oracle) with its
+   emitted regression test before tagging; link `summary.txt` and the
+   triage in the release PR.
 
 ## CI hardening
 
@@ -2284,9 +2600,7 @@ setting but not CPU confinement.
 `deny.toml` configures cargo-deny (advisories, licenses, duplicate versions as
 warnings, crates.io as the only source) and `.cargo/audit.toml` configures
 cargo-audit; the `supply-chain` CI job runs both. Unmaintained, unsound and
-yanked crates fail the job like vulnerabilities. The benchmark experiments
-(monoio, pprof) are a standalone crate outside the workspace
-(`benchmarks/experiments`), so neither tool scans them. Each accepted
+yanked crates fail the job like vulnerabilities. Each accepted
 advisory is listed with its path and reason in `deny.toml`; keep both ignore
 lists identical and drop entries when the upstream path moves.
 

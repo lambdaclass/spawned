@@ -36,11 +36,6 @@ class RepoCopy(unittest.TestCase):
         shutil.copy(ROOT / "concurrency" / "tests" / "cohort_trace.rs", tmp / "concurrency" / "tests")
         for harness in (ROOT / "concurrency" / "tests").glob("*_loom.rs"):
             shutil.copy(harness, tmp / "concurrency" / "tests")
-        # The benchmark scheduler's Loom harness (benchmarks/experiments).
-        experiments = ROOT / "benchmarks" / "experiments"
-        for rel in ("tests/ready_gate_loom.rs", "benches/support/ready_gate.rs"):
-            (tmp / "benchmarks" / "experiments" / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(experiments / rel, tmp / "benchmarks" / "experiments" / rel)
         shutil.copytree(ROOT / "verification", tmp / "verification")
         return tmp
 
@@ -168,11 +163,13 @@ class ModelInventory(RepoCopy):
 
     def test_design_only_model_with_code_fails(self):
         tmp = self.copy()
-        self.edit_map(tmp, "code = []\n[models.Start.tlc_only]",
-                      'code = ["concurrency/src/system.rs"]\n[models.Start.tlc_only]')
+        # No model in the tree is design-only now: mark a TLC-only one that
+        # maps code.
+        self.edit_map(tmp, "[models.ReplyTimer.tlc_only]\n",
+                      "[models.ReplyTimer.tlc_only]\ndesign_only = true\n")
         code, out = run("--root", str(tmp), "models")
         self.assertEqual(code, 1, out)
-        self.assertIn("Start is a design-only model", out)
+        self.assertIn("ReplyTimer is a design-only model", out)
 
     def test_unrun_trace_spec_is_not_validation(self):
         tmp = self.copy()
@@ -197,7 +194,7 @@ class ModelInventory(RepoCopy):
         path.write_text(json.dumps(data))
         code, out = run("--root", str(tmp), "models")
         self.assertEqual(code, 1, out)
-        self.assertIn("below the floor 36", out)
+        self.assertRegex(out, r"Supervision: .* below the floor \d+")
 
     def test_unmapped_loom_harness_fails(self):
         tmp = self.copy()
@@ -249,7 +246,7 @@ class ModelPaths(unittest.TestCase):
         shutil.copy(ROOT / "verification" / "model-map.toml", self.repo / "verification")
         self.write("verification/tla/Lifecycle.tla", "---- MODULE Lifecycle ----\n====\n")
         self.write("concurrency/src/actor_cleanup.rs", ACTOR_CLEANUP)
-        self.write("concurrency/src/registry.rs", "pub fn lookup() {}\n")
+        self.write("concurrency/src/response.rs", "pub fn lookup() {}\n")
         # Loom-checked cores: fence.rs has only a Loom harness, core.rs also
         # a TLA+ model (Lifecycle).
         self.write("concurrency/src/monitor/fence.rs", "pub fn close() -> u32 {\n    1\n}\n")
@@ -282,7 +279,7 @@ class ModelPaths(unittest.TestCase):
         self.edit("concurrency/src/actor_cleanup.rs", "x + 1", "x + 2")
         code, out = self.check()
         self.assertEqual(code, 1, out)
-        self.assertIn("MISSING concurrency/src/actor_cleanup.rs: covered by Lifecycle", out)
+        self.assertIn("MISSING concurrency/src/actor_cleanup.rs: covered by Introspection, Lifecycle, Start", out)
 
     def test_code_change_with_model_passes(self):
         self.edit("concurrency/src/actor_cleanup.rs", "x + 1", "x + 2")
@@ -348,7 +345,7 @@ class ModelPaths(unittest.TestCase):
         self.assertEqual(code, 1, out)
 
     def test_unmapped_code_passes(self):
-        self.edit("concurrency/src/registry.rs", "{}", "{ let _ = 1; }")
+        self.edit("concurrency/src/response.rs", "{}", "{ let _ = 1; }")
         code, out = self.check()
         self.assertEqual(code, 0, out)
 

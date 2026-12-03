@@ -187,7 +187,11 @@ pub(super) async fn run_supervisor_body(
         trace::emit(core.trace, || Event::new("SupStopTurn", c, ""));
         fail_point!("shutdown.before_stop_child", async);
         child.stop();
-        let finished = rt::timeout(child.shutdown_timeout(), system::wait_true(child.done()))
+        // V3: the controller kills at shutdown_timeout and is stuck only
+        // after a second interval; this wait is a backstop beyond both (the
+        // round coordinator's too), so the tree is not failed before the kill.
+        let backstop = child.shutdown_timeout().saturating_mul(3);
+        let finished = rt::timeout(backstop, system::wait_true(child.done()))
             .await
             .is_ok();
         // The child may finish between the deadline firing and this check;
@@ -284,10 +288,18 @@ pub(super) async fn run_recoveries(core: Arc<Core>) {
                 child.stop_generation(slot);
                 core.cohort(|| Event::new("CStop", *index, "").round(meta.id));
             });
+            // The child's controller kills it at shutdown_timeout and
+            // declares its slot stuck (failing the tree, which closes
+            // admission) a second interval later (V3); this wait outlasts
+            // both, as a backstop. Both start at the stop above (the
+            // controller observes the slot's stop token, not the actor), so
+            // it loses only to a controller starved for a whole interval. It
+            // stays bounded because a child still constructing when its
+            // round stops it is bounded by startup_timeout, not this.
             match select(
                 Box::pin(core.admission_closed.cancelled()),
                 Box::pin(rt::timeout(
-                    child.shutdown_timeout(),
+                    child.shutdown_timeout().saturating_mul(3),
                     system::wait_true(slot.cleaned.subscribe()),
                 )),
             )
@@ -296,6 +308,10 @@ pub(super) async fn run_recoveries(core: Arc<Core>) {
                 Either::Left(_) => return,
                 Either::Right((Ok(true), _)) => (),
                 _ => {
+                    // The child's controller already reported the kill and
+                    // the stuck slot (`shutdown_error`, actions `killed` and
+                    // `stuck`) unless it was starved; this backstop only
+                    // fails the tree.
                     core.fail_cleanup_for(
                         child.snapshot(),
                         format!("coordinated cleanup stuck for {}", child.snapshot().name),
@@ -382,6 +398,15 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
         .unwrap_or_else(spawned_rt::time::entropy);
     let mut rng = jitter_seed(seed, system::lock(&view.data).snapshot.name.as_bytes());
     let c = view.trace_index;
+    // An unexpected exit whose restart is not granted yet: its
+    // `child_terminated` report waits for the budget's answer (`restart`),
+    // and says `shutdown` if the supervisor stops instead (also on every
+    // exit from this loop, through the guard's drop).
+    let mut terminated = Terminated {
+        core: &core,
+        child: &spec.name,
+        pending: None,
+    };
     loop {
         let open = trace::atomic(|| {
             let open = core.gate.is_open();
@@ -464,6 +489,11 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
             } else {
                 core.reserve_retry(c).map(Some)
             };
+            terminated.report(if reservation.is_some() {
+                "restart"
+            } else {
+                "shutdown"
+            });
             let Some(reservation) = reservation else {
                 // A concurrent stop wins: only fail a supervisor that is still open.
                 trace::atomic(|| {
@@ -627,7 +657,7 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                 break;
             }
         };
-        scope.set_name(&spec.name);
+        scope.set_position(&spec.name, generation);
         if generation > 1 {
             let previous = view.snapshot();
             crate::actor_cleanup::log_safely(|| {
@@ -645,6 +675,14 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                     "starting replacement child"
                 );
             });
+            core.report(
+                tracing::Level::INFO,
+                "child_restarted",
+                &spec.name,
+                generation,
+                previous.last_exit.as_ref(),
+                "restart",
+            );
         }
         view.changed.send_modify(|n| *n = n.wrapping_add(1));
         let ctx = FactoryContext {
@@ -672,10 +710,10 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                 Either::Left(_) => return Err("construction cancelled".into()),
                 Either::Right((Ok(result), _)) => result,
                 Either::Right((Err(payload), _)) => {
-                    return Err(format!(
-                        "factory panicked: {}",
-                        crate::error::panic_message(&*payload)
-                    ))
+                    let message = crate::error::panic_message(&*payload);
+                    // The payload's destructor is user code (L6).
+                    crate::mailbox::dispose_panic(payload);
+                    return Err(format!("factory panicked: {message}"));
                 }
             };
             let actor = result?;
@@ -687,11 +725,12 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
             future: construction,
             lease,
         });
+        let ready_scope = scope.clone();
         let startup = async {
             let actor = task
                 .await
                 .map_err(|e| format!("construction task failed: {e}"))??;
-            actor.ready().await.map_err(|e| e.to_string())?;
+            ready_scope.wait_ready().await?;
             Ok::<_, String>(actor)
         };
         let mut startup_timed_out = false;
@@ -774,12 +813,48 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                     // Cancellation precedes terminal publication when stopped()
                     // hangs. Start its cleanup deadline at stop observation,
                     // rather than waiting forever for the completion channel.
+                    //
+                    // V3: a OneForAll/RestForOne round's stop is the
+                    // supervisor's too: the same kill at shutdown_timeout,
+                    // and stuck only after a second interval. It is observed
+                    // on the round's own token, which `stop_generation`
+                    // cancels before its parent exit signal: a trapping
+                    // child queues that signal behind its current turn, so
+                    // its scope token ends only at its death point and the
+                    // deadline must not wait for it. A child that exited on
+                    // its own is not killed (that would relabel its reason).
+                    let round_stopping = async {
+                        if core.config.strategy == SupervisorStrategy::OneForOne {
+                            futures::future::pending().await
+                        } else {
+                            view.recovery_stopping(last_recovery).await
+                        }
+                    };
                     let ended = select(
                         Box::pin(core.cancel.cancelled()),
-                        Box::pin(scope.token.cancelled()),
+                        Box::pin(select(
+                            Box::pin(round_stopping),
+                            Box::pin(scope.token.cancelled()),
+                        )),
                     )
                     .await;
-                    let stop_turn = matches!(ended, Either::Left(_));
+                    let (stop_turn, round_stop) = match ended {
+                        Either::Left(_) => (true, None),
+                        Either::Right((Either::Left((round, _)), _)) => {
+                            (false, Some(round.meta.id))
+                        }
+                        // The round arm is polled first, so this is a self
+                        // exit unless the round's signal ended a
+                        // non-trapping child between the two polls: its stop
+                        // was cancelled before that signal, so it shows.
+                        Either::Right((Either::Right(_), _)) => (
+                            false,
+                            view.recovery(last_recovery)
+                                .filter(|round| round.stop.is_cancelled())
+                                .map(|round| round.meta.id),
+                        ),
+                    };
+                    let supervisor_stop = stop_turn || round_stop.is_some();
                     if stop_turn {
                         view.stop_turn.cancelled().await;
                         trace::emit(core.trace, || Event::new("StopObserved", c, ""));
@@ -796,7 +871,9 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                     exit = Some(
                         match rt::timeout(spec.shutdown_timeout, child.wait_exit_async()).await {
                             Ok(reason) => {
-                                if !stop_turn {
+                                if stop_turn {
+                                    trace::emit(core.trace, || Event::new("StopExited", c, ""));
+                                } else {
                                     let failed = child.cleanup_failure().is_some();
                                     trace::emit(core.trace, || {
                                         Event::new("SelfExit", c, exit_class(&reason, failed))
@@ -808,16 +885,58 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                             // did not reach its death point within
                             // shutdown_timeout: the parent's kill, then a
                             // second interval before cleanup is stuck.
-                            Err(_) if stop_turn => {
-                                scope.kill();
+                            Err(_) if supervisor_stop => {
+                                fail_point!("supervisor.before_stop_kill", async);
+                                trace::atomic(|| {
+                                    scope.kill();
+                                    if stop_turn {
+                                        trace::emit(core.trace, || {
+                                            Event::new("CleanupKill", c, "")
+                                        });
+                                    }
+                                    if let Some(round) = round_stop {
+                                        core.cohort(|| Event::new("CKill", c, "").round(round));
+                                    }
+                                });
+                                // OTP's `shutdown_error`: the child missed its
+                                // shutdown time and is killed (its brutal_kill;
+                                // for a supervisor stop or a round's
+                                // collateral stop alike, V3).
+                                core.report(
+                                    tracing::Level::ERROR,
+                                    "shutdown_error",
+                                    &spec.name,
+                                    generation,
+                                    None,
+                                    "killed",
+                                );
                                 // The second interval runs from the kill.
                                 cleanup_until = Some(Instant::now());
                                 match rt::timeout(spec.shutdown_timeout, child.wait_exit_async())
                                     .await
                                 {
-                                    Ok(reason) => reason,
+                                    Ok(reason) => {
+                                        if stop_turn {
+                                            trace::emit(core.trace, || {
+                                                Event::new("StopExited", c, "")
+                                            });
+                                        }
+                                        reason
+                                    }
                                     Err(_) => {
                                         stuck = true;
+                                        // Rust-forced: the kill did not end
+                                        // it (L3), so the slot is stuck and
+                                        // fails the tree (V3), reported as a
+                                        // second `shutdown_error`.
+                                        core.report(
+                                            tracing::Level::ERROR,
+                                            "shutdown_error",
+                                            &spec.name,
+                                            generation,
+                                            None,
+                                            "stuck",
+                                        );
                                         // Reply traces: the cleanup deadline
                                         // passed before the child's death
                                         // point (DeferredReplies `CleanupDeadline`).
@@ -827,6 +946,13 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                                             0,
                                             "",
                                         );
+                                        if let Some(round) = round_stop {
+                                            trace::atomic(|| {
+                                                core.cohort(|| {
+                                                    Event::new("CStuck", c, "").round(round)
+                                                })
+                                            });
+                                        }
                                         core.fail_cleanup_for(
                                             view.snapshot(),
                                             format!("actor cleanup stuck for {}", spec.name),
@@ -845,6 +971,15 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                                 }
                                 stuck = true;
                                 crate::lifecycle_trace::reply(child.id().raw(), "Stuck", 0, "");
+                                // Unreachable for a round's stop (it takes
+                                // the kill above); recorded so a regression
+                                // that skips the kill is a CStuck without a
+                                // CKill, which Cohorts.tla rejects.
+                                if let Some(round) = round_stop {
+                                    trace::atomic(|| {
+                                        core.cohort(|| Event::new("CStuck", c, "").round(round))
+                                    });
+                                }
                                 core.fail_cleanup_for(
                                     view.snapshot(),
                                     format!("actor cleanup stuck for {}", spec.name),
@@ -879,7 +1014,24 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
         let remaining = cleanup_until
             .map(|started| spec.shutdown_timeout.saturating_sub(started.elapsed()))
             .unwrap_or(spec.shutdown_timeout);
-        if rt::timeout(remaining, scope.joined()).await.is_err() {
+        let mut joined = rt::timeout(remaining, scope.joined()).await.is_ok();
+        // E3/V3: a generation stopped before it was published (startup
+        // timeout, admission closing while it constructs, the gate closing
+        // between ready and publication) has had no death-point wait: it
+        // gets the same kill at shutdown_timeout, and is stuck only after a
+        // second interval from the kill.
+        let unpublished_killed = !joined && exit.is_none();
+        if unpublished_killed {
+            fail_point!("supervisor.before_unpublished_kill", async);
+            trace::atomic(|| {
+                scope.kill();
+                trace::emit(core.trace, || Event::new("CleanupKill", c, ""));
+            });
+            joined = rt::timeout(spec.shutdown_timeout, scope.joined())
+                .await
+                .is_ok();
+        }
+        if !joined {
             core.fail_cleanup_for(
                 view.snapshot(),
                 format!("owned cleanup stuck for {}", spec.name),
@@ -923,6 +1075,9 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                     trace::emit(core.trace, || {
                         Event::new("StartupFailed", c, startup_reason(exit.as_ref()))
                     });
+                }
+                if unpublished_killed {
+                    trace::emit(core.trace, || Event::new("StopExited", c, ""));
                 }
                 trace::emit(core.trace, || Event::new("CleanupDone", c, ""));
             });
@@ -986,6 +1141,9 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
         }
         // Gate check, decision and any resulting failure happen in one step,
         // so a concurrent stop is never followed by a failure of this child.
+        // What the decision below did, reported after it (outside its
+        // trace section).
+        let mut decided = "closed";
         let again = trace::atomic(|| {
             if !core.gate.is_open() {
                 if !stuck {
@@ -1011,11 +1169,14 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
             }
             if restart {
                 trace::emit(core.trace, || Event::new("Decide", c, "restart"));
+                decided = "restart";
                 return true;
             }
             if ready_at.is_some() {
                 trace::emit(core.trace, || Event::new("Decide", c, "stop"));
+                decided = "none";
             } else {
+                decided = if first_start { "start_failed" } else { "fail" };
                 let (kind, message) = if first_start {
                     let snapshot = view.snapshot();
                     let cause = snapshot
@@ -1039,6 +1200,35 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
             }
             false
         });
+        // OTP's SASL supervisor reports: an unexpected exit (abnormal, or a
+        // cleanup failure) and a failed start; a supervisor-ordered stop
+        // (`closed`) and a clean exit are not reported.
+        let abnormal =
+            exit.as_ref().is_none_or(ExitReason::is_abnormal) || cleanup_failure.is_some();
+        match decided {
+            "start_failed" => core.report(
+                tracing::Level::ERROR,
+                "start_failed",
+                &spec.name,
+                generation,
+                exit.as_ref(),
+                "shutdown",
+            ),
+            "restart" if abnormal => terminated.pending = Some((generation, exit.clone())),
+            "none" | "fail" if abnormal => core.report(
+                tracing::Level::WARN,
+                "child_terminated",
+                &spec.name,
+                generation,
+                exit.as_ref(),
+                if decided == "fail" {
+                    "shutdown"
+                } else {
+                    "none"
+                },
+            ),
+            _ => {}
+        }
         if !again {
             if core.config.strategy == SupervisorStrategy::OneForOne || !core.gate.is_open() {
                 break;
@@ -1083,6 +1273,32 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
         core.cohort(|| Event::new("CRetire", c, "").round(last_recovery));
     });
     core.log_failure_once();
+}
+
+/// A `child_terminated` report waiting for the restart decision.
+struct Terminated<'a> {
+    core: &'a Core,
+    child: &'a str,
+    pending: Option<(u64, Option<ExitReason>)>,
+}
+impl Terminated<'_> {
+    fn report(&mut self, action: &'static str) {
+        if let Some((generation, reason)) = self.pending.take() {
+            self.core.report(
+                tracing::Level::WARN,
+                "child_terminated",
+                self.child,
+                generation,
+                reason.as_ref(),
+                action,
+            );
+        }
+    }
+}
+impl Drop for Terminated<'_> {
+    fn drop(&mut self) {
+        self.report("shutdown");
+    }
 }
 
 pub(super) fn child_failure<A: Actor>(

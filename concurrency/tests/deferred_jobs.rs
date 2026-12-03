@@ -211,7 +211,7 @@ mod tasks_mode {
             log: log.clone(),
             gates: Vec::new(),
         }
-        .start();
+        .spawn();
         (actor, log)
     }
 
@@ -572,11 +572,11 @@ mod tasks_mode {
 
     #[spawned_macros::sim_test]
     async fn router_delegates_with_pipe_reply_while_serving_its_mailbox() {
-        let backend = Backend.start();
+        let backend = Backend.spawn();
         let router = Router {
             backend: backend.clone(),
         }
-        .start();
+        .spawn();
         let slow = router
             .send_request(Route(200), spawned_concurrency::DEFAULT_REQUEST_TIMEOUT)
             .unwrap();
@@ -592,12 +592,12 @@ mod tasks_mode {
 
     #[spawned_macros::sim_test]
     async fn pipe_reply_refuses_a_token_of_another_actor() {
-        let backend = Backend.start();
+        let backend = Backend.spawn();
         let router = Router {
             backend: backend.clone(),
         }
-        .start();
-        let holder = Holder(None).start();
+        .spawn();
+        let holder = Holder(None).spawn();
         let rx = holder.send_request(Hold, Deadline::Never).unwrap();
         let token = holder.request(Give).await.unwrap().unwrap();
         assert!(router.request(Foreign(token)).await.unwrap());
@@ -614,6 +614,134 @@ mod tasks_mode {
             actor.stop();
         }
         router.join().await;
+    }
+
+    // -- ctx.forward: delegation with no message type or handler --------------
+
+    struct Forwarder {
+        backend: ActorRef<Backend>,
+        gates: Vec<oneshot::Sender<()>>,
+    }
+    impl Actor for Forwarder {}
+    enum Fwd {
+        Lookup(u64),
+        Fail(ActorError),
+        Panic,
+        Gated,
+    }
+    impl Message for Fwd {
+        type Result = u64;
+    }
+    impl Handler<Fwd> for Forwarder {
+        async fn handle(&mut self, msg: Fwd, reply: PendingReply<'_, u64>, ctx: &Context<Self>) {
+            let Ok(token) = reply.defer() else { return };
+            let forwarded = match msg {
+                Fwd::Lookup(millis) => {
+                    let downstream = self.backend.send_request(Lookup(millis), token.deadline());
+                    ctx.forward(
+                        JobOptions::new(),
+                        token,
+                        |_| async move { downstream?.await },
+                    )
+                }
+                Fwd::Fail(error) => {
+                    ctx.forward(JobOptions::new(), token, |_| async move { Err(error) })
+                }
+                Fwd::Panic => ctx.forward(JobOptions::new(), token, |_| async move {
+                    if true {
+                        panic!("forwarded work panicked");
+                    }
+                    Ok(0)
+                }),
+                Fwd::Gated => {
+                    let (open, gate) = oneshot::channel();
+                    self.gates.push(open);
+                    ctx.forward(JobOptions::new(), token, |_| async move {
+                        let _ = gate.await;
+                        Ok(1)
+                    })
+                }
+            };
+            if let Err(e) = forwarded {
+                e.into_token().overloaded();
+            }
+        }
+    }
+    impl Handler<Ping> for Forwarder {
+        async fn handle(
+            &mut self,
+            _: Ping,
+            reply: PendingReply<'_, &'static str>,
+            _: &Context<Self>,
+        ) {
+            reply.reply("pong");
+        }
+    }
+
+    #[spawned_macros::sim_test]
+    async fn forward_answers_from_the_job_while_serving_its_mailbox() {
+        let backend = Backend.spawn();
+        let fwd = Forwarder {
+            backend: backend.clone(),
+            gates: Vec::new(),
+        }
+        .spawn();
+        let slow = fwd
+            .send_request(
+                Fwd::Lookup(200),
+                spawned_concurrency::DEFAULT_REQUEST_TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(fwd.request(Ping).await.unwrap(), "pong");
+        assert_eq!(fwd.request(Fwd::Lookup(1)).await.unwrap(), 10);
+        assert_eq!(slow.await.unwrap(), 2000);
+        // Overloaded passes through; any other error, or a panic, drops the
+        // token.
+        assert!(matches!(
+            fwd.request(Fwd::Fail(ActorError::Overloaded)).await,
+            Err(ActorError::Overloaded)
+        ));
+        assert!(matches!(
+            fwd.request(Fwd::Fail(ActorError::NoProc)).await,
+            Err(ActorError::ReplyDropped)
+        ));
+        assert!(matches!(
+            fwd.request(Fwd::Panic).await,
+            Err(ActorError::ReplyDropped)
+        ));
+        assert_eq!(
+            fwd.request(Ping).await.unwrap(),
+            "pong",
+            "a panicked job is not the actor's"
+        );
+        fwd.context().stop();
+        fwd.join().await;
+        backend.context().stop();
+        backend.join().await;
+    }
+
+    /// The answer is fenced like `pipe_reply`'s terminal message: an owner
+    /// that exits first answers the caller with its final reason.
+    #[spawned_macros::sim_test]
+    async fn forward_is_fenced_by_the_owners_exit() {
+        let backend = Backend.spawn();
+        let fwd = Forwarder {
+            backend: backend.clone(),
+            gates: Vec::new(),
+        }
+        .spawn();
+        let pending = fwd.send_request(Fwd::Gated, Deadline::Never).unwrap();
+        assert_eq!(fwd.request(Ping).await.unwrap(), "pong");
+        fwd.child_handle().stop();
+        fwd.join().await;
+        assert!(matches!(
+            pending.await,
+            Err(ActorError::ActorStopped(
+                spawned_concurrency::ExitReason::Normal
+            ))
+        ));
+        backend.context().stop();
+        backend.join().await;
     }
 }
 
@@ -686,7 +814,7 @@ mod threads_mode {
     #[test]
     fn native_jobs_answer_deferred_requests() {
         let log = Arc::new(Log::default());
-        let actor: ActorRef<Owner> = Owner { log: log.clone() }.start();
+        let actor: ActorRef<Owner> = Owner { log: log.clone() }.spawn();
         let rx = actor.send_request(Compute(7), Deadline::Never).unwrap();
         assert_eq!(rx.recv().unwrap(), 49);
         assert!(matches!(

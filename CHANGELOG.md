@@ -2,6 +2,217 @@
 
 ## Unreleased
 
+- Introspection step 2b, tier 1 (`introspection` Cargo feature, off by
+  default): `ActorInfo::activity` (kind, per-actor turn id, the message
+  type, the activity's age, and for tasks-mode actors whether the turn is
+  inside a poll or suspended) and `ActorInfo::mailbox` (`len`, `accepted`,
+  `dequeued`, `discarded`) now have values. The activity is one seqlock read
+  of a per-actor slot written by the run loop, or `ReadContended`; ages come
+  from a 5 ms clock thread started at the first spawn, and a stamp taken
+  before it started reads `ClockNotStarted`. `Snapshot::actors`, `top(Rank,
+  n)` and `window(&earlier, Rank, n)` rank actors like recon's
+  `proc_count`/`proc_window`. The feature also turns on the process-wide
+  tables without `console`. Cost, only with the feature: a few relaxed
+  stores per turn and per poll, one swap per turn end, one relaxed
+  increment per send; the default build's send, dispatch and turn are
+  unchanged (perf gate: identical instruction counts). `diagnostics` is now
+  a deprecated alias of `introspection`: `ShutdownReport`'s message type and
+  turn age read the same slot (the age is the coarse clock's), and the
+  per-turn scope mutex it took is gone. New
+  `benches/introspection_overhead.rs`.
+- Simulator UX: `cargo sim-test` (a `.cargo/config.toml` alias) runs tests
+  with `--cfg spawned_sim --cfg tokio_unstable` in a new `sim` profile
+  (`target/sim`), so it no longer evicts the normal build.
+  `#[sim_test(sim_only)]` compiles a test only under the simulator, without
+  `#[cfg(spawned_sim)]` or `unexpected_cfgs` configuration in the calling
+  crate. `#[sim_test]` now expands through `spawned_concurrency::__private`
+  (`crate = path` for a renamed dependency), so a test crate no longer needs
+  a direct `spawned-rt` dependency; a crate that used
+  `spawned_macros::sim_test` without depending on `spawned-concurrency` must
+  add it. The README shows a lost-update race that passes under Tokio
+  turned into a deterministic, seed-replayable failure
+  (`examples/capabilities/tests/deterministic_simulation.rs`).
+- `Context::stopping()` (tasks mode): a `Send + 'static` future that
+  resolves once `ctx.exit_pending()` is `true` (a stop, a kill, an untrapped
+  exit signal, a panic, or a parent exit queued for a trapping actor), so a
+  long-running handler, helper or piped job can `select!` on it and wind
+  down. Ready at once when an exit is already pending. Zero cost unless
+  called: no waiter and nothing per message. Threads mode keeps the polled
+  `exit_pending()` (a blocking handler cannot wait on two things).
+  semantics.md L11.
+- Introspection step 2a (OTP `erlang:processes/0`): a new `console` Cargo
+  feature, in `default`, keeps process-wide actor and system tables, so
+  `introspection::processes()`, `info(id)` (`None` once published),
+  `actors_page(after, limit)` (keyset pages, at most 1,000) and
+  `snapshot()` list every actor, bare or managed, with every live system's
+  groups and root supervision trees. Tier 0 (no feature needed):
+  `ActorSystem::actors()`/`snapshot()` and
+  `ExecutionGroup::actors()`/`snapshot()`. `ActorInfo`, `ActorPage` and
+  `Snapshot` gain `to_json()`, the console's JSON (schema 1, hand-written,
+  no new dependency; every `u64` a string). Cost: one shard lock at an
+  actor's start and one at its publication, nothing on send, dispatch or a
+  turn; compiled out without `console`. `ActorId` is now `Ord`.
+  **Behaviour change:** `ChildHandle::is_alive()` is false from the death
+  point (callers answered, sends `NoProc`), no longer only from publication.
+- `ctx.forward(opts, token, |job| work)` (tasks mode): delegate a deferred
+  reply in one call. The job's `Ok(value)` answers the caller in a later
+  turn, fenced at stop like any job result; `Err(Overloaded)` answers
+  `Overloaded`, any other error, a panic or the job deadline drops the token.
+  It is `pipe_reply` without the message type and handler you wrote for it
+  (the `deferred_replies` example loses about 20 lines).
+- Examples consolidated from 19 crates to 10 with no example
+  removed: each tasks/threads pair (`bank`, `chat_room`, `ping_pong`,
+  `signal_test`, `updater`) is one package whose second binary is
+  `<name>_threads` (`cargo run -p bank --bin bank_threads`), and
+  `blocking_genserver`, `busy_genserver_warning` and `exit_reason` are
+  binaries of `spawned-capability-examples`. examples/README.md has the
+  new commands.
+- CI: AI review runs Codex, Claude and Grok automatically; Kimi, DeepSeek and
+  Gemini only on demand (`/review`, `/kimi`, `/deepseek`, `/gemini`).
+- Remove the settled backend experiments: the `benchmarks/experiments` crate
+  and patch (with its ready-gate Loom harness and model-map entry), the
+  reliability campaign runner, the `fede_*`/`collect_*`/`render_*` research
+  scripts, their requirements files and an unused Dockerfile. They are at
+  `bf59ace0`; the conclusions stay in `benchmarks/README.md`.
+- **Breaking:** `spawned-rt` no longer sets a global `tracing` subscriber in
+  `run()` unless the new opt-in `fmt-subscriber` feature is enabled (the
+  examples enable it), and depends on Tokio with only the features it uses
+  instead of `full`. Downstream crates stop compiling `tracing-subscriber`
+  and Tokio's `fs`/`net`/`process`. See docs/MIGRATION.md.
+- Hygiene from an external review: stop tracking 1,644 build artifacts under
+  `examples/thread_only/target/` (`.gitignore` now ignores every `target/`);
+  the crates.io README example uses the 0.8 API (it did not compile) and is
+  now a doctest, so it cannot drift again; the README roadmap, project tree,
+  `semantics.md` status line and the `stack_budget` row in `TESTING.md` match
+  the current state.
+- Fixed (V3, soundness): a generation the supervisor gave up on before
+  publishing it (a startup timeout, admission closing while it constructs,
+  the gate closing between ready and publication) was never killed. Its
+  cleanup waited one `shutdown_timeout` and then marked the slot stuck,
+  failing the tree. It now gets the same escalation as a published child:
+  the kill at `shutdown_timeout`, then stuck only if it also misses a second
+  interval after the kill. So `StuckOnlyAfterKill` holds on every supervisor
+  stop path. In `Supervision.tla`, unpublished generations are `"abandoned"`
+  (or `"startkilled"` when killed before the trace records `StartupFailed`).
+  `CleanupStuck` no longer follows them without a kill, and the shutdown
+  backstop never gives up on them. This is checked by two model faults, a
+  `supervision_trace` scenario with a recorded-trace control, `#[sim_test]`s
+  in `collateral_kill`, and planted bug 40.
+- Bump `url` to 2.5.9 in `Cargo.lock` (RUSTSEC-2026-0592, a stack overflow in
+  `Url::origin()`); only the `updater` examples use it, through `reqwest`.
+- Fixed (V3, soundness): a OneForAll or RestForOne round never killed a
+  collateral child that missed its `shutdown_timeout`. The round's parent
+  exit signal ended the child controller's wait as if the child had exited
+  on its own, so it took the no-kill path, and the round coordinator gave
+  up after one interval and failed the tree. Now a round's stop is the
+  supervisor's: the child is killed at `shutdown_timeout` (OTP's shutdown,
+  then kill) and its slot is stuck, failing the tree, only if it also
+  misses a second interval after the kill; the coordinator's own wait is a
+  backstop beyond both. The child's controller observes the round's stop
+  directly, so the deadline also starts at the stop for a child that traps
+  exits (its parent exit signal waits behind its current handler).
+  `Cohorts.tla` gains `CKill` and `CStuck` with
+  `StuckOnlyAfterKill` (it had no kill or stuck step, so it permitted the
+  bug), trace-validated by a new `cohort_trace` scenario; a `#[sim_test]`
+  (`collateral_kill`) and planted bug 35 cover it. `Supervision.tla`
+  (OneForOne) had the same gap on a supervisor stop turn. The model
+  allowed a stuck slot without the kill. In the code, the shutdown loop's
+  wait for a stopped child gave up at one `shutdown_timeout`, racing the
+  controller's kill, and failed the tree with "child cleanup deadline
+  exceeded" even when the kill ended the child. That wait is now a backstop
+  at three intervals, like the round coordinator's. The model gains
+  `CleanupKill`/`StopExited` and `StuckOnlyAfterKill`, which also covers the
+  supervisor's wait. It is checked by two model faults, a `shutdown_kill`
+  trace scenario (which found the code bug), two recorded-trace controls, a
+  `#[sim_test]` (`collateral_kill::shutdown_kills_a_stopped_child_without_failing_the_tree`,
+  also for a child that traps exits)
+  and planted bug 36.
+- Release qualification harness, `benchmarks/qualification/`: the client
+  canaries and the ethrex memory run, consolidated from the hand-built 0.7.x
+  and 0.8.0 runs into one parameterised, manual-only harness. It builds a
+  client's port at a spawned commit and the client's `main`, fails a
+  candidate that links a second spawned (the 0.5.0 copy that hid in the
+  0.8.0 ethlambda build), runs both side by side through warmup, paired
+  TERM/INT shutdown cycles, fault injection and a long soak, samples process,
+  sync, host-RAM and spawned metrics (optionally jemalloc heap profiles
+  attributed by owner), and writes a summary with pass/fail thresholds. The
+  release checklist now requires a 24 h paired ethlambda run and a 48 h
+  ethrex memory run (docs/TESTING.md, "Client qualification").
+- Perf gate: every measured binary (release, base, head) is built with one
+  codegen unit, so instruction counts follow the code rather than how generic
+  code is partitioned across units (which moved `async_ct_burst` by about
+  +2.6% between v0.8.0 and main with no change on its path).
+- Introspection, step 1c (0.9): `Supervisor::which_children()` and
+  `count_children()` (OTP), and `tree()`, which expands the whole subtree
+  (each worker's `info()`, each nested supervisor's `tree()`) from the
+  instances captured with their rows, holding no lock across a child.
+  `ChildInfo` (key, live actor, ready, state, kind, restart, generation,
+  restarts, last exit and error), `ChildCounts`, `SupervisorTree`,
+  `SupervisedChild::info()`, `SupervisorConfig::name`. Supervisors emit
+  `spawned::supervisor` reports (OTP SASL): `child_terminated`,
+  `child_restarted`, `start_failed`, `restart_intensity_reached`,
+  `shutdown_error` (action `killed` at the kill a stopped child earns at its
+  shutdown time, then `stuck` if the kill does not end it). Semantics I7,
+  I10.
+- Introspection, step 1b (0.9): `get_state(f)` and `get_status()` on
+  `ActorRef` (and `with_request_timeout(d)`), `get_status()` /
+  `get_status_with_timeout(d)` on `ChildHandle` (OTP `sys:get_state`,
+  `sys:get_status`). They run in a status turn of their own, between handler
+  turns and in mailbox order, with the request's 5 s default timeout; a
+  panicking callback answers the new `ActorError::CallbackFailed` and the
+  actor continues; a status request whose caller already gave up is not run
+  (the one exception to R4). `get_status` reports `info()` and the state,
+  redacted unless the actor opts in with `#[actor(inspect)]` (through
+  `introspection::Inspect`, OTP `format_status/1`) or
+  `#[actor(inspect = debug)]`; new `Actor::FORMAT_STATUS` const. Status
+  turns take no deferred-reply credit and bypass `metrics` accounting.
+  Semantics I4, I5.
+- Introspection, step 1a (0.9, docs/design/introspection.md tier 0):
+  `info()` on `ActorRef`, `Context` and `ChildHandle` returns an
+  `introspection::ActorInfo` (OTP `process_info`): id, type, label, registered
+  name, lifecycle (`Starting`, `Idle`, `InTurn`, `Exiting`,
+  `Dead { reason, published }`), `trap_exit`, links, monitors, parent,
+  supervisor position (child, generation, restarts), system, placement,
+  deferred tokens and running jobs. It is out of band: it never waits for a
+  turn, so it answers while a handler is wedged. `ChildHandle::links()` and
+  `monitors()` list the ids; `Context::set_label` (OTP 27
+  `proc_lib:set_label`); `ActorSystem::id()`. An actor that ends with an
+  abnormal reason it produced itself (a panic, an abnormal self-exit) emits a
+  `spawned::crash` report with a fixed field set; kills, untrapped signals
+  and clean exits are not reported, as in OTP. Free on the default path:
+  nothing is added to send, dispatch or a turn (perf gate). Tier 1 fields
+  (`activity`, `mailbox`) read `Unavailable(Feature)` until the
+  `introspection` feature lands. Semantics section 13 (I1, I3, I10, I11).
+
+- Release fuzz campaign: `fuzz/release-campaign.sh` fuzzes for hours (default
+  4 h, 8 workers), replays and groups every failure, minimizes each distinct
+  one and writes it as a regression test (`fuzz/tests/campaign_*.rs`, its
+  input and shrunk tape), and keeps a `cmin`-reduced corpus for the next
+  campaign. A manual item of the release checklist (docs/TESTING.md); never
+  scheduled. Its first run (2.5 h, 40 million executions) found no framework
+  bug and one wrong oracle (L4 trusted a `trap_exit` made on an exited
+  actor), fixed with the regression `untrapped_shutdown_after_late_trap`.
+- Fixed: a panic whose payload's destructor also panics no longer unwinds the
+  actor's lifecycle. The run loop (both modes), helpers, `ChildSpec`
+  factories and native group workers dropped a caught panic payload in place,
+  so a panic in `started()`, a handler or `stopped()` with such a payload
+  skipped `stopped()`, published "actor lifecycle unwound" instead of the
+  hook's reason, and left a managed actor in its group's running set (a
+  native group worker whose actor root unwound with such a payload would also
+  have ended). Every caught payload now goes
+  through `dispose_panic` (L6), and the two remaining unguarded `tracing`
+  calls on cleanup paths (`unfinished_at_stop`, a native root unwinding) are
+  contained. Found by the scenario fuzzer's panic injection.
+- Scenario fuzzer: panic injection at every user-code entry point the
+  simulator reaches. Fault steps (decoded only by the fuzz target, so committed
+  inputs keep their meaning) arm panics in message, reply, job-result, `done`,
+  emit, helper and panic-payload destructors, in `send_interval` clones, in
+  `Down`, `exit_received`, `Note`, job and `configure` callbacks, and in the
+  `tracing` subscriber, and they exercise deferred replies and pipe jobs. New
+  oracles: every injected payload is destroyed exactly once (M6), a
+  destructor panic on the owner's task is its recorded cleanup failure and
+  never changes the exit reason (L6), and every request is answered exactly
+  once, deferred ones included. Harness only; the default build is unchanged.
 - CI reliability: drop `magic-nix-cache-action` (its GitHub Actions cache
   backend failed runs with FlakeHub authentication, cache-service and SSL
   errors); give TLC 75% of RAM (`TLC_HEAP`) so liveness checking no longer runs
@@ -69,6 +280,49 @@
 - ROADMAP: 0.9 is now soundness and introspection; the unified start API
   (G1, G2, G8) and `{shutdown, Term}` exits (G7) move into 0.9, and the
   admission package is designed during 0.9.
+- **Breaking: unified start API** (rank 5h, gaps G1, G2, G8; design
+  `docs/design/unified-start.md`). OTP's verbs in both modes: `spawn` (no
+  wait), `start`, `start_link(&ctx)` and `start_monitor(&ctx)` (wait for
+  `started()` and answer the ready `ActorRef` or a `StartError` after the
+  child's publication), `with_options(StartOptions)`. The waiting verbs and
+  `ready()` return `Result<T, StartError>`, so normal code reads
+  `a.start().await?`; `Init::ignore()` answers `Err(StartError::Ignored)`
+  (OTP `ignore`, not a failure: `StartError::is_ignored`), and
+  `StartOutcome::from_result` gives OTP's `Started`/`Ignored`/error split for
+  callers that treat `ignore` as a success. `started()` may fail:
+  it returns `()`, `Result<(), E>`, `Result<Init<Self>, E>` or `Init<Self>`
+  (`ready`, `continue_with`, `error`, `stop`, `ignore`), resolved by the
+  design's precedence table; no failed start runs `stopped()` (also not
+  after `ctx.stop()` in `started()`, now `Init::stop`; a behaviour change);
+  an administrative stop during `started()` waits for it and runs
+  `stopped()`, as OTP's `gen_server:stop`. A parent killed (or hit by an
+  untrapped signal) while it waits for a `start_link`/`start_monitor` stops
+  waiting at once (`ParentExited`), as OTP's caller dies without waiting
+  for `init/1`. A dispatch or thread-spawn failure after the commit kills
+  the child (`InitExited { Killed }`) instead of a stage-1 error. The init
+  timer runs on the runtime clock in tasks mode (virtual under the
+  simulator) and on one shared thread in threads mode. `registry::register_owned`
+  takes the holder's `ChildHandle` (for `AlreadyStarted { existing }`). Stage 1 is one
+  atomic commit (group admission, the parent's link or monitor, the typed
+  `Name<A>`); a refusal is never observable. `start_link`/`start_monitor`
+  inherit the parent's placement. A failed start consumes a trapping
+  parent's `Exit` and a monitor's `Down`; a non-trapping parent still exits
+  on a non-`Normal` failure. `Init::continue_with` runs before any mailbox
+  entry. `init_timeout`, `ActorRef::ready()` for every placement,
+  `Starting::actor_ref()`. Removed: `start_on`, `start_with_backend`,
+  `start_linked`, `ExecutionGroup::start`, `SystemError::StartupFailed`;
+  test kit `Mock::spawn`/`spawn_with`, `TestSystem::spawn`/`start`/
+  `spawn_mock`/`options`. Every break is in `docs/MIGRATION.md` (0.8 to
+  0.9). Start.tla is now trace-validated (`StartEvent`, `TraceStart.tla`,
+  `tests/start_trace.rs`, 15 recorded-trace negative controls, coverage 28/28
+  arms); the model releases a group slot at scope completion, as the code
+  does. Not yet: scope ownership (S8), supervisor `ignore` and
+  `ChildSpec::options`.
+- Test kit: `Mock::on_started`, `start_delay`, `drop_flag` (unified start
+  design 10) to test code that starts a dependency. Ten unified-start
+  planted bugs (`verification/planted/patches/25-34`); the runner's trace
+  layer also records the lifecycle and start traces.
+
 - `model-sync`: a design-only TLA+ model (`design_only = true`: Start,
   Introspection, DynamicSupervisor) stays allowlisted as TLC-only only while
   no code maps to it; the PR that implements it must add its trace

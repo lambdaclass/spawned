@@ -1,6 +1,9 @@
 # Introspection v1 (0.9 design, revision 3, in review)
 
-Status: design only, not implemented. Revisions 2 and 3 answer two rounds of
+Status: step 0 merged (#284); step 1 (tier 0, staged 1a-1c) merged; step 2
+done: the `console` tables, listings, snapshots and the wire encoder (2a,
+#325), then tier 1 (2b). Steps 3 (watchdog), 4 (fenced kill, Loom, trace
+events) and 5 (console) remain. Revisions 2 and 3 answer two rounds of
 independent reviews (Codex and agy, each round "approve after the listed
 changes"; no P0 remained after round one); see
 [Review resolutions](#review-resolutions). Priority tier 2 of the
@@ -663,7 +666,7 @@ G23).
 | | Default | Override |
 |---|---|---|
 | Compiled | `console` feature, in `default` | omit it: no thread, socket, table or symbol |
-| Starts | on `ActorSystem::new` (automatic) or `console::start(cfg) -> ConsoleGuard` (explicit, for bare-actor programs); never on a bare `.start()` | `SPAWNED_CONSOLE=off` or `ConsoleConfig { enabled: false }` |
+| Starts | on `ActorSystem::new` (automatic) or `console::start(cfg) -> ConsoleGuard` (explicit, for bare-actor programs); never on a bare `.spawn()` | `SPAWNED_CONSOLE=off` or `ConsoleConfig { enabled: false }` |
 | Mode | read-only | `SPAWNED_CONSOLE_ALLOW=kill,terminate,trace` (each separately) or `ConsoleConfig::allow(..)` |
 | Directory | `$XDG_RUNTIME_DIR/spawned`, else `/tmp/spawned-<euid>` | `SPAWNED_CONSOLE_DIR=/dir` or `ConsoleConfig::dir(..)` |
 | Failure | one `WARN spawned::console` (`ENOENT`, `EROFS`, `EACCES`, `EPERM`/seccomp, untrusted directory) and the program continues | — |
@@ -780,7 +783,7 @@ Line-delimited JSON; see the [wire and data contract](#wire-and-data-contract).
 <- {"v":1,"hello":{"pid":41237,"nonce":"9f2c…","pidns":"4026531836","binary":"ethrex",
      "spawned":"0.9.0","schema":1,"features":["console","introspection"],"allow":[],"watchdog":true}}
 -> {"v":1,"id":1,"cmd":"ps","args":{"sort":"turn_age","limit":20}}
-<- {"v":1,"id":1,"ok":{"taken_at_ms":91233411,"actors":[…],"next":"c:7"}}
+<- {"v":1,"id":1,"ok":{"taken_at_ms":"91233411","actors":[…],"next":"7"}}
 -> {"v":1,"id":2,"cmd":"kill","args":{"target":"sys1/p2p/peer_table","expect":"12@3"}}
 <- {"v":1,"id":2,"err":{"code":"not_allowed","msg":"kill is disabled (SPAWNED_CONSOLE_ALLOW)"}}
 ```
@@ -871,9 +874,9 @@ capacity are dropped and counted. The run loop reads the `trace` flag (its own a
 Frozen before release:
 
 - **Framing.** One JSON object per line, UTF-8, at most 64 KiB per request,
-  nesting depth 32. Encoded with `serde_json` under `console` through
-  dedicated wire structs, so the schema does not follow Rust's derived
-  representation.
+  nesting depth 32. Encoded by a hand-written writer under `console`
+  through dedicated wire structs (no serialization crate: step 2a), so the
+  schema does not follow Rust's derived representation.
 - **Envelope.** Server first: `{"v":1,"hello":{…}}`. Requests
   `{"v":1,"id":<u32>,"cmd":<string>,"args":{…}}`; `id` is client-chosen and
   unique among the connection's in-flight requests. Responses
@@ -949,7 +952,7 @@ Frozen before release:
 | Flight recorder in v1 | Deferred to 0.10 | Same ring as full `sys:trace`; design once. |
 | Per-turn `tracing` span | Deferred to rank 28 | Not free even when filtered. |
 | Console on a system's control runtime | Rejected (revision 2) | A system may end while others live; console work must not delay supervision. |
-| Console started by bare `.start()` | Rejected (revision 2) | Hidden threads and sockets in library calls, seccomp failures; bare programs opt in with `console::start`. |
+| Console started by bare `.spawn()` | Rejected (revision 2) | Hidden threads and sockets in library calls, seccomp failures; bare programs opt in with `console::start`. |
 | Changing the umask to create the socket | Rejected (revision 2) | Process-global, races other threads, needs `unsafe`. |
 | Pid-only socket names, pid-based stale cleanup | Rejected (revision 2) | Pid namespaces and reuse; nonce plus lock instead. |
 | `atexit` cleanup | Rejected | Needs `unsafe`; the lock makes leftovers identifiable. |
@@ -1155,7 +1158,7 @@ Placements: A `Backend::Async`, B `Blocking`, T `Thread`, N threads mode, G
 
 | Test | Fails if |
 |---|---|
-| `starts_with_actor_system_not_with_bare_start` | a socket appears for bare `.start()` |
+| `starts_with_actor_system_not_with_bare_start` | a socket appears for bare `.spawn()` |
 | `console_start_guard_for_bare_programs` | no socket with the guard; left after its drop |
 | `refcount_binds_and_unbinds_and_binds_again` (two systems, then a third later) | socket missing while a system lives; not removed at 1→0; no rebind |
 | `forked_child_never_unlinks_parent_socket` (`drop_subprocess`-style fork) | the parent's files removed |
@@ -1269,7 +1272,7 @@ an exhaustive `match` on `Lifecycle` or `Unavailable` without a wildcard.
 | Status via `InTurnEnvelope` (panic ends actor) | `callback_panic_*` |
 | Abandoned status callback still runs | `status_skipped_when_caller_gave_up` |
 | `tree()` holds the parent lock while expanding | `tree_holds_no_lock_across_children` |
-| Console binds on bare `.start()` / unlinks without the pid check | `starts_with_actor_system_*`, `forked_child_*` |
+| Console binds on bare `.spawn()` / unlinks without the pid check | `starts_with_actor_system_*`, `forked_child_*` |
 | Stale cleanup without the lock | `stale_pair_removed_only_*` |
 | Blocking write without a deadline | `slow_reader_*` |
 | Unordered shard iteration | `reads_do_not_change_the_tape` |
@@ -1409,10 +1412,119 @@ observed for 9.8 s in `info()` and `ShutdownReport`.
 0. Threads mode onto `Arc<ActorShared<A>>`, measured on its own (done, #284).
 1. Tier 0: metadata and labels, `info()`, trees with the shared types, crash
    and supervisor events, `StatusEnvelope`, `get_state`/`get_status`,
-   `Inspect`, `ActorError::CallbackFailed`.
+   `Inspect`, `ActorError::CallbackFailed`. Staged: (1a) `info()`, labels,
+   `ChildHandle::links`/`monitors`, `SystemId`, crash reports; (1b) the
+   status turn; (1c) supervision trees and supervisor reports. Decisions
+   taken in 1a, where this design left room: a crash report is emitted only
+   for an abnormal reason the actor produced itself (a panic, an abnormal
+   self-exit or parent exit), not for one a kill, an untrapped signal or a
+   runtime drop imposed (OTP: such a process runs no code, so `proc_lib`
+   reports nothing); `name` comes from registrations owned by the actor's
+   identity (a plain `registry::register` stores a value, not a process);
+   `Parent` is `None`, `Actor(id)` or `System`; `restarts` of a supervisor
+   position is `generation - 1`; `is_alive()` keeps its 0.8 meaning (false
+   from publication) until listings land in step 2; `ActivityKind`'s
+   message variant is `MessageTurn` (Rust-forced: a public `Message` item
+   beside the `Message` trait makes rustc print the trait's full path in
+   users' errors). In 1b: `Inspect` is one trait for both modes, without an
+   `Actor` supertrait (each mode has its own `Actor`); `Actor::FORMAT_STATUS`
+   is set by `#[actor(inspect)]` or `#[actor(inspect = debug)]`; the status
+   envelope completes in dispatch (no future), so it has no await point and
+   no runtime-drop window; `ActorError::CallbackFailed` carries no message
+   (the panic's message is a `spawned::status` WARN event instead): a heap
+   payload grew `ActorError`'s drop glue, which every request result pays
+   (measured +16 to +43 instructions per async request and burst). The
+   status turn is trace-validated from 1b on (`TraceIntrospection.tla`,
+   schema `introspection-v1`: activities beginning and ending, the status
+   steps, the exit decision, stops, kills, the drop, D and publication);
+   the activity word's events (turn ids, the fenced kill) join it with
+   steps 2 and 4. In 1c: a supervisor is named by `SupervisorConfig::name` (default
+   `supervisor`; a nested one takes its `SupervisorSpec` name);
+   `SupervisorTree::busy` waits for the dynamic supervisor (#245), which
+   has the slow `terminate_child` it reports; `ChildSnapshot` and
+   `snapshots()` stay until #245 adopts `ChildInfo` (then deprecated);
+   `ChildKey` has only `Named` until #245 adds `Dynamic`; a row's `actor` is
+   the live instance or `None` (OTP `undefined`); a nested supervisor whose
+   instance has not published its subtree yet is `Unavailable(Starting)`;
+   `child_terminated` is reported only for an unexpected exit (abnormal, or
+   a cleanup failure), as SASL does, never for a supervisor-ordered stop,
+   with the action decided after the restart budget; `shutdown_error` is a
+   child that missed its shutdown time (supervisor shutdown or a
+   OneForAll/RestForOne round) and is killed (action `killed`), then, if
+   the kill does not end it within another interval, `stuck`.
 2. Tables (`console` or `introspection`), `processes()`, `snapshot()`, wire
    structs; tier 1 activity slot, interner, clock, mailbox counters; fold
-   `diagnostics`; benchmark gate and codegen check.
+   `diagnostics`; benchmark gate and codegen check. Staged: (2a) the
+   `console` feature (in `default`) with the actor and system tables,
+   `processes()`, `info(id)`, `actors_page`, `snapshot()`,
+   `ActorSystem::actors`/`snapshot`, `ExecutionGroup::actors`/`snapshot` and
+   the JSON encoder; (2b) tier 1. Decisions taken in 2a, where this design
+   left room: the encoder is hand-written (no `serde`/`serde_json`: zero new
+   crates in `spawned-concurrency`); the tables are gated on `console` only
+   until the `introspection` feature exists (2b widens the gate to
+   `any(console, introspection)`); an entry is a `ChildHandle` (no actor
+   state, so dropping one never runs user code), inserted when the start
+   commits (`ActorCleanup::with_listing`) and removed in the publication
+   step **just before** `wait_exit()` becomes ready, so `info(id)` is `None`
+   once `wait_exit()` has returned; systems are listed by `Weak` in a
+   `SystemId`-ordered map, removed when the system's state drops; root
+   supervisors reach `SystemSnapshot.supervisors` through the system's
+   shutdown units (`ShutdownUnit::tree`), finished ones omitted;
+   `Snapshot.unmanaged` holds every listed actor no live system shows (bare
+   ones, and managed ones outliving their system's state), so the snapshot
+   places every actor of `processes()`; a page after the largest possible id
+   is empty; the
+   Rust-side keyset page is `actors_page(after, limit) -> ActorPage`
+   (`limit` clamped to `1..=MAX_PAGE`, 1,000), exact `next` (one extra row
+   read), each shard contributing at most `limit + 1` handles; `Snapshot`
+   omits `watchdog` until step 3 (non-exhaustive, so it is added without a
+   break) and `top`/`window` until tier 1 gives them a rank; under
+   `--cfg spawned_sim` `Snapshot.wall_clock` is the Unix epoch plus virtual
+   time (strict mode forbids a wall-clock read); `ChildHandle::is_alive()` is
+   now false from D (it was false from publication). Wire schema 1: every
+   `u64` and every count not bounded by construction (ids, generations,
+   restarts, counters, deferred, jobs, `*_ms` durations, `taken_at_ms`) is a
+   string; JSON numbers only for `schema`, `links`, `monitors`, worker
+   budgets, busy workers and CPU indices; `null` is a value that does not exist (no label,
+   no system, not dead, the end of a listing as `next`), never a missing
+   field; tagged variants are objects with `kind` (`parent`, `placement`,
+   `profile`, `key`, tree `node`); a dead actor carries
+   `"dead":{"reason","detail","published"}`; labels, names, details and
+   errors are cut at 256 bytes; U+2028/U+2029 and DEL are escaped too.
+   `SPAWNED_CONSOLE=off` comes with the listener (2c/step 5) and never
+   removes the tables.
+   Decisions taken in 2b, where this design left room: the slot is owned
+   by the mailbox (its `channel()` creates it; the actor's `Meta` shares
+   it), so a send reaches `accepted` without another pointer hop and the
+   slot is a zero-sized value without the feature; `diagnostics` is a
+   deprecated alias of `introspection` and `ShutdownReport` reads the slot
+   (the scope's per-turn mutex is gone); `dequeued` counts at the receive
+   in tasks mode (an item held for shutdown is only `discarded`) and at
+   dispatch in threads mode (where an envelope received after a stop is
+   handed to D), and threads mode counts its stop wake-up marker as a
+   mailbox item (`dequeued` at receive, else `discarded`); a parent exit
+   is a `MessageTurn` (`ParentExit`, as `exit_received` never sees it),
+   `Exit` and held signals are `ExitReceived` turns tagged `Exit`; the
+   continuation turn is an activity but not a dequeue; `poll_end` keeps
+   the begin stamp (a suspended activity reports no poll age, so the end
+   reads no clock); `begin` is inlined with the interner's miss path
+   `#[cold]`; D swaps the word to DEAD inside `reach_death`, before the
+   reason is final (the drop swap and D are one step until the fenced
+   kill, step 4, needs them apart); the kill bit is laid out but never
+   set; `Rank` is `MailboxLen`, `TurnAge` (open activities only),
+   `PollAge`, `Accepted`, `Dequeued`, `Turns`, and `window` is the
+   saturating growth over actors in both snapshots. The Loom model
+   (`activity_slot_loom`) moves to step 4 with the kill bit it checks; the
+   reduced-width tests are unit tests of saturation and the poll word.
+   Measured cost (callgrind, `hotpath.py`'s driver, instructions per
+   operation): the default build is unchanged against the merge base
+   (every benchmark within 0.1%); with `introspection` on, against off:
+   request round trip +3.2% (async), +3.7% (threads), +4.2% (16
+   concurrent), burst +5.9%, one-way send +15.5% (737 to 851: the turn's
+   stores, the two poll stamps, the end swap and the virtual `activity()`
+   call on an otherwise minimal path), spawn +4.6%. Send-heavy workloads
+   are above the 5% proposed in the benchmark gate; the proposal was a
+   budget for review, and these are the numbers to review.
 3. Watchdog: sampling and delivery threads, D1–D4, reports, sessions,
    metrics, dumps, `check_now`; remove `WarnOnBlocking`.
 4. Fenced kill, `activity_slot_loom`, trace events, `TraceIntrospection.tla`
@@ -1445,7 +1557,7 @@ Each finding was treated as a claim and checked against the design and the
 | Codex 11 | A kill-capable `check_now()` cannot be tape-neutral | Accepted | Neutrality only for reads and report-only checks; kill-capable checks promise identical replay (`kill_check_replays`) |
 | Codex 12, agy P1-4 | Changing the umask is unsafe and racy; leaf-only checks | Accepted | Umask never touched; private `0700` directory, bind inside, `0600` as defence in depth, effective-uid peer check; ancestor and symlink checks; root refused unless the process is root |
 | Codex 13, agy P1-5 | Pid-based stale cleanup and system-owned lifetime are unsafe | Accepted | Instance nonce, a held `File::lock` as liveness, removal only with the lock and a `(dev, ino)` match, the server removes only its own files; refcounted lifetime independent of any one system |
-| agy P0-2 | Console on bare `.start()`, `atexit`, multiple systems, `fork()` | Accepted (coordinator decision 1) | Automatic only on `ActorSystem::new`; `console::start` guard for bare programs; refcount 0→1 bind, 1→0 unlink, rebind later; `bound_pid` check; no `atexit`, no `unsafe`; failures warn once |
+| agy P0-2 | Console on bare `.spawn()`, `atexit`, multiple systems, `fork()` | Accepted (coordinator decision 1) | Automatic only on `ActorSystem::new`; `console::start` guard for bare programs; refcount 0→1 bind, 1→0 unlink, rebind later; `bound_pid` check; no `atexit`, no `unsafe`; failures warn once |
 | Codex 14, agy P1-6 | Console and watchdog can block the control plane | Accepted | Own console thread; per-frame 2 s write deadline; limits table (connections, requests, rows, bytes, depth, strings, rate); `state` awaited, not blocking; threads-only builds use a thread per connection; watchdog sampling separate from delivery; one outstanding probe per target |
 | Codex 15 | `restart` is misleading and unfenced | Accepted (coordinator decision 3) | Renamed `kill`; consequences per supervisor policy documented; targets carry system id and an expected `id@generation`; `stale_target`; `kill`, `terminate`, `trace` allowed separately |
 | Codex 16 | Wire and data contracts not frozen | Accepted | [Wire and data contract](#wire-and-data-contract): framing, envelope, error codes, encodings, `Unavailable` values, enums, evolution, cursors; `SystemId` in snapshots; `#[non_exhaustive]` on every public type; `serde_json` with dedicated wire structs |

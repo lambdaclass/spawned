@@ -1,6 +1,6 @@
 # Spawned semantics
 
-Status: describes `main` (v0.7.1 plus merged work), 2026-11-10. This is the
+Status: describes `main` (v0.8.0 plus merged 0.9 work), 2026-11-23. This is the
 contract: every guarantee Spawned gives, what checks it, and what it does not
 promise. New designs are reviewed against it ([roadmap](../../ROADMAP.md) rank 5d).
 Usage lives in the [guide](../GUIDE.md); the supervision design rationale in
@@ -186,7 +186,9 @@ Checked by: [`protocol_timeouts`][protocol_timeouts],
 
 **R4. Giving up never cancels.** A caller timeout or a dropped caller future
 or `Response` does not remove the request from the mailbox, cancel its handler
-or roll back effects. The caller cannot tell whether it ran.
+or roll back effects. The caller cannot tell whether it ran. One exception:
+a status request (`get_state`, `get_status`) whose caller gave up before its
+turn began is not run (I4).
 Checked by: [`cancellation_safety::request_family_is_cancel_safe`][cancellation_safety],
 [`request_histories`][request_histories] (timed-out operations are "pending").
 
@@ -241,23 +243,33 @@ Checked by: [`deferred_jobs`][deferred_jobs].
 ## 4. Lifecycle
 
 **L1. Hook order.** `started()` runs once before any handler; `stopped()` runs
-at most once, after the last handler. No handler runs after `stopped()` begins.
+at most once, after the last handler, and only after a ready startup
+commitment: never after a failed or ignored start, including a `ctx.stop*`
+called in `started()` (OTP skips `terminate/2` when `init/1` fails; v0.9).
+No handler runs after `stopped()` begins.
 Checked by: [`sim_ordering::turns_and_hooks_never_overlap_{pct,dfs}`][sim_ordering],
 [`semantics_gaps`][semantics_gaps]`::{native,tasks}_contract::hooks_and_turns_never_overlap_under_concurrent_requests_and_stop`
 (every placement), [`cross_backend::stop_before_first_poll_follows_managed_and_legacy_contract`][cross_backend],
-the fuzz M1/L1/L5 oracle.
+the fuzz M1/L1/L5 oracle;
+[`start_contract`][start_contract]`::{tasks,threads}_mode::init_outcomes_answer_after_publication_without_stopped`,
+`src/{tasks,threads}/actor/early_stop_regression.rs::stop_in_started_fails_the_start_without_stopped`.
 
-**L2. Managed readiness.** For actors admitted with `start_on` or by a
-supervisor, readiness commits after `started()` returns while admission is
-open; ordinary handlers run only after it. `ready()` reports that historical
-barrier, not current liveness. If admission closes before `started()` begins,
-neither hook runs and the state is dropped (its `Drop` runs). Unmanaged
-`.start()` and threads actors stopped that early run both hooks.
+**L2. Readiness.** Every instance, on every placement and verb, has a
+startup result: the startup cell's `Ready`, committed by the child at the end
+of `started()` while its admission is open, before any continuation or
+handler. It is final: a later death is an ordinary death. `ready()` and the
+waiting starts read the same committed value; it is a historical barrier,
+not current liveness. If a managed actor's admission closes before
+`started()` begins (group or system shutdown), neither hook runs and the
+state is dropped. An administrative stop that arrives before or during
+`started()` waits for it, on every placement (OTP `gen_server:stop`, a
+system message handled after `init/1`): the start commits ready, then the
+actor exits with the stop's reason through `stopped()` (v0.9, L9).
 Checked by: [`startup_admission`][startup_admission],
 [`cross_backend::stop_before_first_poll_follows_managed_and_legacy_contract`][cross_backend],
 [`execution_groups::failed_startup_discards_queued_payloads_and_reply_channels_without_dispatch`][execution_groups],
 [`semantics_gaps`][semantics_gaps]`::tasks_contract::managed_readiness_gates_handlers_and_stays_historical`
-(both group kinds). (`ready_gate_loom` checks the benchmark scheduler's gate, not this barrier.)
+(both group kinds).
 
 **L3. Stop is cooperative.** `ctx.stop()`, `ctx.stop_with_reason(r)`,
 `ChildHandle::stop()` and `stop_with_reason(r)` are self-exits
@@ -320,7 +332,7 @@ after a kill, an untrapped exit signal or link notice, or a runtime drop
 (see X3, X4); one that already began finishes.
 Checked by: `src/{tasks,threads}/actor/tests.rs::panic_in_started_stops_actor`,
 `panic_in_handler_stops_actor`, `panic_in_stopped_still_completes`,
-`panic_during_early_stop_is_reported`; [`panic_safety`][panic_safety],
+`stop_in_started_fails_the_start_without_stopped`; [`panic_safety`][panic_safety],
 [`foreign_panics::panicking_subscriber_keeps_handler_reason_and_runs_stopped`][foreign_panics],
 [`semantics_gaps`][semantics_gaps]`::tasks_contract::panics_in_hooks_follow_the_contract_on_every_placement`
 (reason prefix, handled count and `stopped()` calls);
@@ -334,9 +346,12 @@ messages are dropped after the death point, so a panicking `Drop` does not
 change the exit reason; it is recorded in `ChildHandle::cleanup_failure()`
 (`mailbox_cleanup_failure()` is a deprecated alias), and a Transient child
 restarts on it. A panic payload whose own destructor panics is forgotten
-(`dispose_panic`) to stop the cascade.
+(`dispose_panic`) to stop the cascade; this holds for every caught panic
+(`started()`, handlers, `stopped()`, helpers, factories, native group roots),
+so such a payload never skips `stopped()` or changes the reason.
 Checked by: [`mailbox_drop_panic`][mailbox_drop_panic] (5 placements x 1/2/256
-destructors), [`panic_safety`][panic_safety], [`native_mailbox_drop`][native_mailbox_drop],
+destructors), [`panic_payload_drop`][panic_payload_drop] (each hook, both
+modes, a managed actor), [`panic_safety`][panic_safety], [`native_mailbox_drop`][native_mailbox_drop],
 `queued_drop_panic`/`queued_drop_shutdown_restarts` lifecycle traces.
 
 **L7. Exit publication is last.** The exit reason is published after
@@ -353,6 +368,66 @@ outgoing monitors cancelled before publication:
 `src/tasks/actor/monitor_cleanup_regressions.rs::observer_cancels_its_monitors_before_publishing_its_exit`
 (the cleanup is shared with threads mode); the fuzz L7 probe also checks that an
 exited observer's waiters are released while the target lives on.
+
+**L8. Start (v0.9).** Stage 1 runs in the start call: the options are
+validated and the instance prepared privately, then one commit, under the lock
+order group admission, the parent's link or monitor table, the parent's exit
+request, the registry, applies the group slot, the parent's edge and the name,
+all or nothing. A refusal (`Closed`, `Capacity`, `AlreadyStarted`,
+`ParentExited`, `InvalidOptions`) is never observable: no hook runs, no edge,
+name or slot remains. `spawn` does not wait; `start`, `start_link` and
+`start_monitor` answer `Started` at once on a ready commitment, and an
+`Ignored` or error answer only after the instance's publication (its state
+dropped, its notices disposed of, its name free) with the final reason, or
+after its cleanup deadline with `pending: Some(handle)`. Dropping a `Starting`
+abandons the wait, nothing else.
+Checked by: `Start!AbortInvisible`, `Start!ResultMatchesCommit`,
+`Start!ReadyIsFinal`, `Start!FailureAfterPublication`,
+`Start!PendingOnlyAfterDeadline`, `Start!CommitImmutable` (TLC, 8
+configurations, 40 negative controls); start traces
+([`start_trace`][start_trace], `TraceStart.tla`, 15 recorded-trace negative
+controls); [`start_contract`][start_contract]`::{tasks,threads}_mode::{init_outcomes_answer_after_publication_without_stopped, names_and_refusals}`,
+`tasks_mode::{start_link_through_dead_context_is_refused, ready_then_immediate_crash_with_unpolled_waiter_returns_started_and_delivers_down, stuck_started_reports_pending_after_the_timeout}`;
+[`link_fence_loom::start_edge_commit_races_parent_exit_begin`][link_fence_loom].
+
+**L9. Init resolution (v0.9).** When `started()` returns, the first
+matching row decides the start and the requested reason, under the child's
+exit-request and cell locks: (1) the init timer committed: `Killed`,
+`InitTimeout`; (2) a kill arrived: `Killed`; (3) a
+held non-`Normal` signal to a non-trapping child, the first in arrival order;
+(4) `started()` panicked; (5) `ctx.stop*` in `started()`; (6) `Init::stop(r)`;
+(7) `Err(e)`/`Init::error(e)`: `Normal`, `InitFailed`; (8) `Init::ignore()`:
+`Normal`, `Ignored`; (9) ready, but admission closed: `Shutdown`; (10) ready.
+A non-ready decision fixes the reason for good: a later kill does nothing.
+Held signals of a ready child resolve as in phase 0 (E2, E3). No failed row
+runs `stopped()`.
+Checked by: `Start!KillBeforeDIsKilled`, `Start!IgnoredExitsNormal`, `Start!ReadyReturnCommitsReady` (control `AdminStopFailsInit`; TLC);
+start traces `kill_and_admin_stop_during_started`,
+`parent_exit_during_child_started`, `link_stop_in_started_ends_nontrapping_parent`;
+[`start_contract`][start_contract]`::{tasks,threads}_mode::init_outcomes_answer_after_publication_without_stopped`,
+`tasks_mode::trapping_child_with_parent_exit_in_started_commits_ready_then_ends`.
+
+**L10. Continuation (v0.9).** `Init::continue_with(m)` handles `m` as the
+first turn after the readiness commit, before every mailbox entry (messages
+sent during `started()`, signals queued for a trapping child). It is not a
+barrier against termination; a stop observed before it begins discards it.
+Checked by: `Start!ContinueFirst` (TLC); start trace
+`continuation_precedes_queued_messages` and its negative control;
+[`start_contract`][start_contract]`::{tasks_mode::continuation_runs_before_messages_sent_during_started, threads_mode::continuation_runs_first}`.
+
+**L11. A pending exit is observable.** `ctx.exit_pending()` is `true` once
+the actor's exit has begun (`ctx.stop()`, an administrative stop, a kill, an
+untrapped exit signal or link notice, a panic) or a parent exit is queued
+for a trapping actor (V9); a trapped `Exit` does not make it `true`. Once
+`true` it stays `true`. In tasks mode `ctx.stopping()` is its awaitable form:
+it resolves exactly when `exit_pending()` becomes `true` (never before), is
+ready at once when it already is, and stays ready after the death point.
+Neither preempts the running handler (L3). An actor that never calls
+`stopping()` has no waiter and nothing per message.
+Checked by: `src/link.rs::tests::{exit_pending_counts_begun_exits_and_queued_parent_exits, stopping_waiter_wakes_on_a_queued_parent_exit}`,
+[`otp_exit_signals`][otp_exit_signals]`::tasks_mode::{exit_pending::queued_work_sees_the_supervisors_pending_shutdown, stopping::wakes_a_waiting_handler_for_every_begun_exit, stopping::a_trapped_exit_does_not_wake_it_a_parent_exit_does, stopping::ready_once_pending_and_after_death, stopping::a_spawned_waiter_wakes_on_stop}`;
+[`exit_signals_sim::stopping_wakes_for_a_racing_trigger`][exit_signals_sim]
+(a stop, a kill or an untrapped signal racing the waiting turn).
 
 ## 5. Links, monitors and trapped exits
 
@@ -408,7 +483,7 @@ read when it arrives:
 | `Kill` signal (`kill()`, `exit(Kill)`) | ends `Killed` | ends `Killed` |
 | `Normal` | nothing | `exit_received(Exit { from, reason: Normal })` |
 | any other reason (a `Kill` notice included) | ends with that reason after its current handler, without `stopped()`, queue discarded; propagates further | `exit_received(Exit { from, reason })` |
-| from the receiver's parent (`start_linked` caller, supervisor, system) | as above | a parent exit is queued: when dispatched the actor exits with that reason through `stopped()`; `exit_received` never sees it |
+| from the receiver's parent (`start_link` caller, supervisor, system) | as above | a parent exit is queued: when dispatched the actor exits with that reason through `stopped()`; `exit_received` never sees it |
 
 Propagation is transitive through non-trapping actors. Links work across
 modes. Signals arriving during `started()` take effect when it returns, with
@@ -450,8 +525,14 @@ gets exactly one notice, the real reason or `NoProc`. Repeating a link
 `unlink` and `demonitor` are fences: once they return, no notice of that edge
 takes effect; an `Exit` already queued stays, a `Down` already queued is
 flushed (X2). Each edge has a generation, so a stale
-notice never applies to a later link. `start_linked` registers the link
-before the child's `started()`.
+notice never applies to a later link. `start_link` and `start_monitor`
+commit their edge before the child's `started()`, on every placement, in the
+start's commit; a start through a parent whose exit began is refused
+(`ParentExited`, v0.9). A waiting parent whose exit a kill or an untrapped
+signal begins abandons its pending start waits (`ParentExited`), so it does
+not wait for the child's `started()` (OTP: the caller dies at once;
+`parent_killed_while_awaiting_start_link_abandons_the_wait`, both modes,
+recorded and validated as a `Start` trace).
 Checked by: `Lifecycle!NoProcIffLate`, `Lifecycle!NoEdgeToDead`, `Lifecycle!CancelFenced` (TLC, `MCLifecycleFence`);
 [`link_fence_loom`][link_fence_loom] (the production link table and monitor
 fence under Loom: `unlink_fences_a_death_notice`, `link_racing_death_gets_exactly_one_notice`,
@@ -463,8 +544,30 @@ fence under Loom: `unlink_fences_a_death_notice`, `link_racing_death_gets_exactl
 [`otp_exit_signals::tasks_mode::registrations_after_death_report_noproc`][otp_exit_signals];
 `src/tasks/actor/tests.rs::duplicate_link_is_idempotent`, `unlink_prevents_signal_delivery`;
 `src/native_link_regression_tests.rs::start_linked_registers_before_threads_started`;
+`Start!LinkBeforeStarted`, `Start!EdgeOnlyToRunningParent` (TLC) and the start
+trace control "edge committed after started() began";
+[`link_fence_loom::start_edge_commit_races_parent_exit_begin`][link_fence_loom];
 lifecycle traces `late_registrations_get_noproc`, `unlink_fences_a_notice_taken_at_death`,
 `demonitor_fences_a_down`.
+
+**X8. Startup notices (v0.9).** A start edge's notice is disposed of at the
+child's publication by its startup commitment and its waiter: after a ready
+commitment, or for an abandoned or absent waiter, it is ordinary; while the
+waiter waits on a failed or ignored start, a trapping parent's `Exit` and a
+monitor's `Down` are diverted to it (its error consumes them), a
+non-trapping parent is still ended by a non-`Normal` reason (a `Normal` one
+is dropped); a timed-out start's notice is diverted for both trap settings,
+so an init timeout never reaches a waiting parent. An abandoned wait hands a
+diverted notice on exactly once. No notice is lost or delivered twice.
+Checked by: `Start!FailureFlushed`, `Start!NoticeOnce`, `Start!NoLostNotice`,
+`Start!TimeoutContained`, `Start!AbandonedNoticeDelivered`,
+`Start!FailureEndsNonTrappingParent`, `Start!NormalFailureSparesParent`
+(TLC); start traces `monitor_error_consumes_down`,
+`link_panic_in_started_trapping_parent`,
+`abandon_after_publication_hands_on_exit`, `abandoned_timeout_delivers_killed`,
+`init_timeout_waiting` and their negative controls;
+[`start_contract`][start_contract]`::{tasks,threads}_mode::failed_start_notices_follow_the_disposition_table`,
+`tasks_mode::{abandoned_start_monitor_still_delivers_down, init_timeout_never_reaches_the_parent}`.
 
 **X6. Runtime teardown still notifies.** An actor whose future or thread is
 dropped by its runtime, polled or never polled, ends `Killed` in both modes
@@ -528,18 +631,49 @@ Checked by: `Cohorts!StrategySelection`, `Cohorts!WholeCohortBarrier`,
 **V3. At most one live generation.** A slot never has two live generations: a
 replacement starts only after the previous actor, its registered helpers and
 its owned cleanup actually finished. When the supervisor stops a child
-(shutdown, a OneForAll/RestForOne round, a startup rollback), a child that has
-not reached its death point `shutdown_timeout` after its signal is killed
+(shutdown, a OneForAll/RestForOne round, a startup rollback, or a generation
+it gives up on before publishing it: a startup timeout, admission closing
+while it constructs, the gate closing between ready and publication), a child
+that has not reached its death point `shutdown_timeout` after its signal is
+killed
 (`Killed`, design E3); if it misses a second `shutdown_timeout` the slot is
 stuck. A child that exits on its own is stuck if its cleanup misses
 `shutdown_timeout` from its exit (no kill: it would relabel its reason). A
-stuck slot fails the supervisor and nothing replaces it.
+stuck slot fails the supervisor and nothing replaces it. The supervisor's own
+wait for a stopped child, in shutdown or a round, is a backstop at three
+`shutdown_timeout`s, beyond the kill and the second interval, so it never
+gives up on (and fails the tree for) a child before the kill. Failing the
+supervisor on a stuck slot is a deliberate deviation from OTP, where `brutal_kill` ends the process at once and the
+supervisor carries on (ROADMAP rank 13): Rust cannot preempt a task or thread
+stuck in non-cooperative code, so "killed" only takes effect when the code
+returns (L3), and a slot whose cleanup never finishes cannot be reused
+without overlapping generations. The kill is reported as `shutdown_error`
+with action `killed` (I10; OTP reports `shutdown_error` and `brutal_kill`s);
+a child the kill does not end within the second interval gets a second
+`shutdown_error`, action `stuck`.
 Checked by: `Supervision!AtMostOneGeneration`, `Cohorts!AtMostOneGeneration`,
 `NestedSupervision!AtMostOneGeneration`; [`supervision::cleanup_deadline_escalates_without_overlapping_a_live_generation`][supervision],
 `repeated_crash_producer_and_shutdown_races_never_overlap_generations`,
 `stuck_stopped_hook_triggers_cleanup_deadline_before_terminal_publication`;
 [`otp_exit_signals::tasks_mode::supervisor_shutdown_is_the_parents_exit_signal`][otp_exit_signals]
-(the kill at `shutdown_timeout`).
+(the kill at `shutdown_timeout`); for a supervisor stop turn,
+`Supervision!StuckOnlyAfterKill` (`CleanupKill`/`StopExited`, trace-validated
+by [`supervision_trace`][supervision_trace]`::trace_shutdown_kills_child_at_shutdown_timeout`
+and `trace_shutdown_deadline_with_slow_stop`, with two model faults and two
+recorded-trace controls in `negative_checks.py`) and
+[`collateral_kill`][collateral_kill]`::shutdown_kills_a_stopped_child_without_failing_the_tree`
+(the shutdown loop's backstop; planted bug 36); for a generation stopped
+before publication, the same `Supervision!StuckOnlyAfterKill` (`"abandoned"`
+and `"startkilled"`, trace-validated by
+[`supervision_trace`][supervision_trace]`::trace_unpublished_generation_killed_or_stuck`,
+with two model faults and a recorded-trace control) and
+[`collateral_kill`][collateral_kill]`::unpublished_generation_is_killed_at_shutdown_timeout`
+and `unpublished_generation_is_stuck_only_after_the_kill` (planted bug 40); for a OneForAll/RestForOne round's stop,
+`Cohorts!StuckOnlyAfterKill` (`CKill`/`CStuck`, trace-validated by
+[`cohort_trace`][cohort_trace]`::trace_collateral_child_killed_or_stuck`, with
+a model fault and two recorded-trace controls in `negative_checks.py`) and
+[`collateral_kill`][collateral_kill] (`#[sim_test]`: killed at
+`shutdown_timeout`, stuck only after a second interval; planted bug 35).
 
 **V4. Generations and publication.** Each construction attempt increments the
 slot's generation. `SupervisedChild::current()` returns only the latest live,
@@ -692,11 +826,35 @@ Checked by: [`execution_groups::old_scope_cleanup_cannot_remove_a_replacement_re
 [`supervision::owned_registration_is_released_before_the_replacement_registers`][supervision],
 `src/registry.rs::old_guard_preserves_new_registration_even_with_same_actor_identity`.
 
-**S6. Unmanaged work is not owned.** `.start()`, `tokio::spawn` and raw
-threads, even inside a managed handler, are not joined by shutdown and can be
-aborted at group teardown without `stopped()`.
+**S6. Unmanaged work is not owned.** `spawn`/`start` without a placement,
+`tokio::spawn` and raw threads, even inside a managed handler, are not joined
+by shutdown and can be aborted at group teardown without `stopped()`.
 Checked by: [`execution_groups::ambient_actor_started_inside_group_is_unmanaged_and_aborted_at_teardown`][execution_groups],
 [`semantics_gaps`][semantics_gaps]`::tasks_contract::unmanaged_tasks_and_threads_are_not_joined_by_shutdown`.
+
+**S7. Placement inheritance (v0.9).** A `start_link` or `start_monitor`
+child is placed in its parent's placement (its group and pinned shard, or its
+backend) unless the start names one; `spawn` and `start` never inherit
+(`placement_of(&ctx)` opts in). A closed or full inherited group fails the
+start (`Closed`, `Capacity`), with no fallback. Scope ownership of linked
+children (design S8) is not implemented yet.
+Checked by: `Start!InheritedPlacement`, `Start!AdmittedOnlyOpen`,
+`Start!CapacityRespected` (TLC); start trace
+`inherited_thread_group_capacity` and its control "linked child not in its
+parent's group"; [`start_contract`][start_contract]`::tasks_mode::{link_and_monitor_inherit_the_parents_group, inherited_start_into_full_thread_group_fails_capacity}`.
+
+**S9. Start-time names (v0.9).** `StartOptions::name(Name<A>)` registers the
+name in the start's commit (a clash is `AlreadyStarted` with the holder's
+handle, `None` for a non-actor value; nothing is created), holds it until the
+instance's publication and releases it before any notice, `wait_exit` or
+answer, so a retry after a failed start never overlaps the old instance. A
+group slot is released when the instance's scope completes (after
+publication and the owned-work join).
+Checked by: `Start!NameUnique`, `Start!NameKeptWhileLive`,
+`Start!NoOverlapOnReuse`, `Start!NameFreeBeforeObservation`,
+`Start!SlotHeldUntilReleased` (TLC); start trace
+`named_start_clash_and_release` and its negative controls;
+[`start_contract`][start_contract]`::{tasks_mode::names_are_committed_and_released_atomically, threads_mode::names_and_refusals}`.
 
 ## 8. Timers and time
 
@@ -743,6 +901,18 @@ Checked by: the paused-time tests (`semantics_gaps::tasks::send_after_fires_once
 and the simulator's virtual clock for tasks; `src/threads/timer_tests.rs::threads_send_after_uses_the_monotonic_clock_over_long_delays`,
 `threads_send_interval_is_fixed_delay_while_the_actor_stalls` and
 [`supervision::native_restart_window_expires_on_the_monotonic_clock`][supervision] (`thread_group`) for threads.
+
+**T5. Init timeout (v0.9).** `StartOptions::init_timeout(d)` arms a
+framework-owned timer at the start's commit. At expiry it commits `TimedOut`
+only if nothing is committed (it loses to a ready commitment) and kills the
+instance; the kill is applied when `started()` returns (nothing is
+interrupted): a `started()` that never returns keeps its name and slot, and
+the waiter answers `InitTimeout { pending: Some(handle) }` at the cleanup
+deadline. Default `Infinity`, as OTP.
+Checked by: `Start!TimeoutNeverKillsReady`, `Start!CommitImmutable` (TLC);
+start traces `init_timeout_waiting`, `abandoned_timeout_delivers_killed` and
+the control "init timer wins after a ready commitment";
+[`start_contract`][start_contract]`::tasks_mode::{init_timeout_never_reaches_the_parent, stuck_started_reports_pending_after_the_timeout}`.
 
 ## 9. Panics
 
@@ -846,6 +1016,7 @@ remaining differences of the exit-signal design are listed in
 | Initial startup retried a Permanent or Transient child whose factory failed, panicked or timed out (V7), within the budget | `start_link` aborts on any child start error | Aligned in v0.8 (rank 5f, #240): any first-start failure fails `start()` |
 | v0.7 reported a runtime-dropped actor as `Kill` (tasks) or `Panic("unexpected framework panic")` (threads) | No counterpart | v0.8 (rank 5g, #240): `Killed` in both modes (X6) |
 | Stop is cooperative: a running handler or blocking call is never interrupted (L3) | `kill` ends a process at once | Rust-forced: Rust cannot preempt or kill a thread |
+| A child the kill at its shutdown time does not end within a second interval makes its slot stuck and fails the supervisor (V3), reported as `shutdown_error` action `stuck` after the `killed` one | `brutal_kill` ends it and the supervisor continues | Rust-forced: a stuck task or thread cannot be ended from outside; reusing its slot would overlap generations (ROADMAP rank 13) |
 | Panics are caught only with unwinding (P2) | Process crashes are always isolated | Rust-forced: `panic = "abort"` and a panicking panic hook end the process |
 | No per-actor memory accounting | `max_heap_size` | Rust-forced (no per-actor heap); opt-in size hook proposed, rank 18a |
 | One `Handler<M>` per message type; no selective or catch-all receive; `ExitReason` is a closed enum | Any term, selective `receive` | Rust types add strictness; unhandled message types are compile errors |
@@ -870,11 +1041,12 @@ remaining differences of the exit-signal design are listed in
 - Rank 18, byte credits, and rank 18a, per-actor memory limits.
 - Rank 19, propagated deadlines: queued work can expire before dispatch (R4).
 
-- 0.9, introspection (design in review, [introspection.md](introspection.md)):
-  a new section 13 (I1-I13: out-of-band reads, the status turn, the fenced
-  watchdog kill, listings, the console). L3 and L5 are unchanged (nothing
-  preempts a turn); R4 gains one exception: a status request whose caller
-  gave up before dispatch is not run.
+- 0.9, introspection ([introspection.md](introspection.md)): section 13
+  holds I1, I2, I3, I4, I5, I6, I7, I10 (crash and supervisor reports) and
+  I11 so far; the rest (the watchdog, its fenced kill, the console) join it
+  step by step. L3 and L5 are unchanged (nothing preempts a turn); R4
+  has one exception (I4): a status request whose caller gave up before
+  dispatch is not run.
 
 - Admission package (ranks 17, 18, 19, 14/G11; designed in 0.9, planned
   for 0.10; design in review, [admission.md](admission.md) §9): a new
@@ -887,14 +1059,235 @@ remaining differences of the exit-signal design are listed in
 
 See the [ranked backlog](../../ROADMAP.md#ranked-backlog).
 
+## 13. Introspection
+
+Design: [introspection.md](introspection.md). Tier 0 is implemented (0.9
+step 1): `info()`, labels, crash and supervisor reports, the status turn
+and supervision trees; listings and snapshots (step 2a); tier 1, the
+`introspection` feature (turn ids, message types, ages, mailbox counters;
+step 2b). The watchdog, its fenced kill and the console are later steps;
+their guarantees (I8, I9, I12, I13) are listed in the design and enter this
+section with their code. L3, L5, M1, M2, R1 and R3 are unchanged; R4 has one
+exception (I4).
+
+**I1. Out of band.** `info()` (on `ActorRef`, `Context` and `ChildHandle`),
+`ChildHandle::links()` and `ChildHandle::monitors()` never enqueue, wake, run
+user code on the observed actor or wait for a turn. They take short metadata
+locks the actor also takes (its exit request, link and monitor tables,
+label), so they can contend briefly, never for the length of a turn. A read
+during a wedged turn returns and reports `InTurn`. Fields of one `ActorInfo`
+are not from one instant.
+Checked by: [`introspection`][introspection]`::tasks_mode::info_returns_during_a_wedged_turn`
+(every tasks placement: `Async`, `Blocking`, `Thread`, `async_group`,
+`thread_group`), `::threads_mode::info_returns_during_a_wedged_turn`.
+
+**I2. Activity reads (`introspection` feature).** `ActorInfo::activity`
+comes from one activity or is `Unavailable(ReadContended)`: its kind, turn
+id, message type, age and poll state are never mixed from two activities
+(a seqlock read of the run loop's activity word, three tries). The same
+open `TurnId` in two reads is the same activity. `message` is the type of
+the open message or `exit_received` turn, or of the last one before an idle
+read, a status turn or a hook. A stamp of 0 (the coarse clock had not
+started) is `Unavailable(ClockNotStarted)`, never an age. Ages come from a
+5 ms process-wide clock and are estimates for display; nothing decides on
+them yet (the watchdog's kill measures its own observation time, I9).
+Without the feature, `activity` and `mailbox` are `Unavailable(Feature)`.
+Checked by: [`introspection_tier1`][introspection_tier1]`::*::activity_names_the_message_and_turn`
+(prefix-named types; tasks `Async`, `Blocking`, `Thread` and threads mode),
+`::*::activity_fields_are_from_one_turn` (a reader racing 40,000 alternating
+turns: every accepted read pairs a turn with its own message),
+[`introspection`][introspection]`::*::info_returns_during_a_wedged_turn`
+(every placement, both builds), and the unit tests of
+`introspection::activity` (a tag ahead of the word is retried, turn ids
+saturate, stamp 0). The Loom model of the slot comes with the fenced kill.
+
+**I3. Lifecycle and death.** `lifecycle` reads 0.8 state only:
+`Dead` from the death point D (the exit request's `dead`, set in D's critical
+section) with the final reason `wait_exit()` returns; `InTurn` while the turn
+phase is in a turn; `Exiting` once a reason is requested or the run loop
+left; `Starting` until `started()` returns; otherwise `Idle`. `Dead` is
+final. Its `published` flag is `false` between D and publication (callers are
+answered and sends get `NoProc`, state and payload destructors may still run)
+and `true` exactly when `wait_exit()` is ready. A `ChildHandle` that outlives
+every `ActorRef` still reads the dead instance. With the `introspection`
+feature, turn ids and the mailbox counters (`accepted`, `dequeued`,
+`discarded`) never decrease, a failed enqueue (`NoProc`) is not counted,
+`len` (`accepted - dequeued - discarded`, saturating) reads 0 from D, and at
+quiescence after D `accepted == dequeued + discarded`. The counters are
+final once every send call that began before D has returned. Threads mode
+counts the stop's wake-up marker as a mailbox item.
+Checked by: [`introspection`][introspection]`::tasks_mode::lifecycle_walks_starting_idle_in_turn_exiting_dead`
+(every tasks placement; a state destructor held between D and publication),
+`::threads_mode::lifecycle_walks_starting_idle_exiting_dead`,
+`::tasks_mode::child_handle_info_after_every_ref_is_dropped`;
+counters: [`introspection_tier1`][introspection_tier1]`::*::mailbox_counts_every_transition`
+(dispatch, stop discard, death drain, a failed enqueue) and the reader of
+`::*::activity_fields_are_from_one_turn` (no counter or turn id decreases).
+`ChildHandle::is_alive()` (OTP `is_process_alive/1`) is `false` from D, not
+from publication.
+Checked by: [`introspection_listing`][introspection_listing]`::tasks_mode::d_to_publication_interval`.
+
+**I4. Status is a turn.** `get_state(f)` and `get_status()` (on `ActorRef`,
+`get_status` also on `ChildHandle`; OTP `sys:get_state`, `sys:get_status`)
+queue a status envelope that runs in a turn of its own: behind the messages
+already queued (M2), between handler turns (M1), never inside a suspended
+turn. Its reply uses a 0.8 reply slot with the caller's send-time deadline
+(R3), answered in the status turn: it never defers and takes no
+`MAX_OUTSTANDING` credit. Exactly one outcome: `Ok`, `RequestTimeout`,
+`ActorStopped(final reason)` (still queued at the death point, answered
+there), `NoProc` (sent after it) or `CallbackFailed` (the panic's message is
+logged as a `spawned::status` WARN event with `actor_id`, `actor_type`,
+`label` and `error`). The callback
+runs under its own `catch_unwind`: a panic is answered `CallbackFailed`, its
+payload is disposed of and the turn returns normally, so a caught callback
+panic alone does not end the actor; nothing is rolled back (effects through
+interior mutability remain; a `ReplyTo` it took and dropped answers
+`ReplyDropped`). **Exception to R4:** a status envelope whose slot is already
+closed when its turn begins (the caller timed out or dropped the response)
+is not run; one that closes later runs to the end and its answer is dropped.
+Status envelopes are not messages for `metrics` (no mailbox or request
+accounting). `get_status`'s `info` is the actor between turns (`Idle`).
+Checked by: [`status`][status]`::tasks_mode::status_runs_between_turns_in_mailbox_order`,
+`::status_outcomes_and_abandoned_requests_are_not_run` (fails if the
+abandoned check is removed, both modes), `::callback_panic_is_callback_failed_and_actor_continues`,
+`::get_state_runs_while_deferred_reply_is_outstanding`,
+`::status_during_stopped_and_destruction`, `::status_bypasses_metrics_mailbox_accounting`
+(`metrics`), `::threads_mode::*`, `::seeded::get_status_races_stop`
+(`#[sim_test]`); `Introspection!StatusBetweenTurns`, `!StatusDischarged`,
+`!StatusReasonIsFinal`, `!StatusAtMostOnce`, `!NoCallbackAfterGiveUp`,
+`!CallbackPanicContained` (TLC), with recorded runs replayed against the
+model (`TraceIntrospection.tla`, `tests/introspection_trace.rs`, both modes,
+a runtime drop included) and seven recorded-trace controls rejected
+(`negative_checks.py`: an answer after a skip, outside its turn, twice; a
+caught panic ending the actor; a dispatch after a kill; `stopped()` after a
+kill; a lost kill).
+
+**I5. Redaction.** `get_status` shows type-erased state only for actors that
+opt in: `Actor::FORMAT_STATUS` (set by `#[actor(inspect)]` through
+`introspection::Inspect`, or `#[actor(inspect = debug)]` through `Debug`);
+otherwise `StateView::Redacted`. Output over 64 KiB is cut at a character
+boundary (`Truncated`). A formatter panic is `CallbackFailed`.
+Checked by: [`status`][status]`::tasks_mode::state_is_redacted_by_default_and_formatted_on_opt_in`,
+`::threads_mode::inspect_formats_state`, `src/introspection.rs::tests::state_view_*`.
+
+**I6. Listings.** With the `console` feature (in `default`), every actor,
+bare or managed, is in the process-wide actor table from the moment its
+start commits until its publication: `introspection::processes()` (OTP
+`erlang:processes/0`), `info(id)`, the keyset pages of `actors_page(after,
+limit)` and `snapshot()` (every live system's groups and root supervision
+trees, plus the bare actors). It is removed just before `wait_exit()` becomes
+ready, so `info(id)` is `None` once `wait_exit()` has returned. Every
+listing, including `ActorSystem::actors()` and `ExecutionGroup::actors()`
+(tier 0, from the groups' scopes; a scope whose actor is published while
+helpers keep it is counted in `helpers_draining`), is in strictly increasing
+`ActorId` order: an actor not past D for the whole call appears exactly
+once (in a page walk too, since a page resumes after the last id returned);
+one that starts or ends during it may or may not appear; one between D and
+publication appears as `Dead { published: false }`; no id appears twice.
+Each row is one actor's `info()`, read out of band (I1) with no table lock
+held; the listing is not one instant. The tables cost one shard write lock
+at the start's commit and one at publication; nothing on send, dispatch or a
+turn (I11). Listing reads take no scheduling decision under the simulator.
+Checked by: [`introspection_listing`][introspection_listing]`::tasks_mode::bare_and_managed_actors_are_listed_until_publication`
+(bare `Async`, `Blocking`, `Thread`, `async_group`, `thread_group`, a
+supervised child; snapshot, JSON, removal at publication),
+`::tasks_mode::listing_under_churn` (tasks and threads actors started and
+stopped while `processes`, page walks and `snapshot` run; order, uniqueness,
+stable actors present once), `::tasks_mode::pages_cover_every_actor_once_in_id_order`,
+`::tasks_mode::d_to_publication_interval`,
+`::threads_mode::threads_actors_are_listed_until_publication`,
+`::seeded::listing_follows_spawn_and_publication` (`#[sim_test]`),
+`::sim_mode::listings_do_not_change_the_tape`;
+`src/introspection/wire.rs::tests` (the JSON form: escaping, `u64` as
+strings, unavailable fields).
+
+**I7. Supervision rows.** `Supervisor::which_children()` (OTP
+`which_children/1`) returns one row per child in declaration order, each read
+under that child's lock (consistent with itself; rows may come from
+different instants). `count_children()` (OTP `count_children/1`) and
+`tree().counts` are derived from the rows of the same call. `tree()` copies
+each level's rows and instance-bound handles, releases every lock, then
+expands them (a worker's `info()`, a nested supervisor's `tree()`): a node
+never pairs one generation's row with another generation's actor, and no
+lock is held across a child's `info()` or a nested `tree()`. A row's `actor`
+is its live instance (starting, ready or stopping) or `None`.
+Checked by: [`supervision_introspection`][supervision_introspection]`::tree_rows_and_counts_agree`
+(OneForOne with a nested OneForAll; rows, counts, expansion, a restart moving
+row and node together, after shutdown), `::tree_during_restarts`
+(`#[sim_test]`, a OneForAll cohort restarting while `tree()` runs).
+
+**I10. Crash reports.** An actor whose final reason is abnormal and was
+produced by the actor itself (a panic in `started()`, a handler or
+`stopped()`; a self-exit or parent exit with an abnormal reason) emits
+exactly one `spawned::crash` event at `ERROR`, after every caller is answered
+and before its state is destroyed, with the fields `actor_id`, `system`,
+`actor_type`, `label`, `name`, `reason`, `ancestors`, `generation`, `group`,
+`links`. A clean exit and a reason imposed by a kill, an untrapped exit
+signal or a runtime drop produce none (OTP: a process killed by a signal runs
+no code). For a failed start (unified start, section 2.3 of the design) the
+same split holds: the init timer's kill, a kill and a held untrapped signal
+produce none; a panic in `started()` and an abnormal `Init::stop(reason)` do.
+A panicking subscriber cannot change the reason. Supervisors emit
+`spawned::supervisor` reports (OTP's SASL supervisor reports) with the fields
+`supervisor`, `system`, `child`, `generation`, `reason`,
+`restarts_in_window`, `max_restarts`, `window_ms`, `action`:
+`child_terminated` (WARN, an unexpected exit: abnormal or a cleanup failure;
+a supervisor-ordered stop or a clean exit is not reported; its `action` is
+decided by the restart budget, so it is never `restart` when the intensity
+limit stops the supervisor), `child_restarted` (INFO), `start_failed`,
+`restart_intensity_reached` and `shutdown_error` (ERROR; a child that missed
+its shutdown time when the supervisor stopped it, at shutdown or in a
+OneForAll/RestForOne round: action `killed` when it is killed, as OTP
+reports before its `brutal_kill`, then a second one with action `stuck` if
+the kill does not end it within another interval; a stuck slot fails the
+tree, a Rust-forced deviation, see V3). A nested
+supervisor instance not ready yet expands to `Unavailable(Starting)`. Sessions come with a later step.
+Checked by: [`crash_reports`][crash_reports] (both modes:
+`handler_panic_is_reported_with_the_contract_fields`,
+`panics_in_started_and_stopped_are_reported`,
+`clean_exits_kills_and_signals_are_not_reported`,
+`self_exit_with_an_abnormal_reason_is_reported`,
+`supervised_report_names_system_group_generation_and_ancestors`,
+`threads_mode::handler_panic_is_reported_and_clean_exits_are_not`;
+`supervisor_reports::restart_reports_terminated_and_restarted`,
+`intensity_and_start_failures_are_errors`,
+`a_child_killed_at_its_shutdown_time_is_a_shutdown_error`,
+`a_collateral_child_missing_its_shutdown_time_is_a_shutdown_error`,
+`a_child_the_kill_does_not_end_is_reported_stuck`;
+`supervision_introspection::a_starting_nested_supervisor_reads_starting`).
+
+**I11. No cost on the default path.** Tier 0 adds nothing to send, dispatch
+or a turn: its fields are kept by state that already exists or is written at
+spawn (type, placement, the instance probe) and by explicit calls
+(`set_label`, `monitor` stores its target's id). The crash report runs only
+on the exit path. The `console` tables add one shard write lock (and a
+`ChildHandle` clone) when a start commits and one at publication; without
+the feature they are compiled out. Without the `introspection` feature
+(console on or off), send, dispatch and turn run the code they ran before
+tier 1: the activity slot is a zero-sized value and every tier 1 store is
+compiled out.
+Checked by: the perf gate (`benchmarks/hotpath.py gate`: instructions per
+operation within 3% of the merge base and of the last release). Tier 1's
+own cost is measured, not gated (`benches/introspection_overhead.rs` and the
+gate's driver built with `--features introspection`; numbers in the design).
+
+[start_contract]: ../../concurrency/tests/start_contract.rs
+[start_trace]: ../../concurrency/tests/start_trace.rs
 [deferred_replies]: ../../concurrency/tests/deferred_replies.rs
 [deadline_service]: ../../concurrency/tests/deadline_service.rs
 [deferred_jobs]: ../../concurrency/tests/deferred_jobs.rs
 [actor_scenarios]: ../../concurrency/tests/actor_scenarios.rs
 [cancellation_safety]: ../../concurrency/tests/cancellation_safety.rs
 [cohort_trace]: ../../concurrency/tests/cohort_trace.rs
+[collateral_kill]: ../../concurrency/tests/collateral_kill.rs
 [context_exit]: ../../concurrency/tests/context_exit.rs
 [cross_backend]: ../../concurrency/tests/cross_backend.rs
+[introspection]: ../../concurrency/tests/introspection.rs
+[introspection_listing]: ../../concurrency/tests/introspection_listing.rs
+[introspection_tier1]: ../../concurrency/tests/introspection_tier1.rs
+[crash_reports]: ../../concurrency/tests/crash_reports.rs
+[status]: ../../concurrency/tests/status.rs
+[supervision_introspection]: ../../concurrency/tests/supervision_introspection.rs
 [otp_exit_signals]: ../../concurrency/tests/otp_exit_signals.rs
 [shutdown_payload]: ../../concurrency/tests/shutdown_payload.rs
 [exit_signals_sim]: ../../concurrency/tests/exit_signals_sim.rs
@@ -913,6 +1306,7 @@ See the [ranked backlog](../../ROADMAP.md#ranked-backlog).
 [native_mailbox_drop]: ../../concurrency/tests/native_mailbox_drop.rs
 [nested_supervision]: ../../concurrency/tests/nested_supervision.rs
 [panic_safety]: ../../concurrency/tests/panic_safety.rs
+[panic_payload_drop]: ../../concurrency/tests/panic_payload_drop.rs
 [payload_stress]: ../../concurrency/tests/payload_stress.rs
 [protocol_timeouts]: ../../concurrency/tests/protocol_timeouts.rs
 [request_histories]: ../../concurrency/tests/request_histories.rs
@@ -926,7 +1320,7 @@ See the [ranked backlog](../../ROADMAP.md#ranked-backlog).
 [supervision_trace]: ../../concurrency/tests/supervision_trace.rs
 [supervisor_policies]: ../../concurrency/tests/supervisor_policies.rs
 [tree_trace]: ../../concurrency/tests/tree_trace.rs
-[ex_exit_reason]: ../../examples/exit_reason
+[ex_exit_reason]: ../../examples/capabilities/src/bin/exit_reason.rs
 [ex_exit_signals]: ../../examples/capabilities/src/bin/exit_signals.rs
 [ex_native_lifecycle]: ../../examples/capabilities/src/bin/native_lifecycle.rs
 [ex_panic_abort]: ../../concurrency/examples/panic_abort.rs
