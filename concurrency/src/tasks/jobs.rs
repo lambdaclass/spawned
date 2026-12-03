@@ -44,7 +44,7 @@ where
     A: Actor + Handler<M>,
     M: Message,
 {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<M>()
     }
@@ -81,7 +81,7 @@ where
     M: Terminal<A>,
     T: Send + 'static,
 {
-    #[cfg(feature = "diagnostics")]
+    #[cfg(any(feature = "introspection", spawned_sim))]
     fn message_type(&self) -> &'static str {
         std::any::type_name::<M>()
     }

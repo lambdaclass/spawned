@@ -17,6 +17,18 @@ pub(super) trait Envelope<A: Actor>: Send {
     fn intro_kind(&self) -> &'static str {
         "msg"
     }
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+    /// Tier 1: the activity this envelope's turn begins.
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::MessageTurn,
+            self.message_type(),
+        )
+    }
     #[cfg(feature = "metrics")]
     fn observation(&mut self) -> Option<crate::instrumentation::MessageObservation> {
         None
@@ -86,6 +98,10 @@ where
     A: Actor + Handler<M>,
     M: Message,
 {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        std::any::type_name::<M>()
+    }
     /// The model's mailbox item kind (`Lifecycle.tla`), for the trace.
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {
@@ -117,6 +133,10 @@ where
 }
 
 impl<A: Actor + Handler<Down>> Envelope<A> for DownEnvelope {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        std::any::type_name::<Down>()
+    }
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {
         "down"
@@ -251,6 +271,10 @@ pub(super) struct InTurnEnvelope<A: Actor, R: Send + 'static> {
 }
 
 impl<A: Actor, R: Send + 'static> Envelope<A> for InTurnEnvelope<A, R> {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        "InTurn"
+    }
     fn discharge(&mut self, replies: Option<&Registry>) {
         self.slot.dispose(replies);
         drop(std::mem::replace(&mut self.slot, SlotHandle::detached()));
@@ -276,6 +300,14 @@ pub(super) struct StatusEnvelope<A: Actor, R: Send + 'static> {
 }
 
 impl<A: Actor, R: Send + 'static> Envelope<A> for StatusEnvelope<A, R> {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        "Status"
+    }
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Status
+    }
     #[cfg(feature = "lifecycle-trace")]
     fn intro_kind(&self) -> &'static str {
         "status"
@@ -299,6 +331,17 @@ pub(super) struct ExitEnvelope {
 }
 
 impl<A: Actor> Envelope<A> for ExitEnvelope {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        "Exit"
+    }
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::ExitReceived,
+            <Self as Envelope<A>>::message_type(self),
+        )
+    }
     /// The model's mailbox item kind (`Lifecycle.tla`), for the trace.
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {
@@ -316,6 +359,10 @@ pub(super) struct ParentExitEnvelope {
 }
 
 impl<A: Actor> Envelope<A> for ParentExitEnvelope {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        "ParentExit"
+    }
     /// The model's mailbox item kind (`Lifecycle.tla`), for the trace.
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {
@@ -335,6 +382,17 @@ pub(super) struct HeldEnvelope {
 }
 
 impl<A: Actor> Envelope<A> for HeldEnvelope {
+    #[cfg(feature = "introspection")]
+    fn message_type(&self) -> &'static str {
+        "Exit"
+    }
+    #[cfg(feature = "introspection")]
+    fn activity(&self) -> crate::introspection::activity::Begin {
+        crate::introspection::activity::Begin::Message(
+            crate::introspection::activity::Kind::ExitReceived,
+            <Self as Envelope<A>>::message_type(self),
+        )
+    }
     /// The model's mailbox item kind (`Lifecycle.tla`), for the trace.
     #[cfg(feature = "lifecycle-trace")]
     fn trace_kind(&self) -> &'static str {

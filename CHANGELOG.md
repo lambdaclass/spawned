@@ -6,6 +6,36 @@
   `Context` (the runtime inferred from its methods), so a module no longer
   imports them just for the macro; examples drop the now-unused imports
   (docs/MIGRATION.md, 0.8 to 0.9).
+- Introspection step 2b, tier 1 (`introspection` Cargo feature, off by
+  default): `ActorInfo::activity` (kind, per-actor turn id, the message
+  type, the activity's age, and for tasks-mode actors whether the turn is
+  inside a poll or suspended) and `ActorInfo::mailbox` (`len`, `accepted`,
+  `dequeued`, `discarded`) now have values. The activity is one seqlock read
+  of a per-actor slot written by the run loop, or `ReadContended`; ages come
+  from a 5 ms clock thread started at the first spawn, and a stamp taken
+  before it started reads `ClockNotStarted`. `Snapshot::actors`, `top(Rank,
+  n)` and `window(&earlier, Rank, n)` rank actors like recon's
+  `proc_count`/`proc_window`. The feature also turns on the process-wide
+  tables without `console`. Cost, only with the feature: a few relaxed
+  stores per turn and per poll, one swap per turn end, one relaxed
+  increment per send; the default build's send, dispatch and turn are
+  unchanged (perf gate: identical instruction counts). `diagnostics` is now
+  a deprecated alias of `introspection`: `ShutdownReport`'s message type and
+  turn age read the same slot (the age is the coarse clock's), and the
+  per-turn scope mutex it took is gone. New
+  `benches/introspection_overhead.rs`.
+- Simulator UX: `cargo sim-test` (a `.cargo/config.toml` alias) runs tests
+  with `--cfg spawned_sim --cfg tokio_unstable` in a new `sim` profile
+  (`target/sim`), so it no longer evicts the normal build.
+  `#[sim_test(sim_only)]` compiles a test only under the simulator, without
+  `#[cfg(spawned_sim)]` or `unexpected_cfgs` configuration in the calling
+  crate. `#[sim_test]` now expands through `spawned_concurrency::__private`
+  (`crate = path` for a renamed dependency), so a test crate no longer needs
+  a direct `spawned-rt` dependency; a crate that used
+  `spawned_macros::sim_test` without depending on `spawned-concurrency` must
+  add it. The README shows a lost-update race that passes under Tokio
+  turned into a deterministic, seed-replayable failure
+  (`examples/capabilities/tests/deterministic_simulation.rs`).
 - `Context::stopping()` (tasks mode): a `Send + 'static` future that
   resolves once `ctx.exit_pending()` is `true` (a stop, a kill, an untrapped
   exit signal, a panic, or a parent exit queued for a trapping actor), so a
@@ -14,6 +44,20 @@
   called: no waiter and nothing per message. Threads mode keeps the polled
   `exit_pending()` (a blocking handler cannot wait on two things).
   semantics.md L11.
+- Introspection step 2a (OTP `erlang:processes/0`): a new `console` Cargo
+  feature, in `default`, keeps process-wide actor and system tables, so
+  `introspection::processes()`, `info(id)` (`None` once published),
+  `actors_page(after, limit)` (keyset pages, at most 1,000) and
+  `snapshot()` list every actor, bare or managed, with every live system's
+  groups and root supervision trees. Tier 0 (no feature needed):
+  `ActorSystem::actors()`/`snapshot()` and
+  `ExecutionGroup::actors()`/`snapshot()`. `ActorInfo`, `ActorPage` and
+  `Snapshot` gain `to_json()`, the console's JSON (schema 1, hand-written,
+  no new dependency; every `u64` a string). Cost: one shard lock at an
+  actor's start and one at its publication, nothing on send, dispatch or a
+  turn; compiled out without `console`. `ActorId` is now `Ord`.
+  **Behaviour change:** `ChildHandle::is_alive()` is false from the death
+  point (callers answered, sends `NoProc`), no longer only from publication.
 - `ctx.forward(opts, token, |job| work)` (tasks mode): delegate a deferred
   reply in one call. The job's `Ok(value)` answers the caller in a later
   turn, fenced at stop like any job result; `Err(Overloaded)` answers

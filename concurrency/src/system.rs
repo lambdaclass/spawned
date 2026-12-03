@@ -260,6 +260,10 @@ pub(crate) trait ShutdownUnit: Send + Sync {
     fn joined(&self) -> BoxFuture<'_, ()>;
     fn is_done(&self) -> bool;
     fn failure(&self) -> Option<String>;
+    /// The unit's supervision tree, for snapshots (a root supervisor).
+    fn tree(&self) -> Option<crate::supervision::SupervisorTree> {
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -292,6 +296,10 @@ pub(crate) struct SystemInner {
     pub(crate) control: Control,
     /// Coordinator trace id (`lifecycle-trace`; zero-sized otherwise).
     trace: crate::lifecycle_trace::TraceId,
+    /// Entry in the process-wide system table (`console`), removed when
+    /// this state is dropped (after shutdown completes).
+    #[cfg(any(feature = "console", feature = "introspection"))]
+    listed: crate::introspection::table::systems::ListedSystem,
 }
 
 /// Owns runtime groups and managed lifecycle trees. Drop requests shutdown;
@@ -301,9 +309,10 @@ pub struct ActorSystem {
 }
 impl ActorSystem {
     pub fn new() -> Result<Self, SystemError> {
-        Ok(Self {
+        let id = crate::introspection::SystemId::next();
+        let system = Self {
             inner: Arc::new(SystemInner {
-                id: crate::introspection::SystemId::next(),
+                id,
                 state: Mutex::new(SystemState {
                     closing: false,
                     groups: Vec::new(),
@@ -313,14 +322,40 @@ impl ActorSystem {
                 }),
                 control: Control::new()?,
                 trace: crate::lifecycle_trace::TraceId::next(),
+                #[cfg(any(feature = "console", feature = "introspection"))]
+                listed: crate::introspection::table::systems::ListedSystem::new(id),
             }),
-        })
+        };
+        #[cfg(any(feature = "console", feature = "introspection"))]
+        system.inner.listed.publish(&system.inner);
+        Ok(system)
     }
 
     /// This system's identity, unique in the process
     /// ([`ActorInfo::system`](crate::introspection::ActorInfo::system)).
     pub fn id(&self) -> crate::introspection::SystemId {
         self.inner.id
+    }
+
+    /// Every actor of this system's groups not yet published, in id order
+    /// (tier 0: read from the groups' scopes, out of band). An actor between
+    /// its death point and publication reads `Dead { published: false }`.
+    pub fn actors(&self) -> Vec<crate::introspection::ActorInfo> {
+        let mut actors: Vec<_> = self
+            .inner
+            .groups()
+            .iter()
+            .flat_map(|group| group.actors())
+            .collect();
+        actors.sort_by_key(|info| info.id);
+        actors
+    }
+
+    /// This system's groups, their actors and its root supervision trees
+    /// (tier 0, out of band; not one instant). See
+    /// [`SystemSnapshot`](crate::introspection::SystemSnapshot).
+    pub fn snapshot(&self) -> crate::introspection::SystemSnapshot {
+        self.inner.snapshot()
     }
 
     /// Lifecycle trace id of this system's shutdown coordinator
@@ -463,6 +498,25 @@ impl Drop for ActorSystem {
 impl SystemInner {
     pub(crate) fn id(&self) -> crate::introspection::SystemId {
         self.id
+    }
+    fn groups(&self) -> Vec<Arc<GroupInner>> {
+        lock(&self.state).groups.clone()
+    }
+    /// Groups, then root supervisors, each read with no system lock held.
+    pub(crate) fn snapshot(&self) -> crate::introspection::SystemSnapshot {
+        let (groups, units) = {
+            let state = lock(&self.state);
+            (state.groups.clone(), state.units.clone())
+        };
+        crate::introspection::SystemSnapshot {
+            id: self.id,
+            groups: groups.iter().map(|group| group.snapshot()).collect(),
+            supervisors: units
+                .iter()
+                .filter(|entry| !entry.unit.is_done())
+                .filter_map(|entry| entry.unit.tree())
+                .collect(),
+        }
     }
     pub(crate) fn accepts_group(&self, group: &ExecutionGroup) -> Result<(), SystemError> {
         let state = lock(&self.state);
@@ -710,7 +764,7 @@ pub struct ShutdownReport {
     /// An ID may also appear in exits when only its helper cleanup remains.
     pub unfinished_actors: Vec<crate::ActorId>,
     /// Named/type diagnostics for the same unfinished scopes. Message type and
-    /// turn age require the opt-in `diagnostics` feature; no payloads are retained.
+    /// turn age require the opt-in `introspection` feature; no payloads are retained.
     pub unfinished_actor_details: Vec<ActorDiagnostic>,
     pub exits: Vec<ActorExit>,
     pub supervisor_failures: Vec<String>,
@@ -735,8 +789,9 @@ pub struct ActorDiagnostic {
     /// ChildSpec name, or the first successful managed registration name.
     pub name: Option<String>,
     pub actor_type: &'static str,
-    /// Active envelope type, absent when idle, in lifecycle hooks, or when
-    /// `diagnostics` is disabled. Payloads are never inspected.
+    /// Active envelope type, absent when idle, in lifecycle hooks or status
+    /// turns, or without the `introspection` feature. Payloads are never
+    /// inspected.
     pub message_type: Option<&'static str>,
     pub turn_age: Option<Duration>,
 }
@@ -873,6 +928,23 @@ impl ExecutionGroup {
             .map(|g| lock(&g.state).closing)
             .unwrap_or(true)
     }
+    /// The group's attached actors not yet published, in id order (tier 0,
+    /// out of band). Scopes whose actor is not attached yet are skipped, and
+    /// so are scopes whose actor is published while helpers keep them alive
+    /// (counted in [`GroupSnapshot::helpers_draining`]). Empty once the
+    /// group is gone.
+    ///
+    /// [`GroupSnapshot::helpers_draining`]: crate::introspection::GroupSnapshot::helpers_draining
+    pub fn actors(&self) -> Vec<crate::introspection::ActorInfo> {
+        self.inner
+            .upgrade()
+            .map(|group| group.actors())
+            .unwrap_or_default()
+    }
+    /// The group as it is now; `None` once its system dropped it.
+    pub fn snapshot(&self) -> Option<crate::introspection::GroupSnapshot> {
+        self.inner.upgrade().map(|group| group.snapshot())
+    }
     /// Whether `other` places actors exactly as this group does (the same
     /// group and shard selection).
     pub(crate) fn same_as(&self, other: &ExecutionGroup) -> bool {
@@ -959,8 +1031,6 @@ impl ExecutionGroup {
                 ended_at: None,
                 position: None,
             }),
-            #[cfg(feature = "diagnostics")]
-            active_turn: Mutex::new(None),
             ready,
             done,
             cleanup_timeout: std::sync::atomic::AtomicU64::new(
@@ -1031,8 +1101,6 @@ pub(crate) struct Scope {
     pub(crate) token: StopToken,
     pub(crate) cause: crate::link::LinkedExitReason,
     state: Mutex<ScopeState>,
-    #[cfg(feature = "diagnostics")]
-    active_turn: Mutex<Option<(&'static str, Instant)>>,
     ready: watch::Sender<StartupState>,
     done: watch::Sender<bool>,
     /// The actor's cleanup deadline (deferred-replies §5): the supervisor's
@@ -1224,25 +1292,23 @@ impl Scope {
     }
     fn diagnostic(&self) -> Option<ActorDiagnostic> {
         let state = lock(&self.state);
-        #[cfg(feature = "diagnostics")]
-        let (message_type, turn_age) = match *lock(&self.active_turn) {
-            Some((message, start)) => (Some(message), Some(start.elapsed())),
+        let actor = state.actor.as_ref()?;
+        // Tier 1: the open message turn, read out of band from the actor's
+        // activity slot (the age is the coarse clock's, to 5 ms).
+        #[cfg(feature = "introspection")]
+        let (message_type, turn_age) = match actor.signal_target().meta.activity().open_message() {
+            Some((message, age)) => (Some(message), age),
             None => (None, None),
         };
-        #[cfg(not(feature = "diagnostics"))]
+        #[cfg(not(feature = "introspection"))]
         let (message_type, turn_age) = (None, None);
         Some(ActorDiagnostic {
-            id: state.actor.as_ref()?.id(),
+            id: actor.id(),
             name: state.name.clone(),
             actor_type: state.actor_type,
             message_type,
             turn_age,
         })
-    }
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn begin_turn(&self, message: &'static str) -> TurnGuard<'_> {
-        *lock(&self.active_turn) = Some((message, Instant::now()));
-        TurnGuard(self)
     }
     pub(crate) fn child(&self) -> Option<ChildHandle> {
         lock(&self.state).actor.clone()
@@ -1451,15 +1517,6 @@ impl Scope {
         Ok(ScopedTask(
             self.handle.spawn_blocking(move || owned.run(token)),
         ))
-    }
-}
-
-#[cfg(feature = "diagnostics")]
-pub(crate) struct TurnGuard<'a>(&'a Scope);
-#[cfg(feature = "diagnostics")]
-impl Drop for TurnGuard<'_> {
-    fn drop(&mut self) {
-        *lock(&self.0.active_turn) = None;
     }
 }
 

@@ -5,9 +5,9 @@
 //! and registered name. Both modes, every tasks placement.
 #![cfg_attr(spawned_sim, allow(unused_imports, dead_code))]
 
-use spawned_concurrency::introspection::{
-    ActorInfo, Field, Lifecycle, Parent, Placement, Unavailable,
-};
+use spawned_concurrency::introspection::{ActorInfo, Lifecycle, Parent, Placement};
+#[cfg(not(feature = "introspection"))]
+use spawned_concurrency::introspection::{Field, Unavailable};
 use spawned_concurrency::message::Message;
 use spawned_concurrency::{ExitReason, PendingReply};
 use std::sync::mpsc as std_mpsc;
@@ -29,9 +29,45 @@ fn eventually(mut info: impl FnMut() -> ActorInfo, pred: impl Fn(&ActorInfo) -> 
     }
 }
 
-fn tier1_unavailable(info: &ActorInfo) {
-    assert_eq!(info.activity, Field::Unavailable(Unavailable::Feature));
-    assert_eq!(info.mailbox, Field::Unavailable(Unavailable::Feature));
+/// Tier 1 of an actor wedged in a `Wedge` turn with one `Ping` queued:
+/// with the `introspection` feature, the open message turn (its type, a
+/// known age, the poll state of a tasks-mode future) and the mailbox
+/// counters; without it, `Unavailable(Feature)`.
+fn tier1_wedged(info: &ActorInfo, polled: bool) {
+    #[cfg(feature = "introspection")]
+    {
+        use spawned_concurrency::introspection::{ActivityKind, MailboxCounts, PollState};
+        let activity = info.activity.value().expect("activity read");
+        assert_eq!(activity.kind, ActivityKind::MessageTurn);
+        assert_eq!(activity.message, Some(std::any::type_name::<Wedge>()));
+        assert!(activity.turn.0 >= 2, "started() is turn 1: {activity:?}");
+        assert!(!activity.kill_pending);
+        if polled {
+            // The handler blocks its thread inside the poll.
+            assert!(
+                matches!(activity.poll, Some(PollState::InPoll { .. })),
+                "{activity:?}"
+            );
+        } else {
+            assert_eq!(activity.poll, None);
+        }
+        let mailbox: &MailboxCounts = info.mailbox.value().expect("mailbox read");
+        assert_eq!(
+            (
+                mailbox.len,
+                mailbox.accepted,
+                mailbox.dequeued,
+                mailbox.discarded
+            ),
+            (1, 2, 1, 0)
+        );
+    }
+    #[cfg(not(feature = "introspection"))]
+    {
+        let _ = polled;
+        assert_eq!(info.activity, Field::Unavailable(Unavailable::Feature));
+        assert_eq!(info.mailbox, Field::Unavailable(Unavailable::Feature));
+    }
 }
 
 /// A turn that blocks its thread until released (a wedged handler).
@@ -167,13 +203,14 @@ mod tasks_mode {
                 })
                 .unwrap();
             entered.recv_timeout(LIMIT).unwrap();
+            actor.send(Ping).unwrap();
             let began = Instant::now();
             let info = actor.info();
             assert!(began.elapsed() < Duration::from_secs(1), "{place:?}");
             assert_eq!(info.lifecycle, Lifecycle::InTurn, "{place:?}");
             assert_eq!(info.placement, placement.expected(place), "{place:?}");
             assert_eq!(actor.child_handle().info().lifecycle, Lifecycle::InTurn);
-            tier1_unavailable(&info);
+            tier1_wedged(&info, true);
             release_tx.send(()).unwrap();
             let actor2 = actor.clone();
             eventually(move || actor2.info(), |i| i.lifecycle == Lifecycle::Idle);
@@ -519,11 +556,12 @@ mod threads_mode {
             })
             .unwrap();
         entered.recv_timeout(LIMIT).unwrap();
+        actor.send(Ping).unwrap();
         let info = actor.info();
         assert_eq!(info.lifecycle, Lifecycle::InTurn);
         assert_eq!(info.placement, Placement::Native);
         assert_eq!(info.parent, Parent::None);
-        tier1_unavailable(&info);
+        tier1_wedged(&info, false);
         release_tx.send(()).unwrap();
         let a = actor.clone();
         eventually(move || a.info(), |i| i.lifecycle == Lifecycle::Idle);
