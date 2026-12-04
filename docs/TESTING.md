@@ -338,13 +338,13 @@ giving collateral children their own backoff fails
 | R4 | `cancellation_safety`; `request_histories` pending ops | A B T G TG, Sim | covered | |
 | R5 | `semantics_gaps::*::panicking_request_handler_*`; `cross_backend` | A B T N G TG P | covered | |
 | L1 | `sim_ordering::turns_*`; `*_contract::hooks_and_turns_*`; Fz; v0.9: `start_contract::*::init_outcomes_*` (no `stopped()` after any failed start), `early_stop_regression::stop_in_started_*` | A B T N G TG, Sim (PCT, DFS) | covered (A only) → covered | |
-| L2 | `startup_admission`; `execution_groups::failed_startup_*`; `tasks_contract::managed_readiness_*` (historical `ready()`); v0.9 every placement: `start_contract::*::ready_then_immediate_crash_*`, `Start!ReadyIsFinal`, `Start!ReadyOnlyWhileOpen` | A N G TG, Sim (G), Model | partial → covered | |
+| L2 | `startup_admission`; `execution_groups::failed_startup_*`; `tasks_contract::managed_readiness_*` (historical `ready()`); v0.9 every placement: `start_contract::*::ready_then_immediate_crash_*`, `Start!ReadyIsFinal`, `Start!ReadyOnlyWhileOpen`; `start_commit_loom::ready_commit_races_scope_close` | A N G TG, Sim (G), Model, Loom | partial → covered | |
 | L3 | `context_exit` (first reason wins); `sim_ordering::turns_*` (stop never splits a turn); `*_partial::stop_reason_precedence_through_cleanup` (every requested reason x second request, `stopped()` panic, kill then `stopped()` panic, destructor panic after D) | A B T N G TG, Sim | partial → covered | |
 | L4 | `exit_signal_matrix`, `context_exit`, `panic_safety`; `shutdown_payload` (`{shutdown, Term}`: `join`, `Down`, trapped `Exit`, untrapped linked peer, exit signals, metrics class) | A B T N G TG | covered | owned by #240 |
 | L5 | `foreign_panics` (strict); `tasks_contract::panics_in_hooks_*` | A B T N G TG | covered (B, T unchecked) → covered | |
 | L6 | `mailbox_drop_panic` (5 placements x 1/2/256), `native_mailbox_drop`, lifecycle traces | A B T N G TG | covered | not simulated (subprocesses) |
 | L7 | `shutdown_publication`; `*_contract::stop_window_*`; `sim_ordering::stop_discards_*`; `src/tasks/actor/monitor_cleanup_regressions.rs::observer_cancels_its_monitors_before_publishing_its_exit` (wake order on a current-thread runtime) | A B T N G TG, Sim | partial → covered | monitor ordering only on A (the cleanup is shared with threads mode) |
-| L8 (v0.9) | `Start.tla` (8 configurations, 40 controls); start traces (23 scenarios, 24 recorded-trace controls); `start_contract::*::{init_outcomes_*, names_*}`, `tasks_mode::{start_link_through_dead_context_is_refused, stuck_started_reports_pending_*}`; `link_fence_loom::start_edge_commit_races_parent_exit_begin` | A T N G TG, Model, Loom | new: covered | the sim and fuzz layers of design 16.3-16.4 |
+| L8 (v0.9) | `Start.tla` (8 configurations, 40 controls); start traces (23 scenarios, 24 recorded-trace controls); `start_contract::*::{init_outcomes_*, names_*}`, `tasks_mode::{start_link_through_dead_context_is_refused, stuck_started_reports_pending_*}`; `link_fence_loom::start_edge_commit_races_parent_exit_begin`; `start_commit_loom::{two_commits_one_name, ready_commit_races_timer, ready_commit_races_scope_close, cross_group_commits}` (the lock order) | A T N G TG, Model, Loom | new: covered | the sim and fuzz layers of design 16.3-16.4 |
 | L9 (v0.9) | `Start!KillBeforeDIsKilled`, `Start!IgnoredExitsNormal`, `Start!ReadyReturnCommitsReady` (control `AdminStopFailsInit`: a held administrative stop waits for the start); traces `kill_and_admin_stop_during_started`, `parent_exit_during_child_started`; `start_contract::*::init_outcomes_*` (every row but 1-3 per mode), `trapping_child_with_parent_exit_*` | A N, Model | new: covered | rows 2-3 not in threads mode tests |
 | L10 (v0.9) | `Start!ContinueFirst`; trace `continuation_precedes_queued_messages` and its control; `start_contract::*::continuation_*` | A N, Model | new: covered | |
 | X1 | `actor_scenarios` monitor races; `exit_signal_matrix`; Fz | A B T N, Sim | covered | owned by #240 |
@@ -372,11 +372,11 @@ giving collateral children their own backoff fails
 | S5 | `execution_groups`, `supervision`, `src/registry.rs` tests; Fz | G, Sim | covered | |
 | S6 | `execution_groups::ambient_actor_*`; `tasks_contract::unmanaged_tasks_and_threads_*` | G | partial → covered | |
 | S7 (v0.9) | `Start!InheritedPlacement`, `CapacityRespected`; trace `inherited_thread_group_capacity` and its control; `start_contract::tasks_mode::{link_and_monitor_inherit_*, inherited_start_into_full_thread_group_*}` | G TG, Model | new: covered | pinned shards and the Blocking/Thread backends are not asserted (no backend query) |
-| S9 (v0.9) | `Start!{NameUnique, NameKeptWhileLive, NoOverlapOnReuse, NameFreeBeforeObservation}`; trace `named_start_clash_and_release` and its controls; `start_contract::*::names_*` | A N, Model | new: covered | |
+| S9 (v0.9) | `Start!{NameUnique, NameKeptWhileLive, NoOverlapOnReuse, NameFreeBeforeObservation}`; trace `named_start_clash_and_release` and its controls; `start_contract::*::names_*`; `start_commit_loom::two_commits_one_name` | A N, Model, Loom | new: covered | |
 | T1 | `semantics_gaps::tasks::send_after_fires_once_*` (paused time); `resource_cleanup`; `cross_backend::timers_match` | A B T N G TG P | covered | |
 | T2 | `semantics_gaps::tasks::send_interval_is_fixed_delay_*` (paused time) | A | covered | threads by construction |
 | T3 | `semantics_gaps::tasks::timers_are_not_carried_*`; `tasks_contract::managed_timers_run_on_the_group_*` | G | partial → covered | `send_message_on` in threads |
-| T5 (v0.9) | `Start!TimeoutNeverKillsReady`; traces `init_timeout_waiting`, `abandoned_timeout_delivers_killed` and the control "init timer wins after a ready commitment"; `start_contract::tasks_mode::{init_timeout_never_reaches_the_parent, stuck_started_reports_pending_*}` | A, Model | new: covered | threads mode; the timer under the simulator's virtual time |
+| T5 (v0.9) | `Start!TimeoutNeverKillsReady`; traces `init_timeout_waiting`, `abandoned_timeout_delivers_killed` and the control "init timer wins after a ready commitment"; `start_contract::tasks_mode::{init_timeout_never_reaches_the_parent, stuck_started_reports_pending_*}`; `start_commit_loom::ready_commit_races_timer` | A, Model, Loom | new: covered | threads mode; the timer under the simulator's virtual time |
 | T4 | paused-time tests and the simulator clock; `src/threads/timer_tests.rs::threads_send_*`; `supervision::native_restart_window_expires_on_the_monotonic_clock` | A N TG, Sim | partial → covered | |
 | P1 | `panic_safety`; `foreign_panics`; `mailbox_drop_panic`; failpoints | A B T N G TG | covered | not simulated |
 | P2 | `panic-abort` CI job; `foreign_panics::panicking_panic_hook_*` | A N | covered | no observer for `Down`/`Exit` |
@@ -1248,7 +1248,7 @@ models that inject Loom's synchronization types (`super::sync`):
 ```sh
 RUSTFLAGS="--cfg spawned_scheduler_loom" cargo test --release -p spawned-concurrency \
   --no-default-features --test reply_slot_loom --test registry_turn_loom --test job_core_loom \
-  --test link_fence_loom --test stop_token_loom
+  --test link_fence_loom --test stop_token_loom --test start_commit_loom
 ```
 
 Two checks keep these models in step with the cores. A direct std or
@@ -1324,6 +1324,42 @@ observer's close returned, exactly one (real reason or `NoProc`) for a
 unlink keeping the receiver's record, close keeping records, install ignoring
 the peer's death, `Down` enqueued outside the lock, registration ignoring the
 death point, a close that keeps the table open) each fail at least one test.
+
+`start_commit_loom` checks the unified start's commits and their global lock
+order (design `unified-start.md` sections 3, 5.1 and 6) over four shared
+cores: `src/system/admission.rs` (the owner gate, then one group's lock,
+then the scope's state: a start's commit into a group, a supervised
+generation's `admit_commit`, the readiness commit and closure),
+`src/link/table.rs` (the parent's edge), `src/registry/name_commit.rs` (the
+name, the innermost lock) and `src/start/commitment.rs` (the startup cell's
+commitment word and the init timer). The start's commit and the cell's
+decision follow `edge_commit` and `StartupCell::decide`; the group and scope
+states, the exit request and the clock are stand-ins. Its four tests are
+explored without a preemption bound:
+
+- `two_commits_one_name`: two starts of one name, by different parents into
+  different groups, so only the registry orders them. Exactly one commits;
+  the loser reports the holder and applies nothing (no name, no edge, its
+  slot returned).
+- `ready_commit_races_timer`: the init timer's task racing the decision,
+  which takes the timer's step itself once the instant has passed. Exactly
+  one commitment wins `Pending`, the decision sees `TimedOut` exactly when
+  it lost, and a ready child is never `TimedOut`.
+- `ready_commit_races_scope_close`: `ready_commit` racing the closure of the
+  owner's gate, the group or the scope. A closer that then finds the scope
+  not ready never sees it become ready (`ReadyOnlyWhileOpen`).
+- `cross_group_commits`: P in G_p starts a linked child in G_c while C in G_c
+  starts one in G_p, racing a supervised `admit_commit` into G_c under P's
+  gate and a readiness commit in G_p under C's gate. No deadlock (Loom
+  reports one when every thread is blocked), and every commit applies.
+
+Planted bugs, each failing its test: the name checked under a read lock and
+inserted under a separate write lock (`two_commits_one_name`: two winners);
+the timer committing without checking the cell (`ready_commit_races_timer`:
+two commitments, a ready child `TimedOut`); admission checked outside the
+lock that commits (`ready_commit_races_scope_close`, for each of the three
+closers); the group's lock taken before the owner's gate, in the start's
+commit or in `admit_commit` (`cross_group_commits`: deadlock).
 
 Run sustained actor creation, traffic, monitoring, and shutdown:
 

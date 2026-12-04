@@ -3,6 +3,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
+mod sync {
+    pub(crate) use std::sync::RwLock;
+}
+mod name_commit;
+
 struct Entry {
     /// Shared so a lookup clones the `Arc` under the lock and runs the
     /// value's own `Clone`, user code, after releasing it.
@@ -159,32 +164,33 @@ pub(crate) fn register_start<T: Clone + Send + Sync + 'static, E>(
     trace: u64,
     admit: impl FnOnce() -> Result<(), E>,
 ) -> Result<Result<RegistrationGuard, Option<crate::ChildHandle>>, E> {
-    use std::collections::hash_map::Entry as MapEntry;
-    let mut store = global_store().write().unwrap_or_else(|p| p.into_inner());
     // The registry is a start's innermost lock: its commit is decided (and
     // recorded) here, ordered with `SReleaseName` and `SLookup`.
-    match store.entry(name.to_string()) {
-        MapEntry::Occupied(e) => {
+    name_commit::commit_name(
+        global_store(),
+        name,
+        |holder| {
             crate::lifecycle_trace::commit_point(Some("already"));
-            Ok(Err(e.get().handle.clone()))
-        }
-        MapEntry::Vacant(slot) => {
-            admit()?;
+            holder.handle.clone()
+        },
+        admit,
+        || {
             crate::lifecycle_trace::commit_point(None);
             let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
-            slot.insert(Entry {
+            let entry = Entry {
                 value: std::sync::Arc::new(value),
                 owner: Some(owner),
                 handle: Some(handle),
                 _alive: Default::default(),
-            });
-            Ok(Ok(RegistrationGuard {
+            };
+            let guard = RegistrationGuard {
                 name: name.into(),
                 owner,
                 trace,
-            }))
-        }
-    }
+            };
+            (entry, guard)
+        },
+    )
 }
 
 /// `whereis` for a start's typed name, recorded in the start trace.

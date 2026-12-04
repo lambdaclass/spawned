@@ -523,6 +523,13 @@
   `send_handler`, `sim_test`). Test names are unchanged.
 - Clarify dispatch admission when a stop races a message, and check deferred
   token ownership before drop callbacks in debug builds. Release behavior is unchanged.
+- Loom checks the unified start's lock order (`start_commit_loom`, design
+  16.1): two commits of one name, the init timer racing the readiness
+  decision, the readiness commit racing gate, group or scope closure, and
+  cross-group starts with a supervised commit. The admission locks
+  (`system/admission.rs`), the name commit (`registry/name_commit.rs`) and the
+  startup commitment (`start/commitment.rs`) move into Loom-shared cores. No
+  behaviour change.
 - Keep the Loom models from drifting: a clippy ban (`concurrency/clippy.toml`,
   checked under the Loom cfg) on direct std/`parking_lot` synchronization in the
   Loom-checked cores, and `model-sync` now requires a PR changing such a core to

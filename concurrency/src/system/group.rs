@@ -311,7 +311,7 @@ impl GroupInner {
         }
     }
     pub(super) fn close_admission(&self) {
-        lock(&self.state).closing = true;
+        admission::close(&self.state, |_| {});
         self.maybe_finish();
     }
     pub(super) fn remove_scope(&self, id: u64, _trace: u64) {
