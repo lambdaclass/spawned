@@ -340,7 +340,9 @@ fn mutual_death_delivers_at_most_one_notice() {
 /// notice at the parent's D. A refused commit leaves no record on either
 /// side (`EdgeOnlyToRunningParent`, `NoEdgeToDeadParent`, `AbortInvisible`).
 /// The name is registered under the parent's exit request too: an exit
-/// that began without finding the name never sees one appear.
+/// that began without finding the name never sees one appear. A notice
+/// delivered to the parent meanwhile takes its table, then its request, as
+/// production delivery does: the commit's order must not invert it.
 #[test]
 fn start_edge_commit_races_parent_exit_begin() {
     model("start_edge_commit_races_parent_exit_begin", || {
@@ -355,6 +357,17 @@ fn start_edge_commit_races_parent_exit_begin() {
                 let named = *names.lock().unwrap();
                 die(&parent, ExitReason::Shutdown, &[]);
                 named
+            })
+        };
+        // A notice delivered to the parent (production: `deliver_signal`
+        // under the receiver's table lock): the parent's table, then its
+        // exit request. A commit that took the request before the tables
+        // would deadlock with it.
+        let delivery = {
+            let (parent, exiting) = (parent.clone(), exiting.clone());
+            spawn(move || {
+                let _table = table::lock(&parent.links);
+                let _request = exiting.lock().unwrap();
             })
         };
         // The production composition: the tables, then the parent's exit
@@ -372,6 +385,7 @@ fn start_edge_commit_races_parent_exit_begin() {
                 true
             },
         );
+        delivery.join().unwrap();
         let named_at_exit = exit.join().unwrap();
         let named = *names.lock().unwrap();
         assert_eq!(named, usize::from(installed));

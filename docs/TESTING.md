@@ -1377,7 +1377,9 @@ looked up before the gate is taken, in `reserve` or `ready_commit`
 (`cross_group_commits`, `ready_commit_races_scope_close`); the parent's exit
 request released before the name is registered
 (`link_fence_loom::start_edge_commit_races_parent_exit_begin`, which also
-registers a name: an exit that began without finding it sees one appear).
+registers a name: an exit that began without finding it sees one appear);
+the parent's exit request taken before the tables (the same test, whose
+competing delivery takes the parent's table, then its request: deadlock).
 
 Run sustained actor creation, traffic, monitoring, and shutdown:
 
