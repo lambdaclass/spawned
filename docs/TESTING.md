@@ -926,8 +926,8 @@ process-global counter (`root: 86` in the first run, `root: 2` in the
 second). The supervision, cohort and coordinator traces carry no ids; they
 check that nothing else (clock, entropy, an unordered walk) leaks into a
 run. Planting a process-global counter back (`TraceId::next` as a plain
-`fetch_add`) fails the check on both tree traces. The check takes about 15 s
-after the build on a desktop, one test per process eight at a time.
+`fetch_add`) fails the check on both tree traces. Both runs take about 10 s
+after the build (four processes at a time, as in CI).
 `supervision_trace::trace_unpublished_generation_killed_or_stuck` is skipped:
 its seed 2 fails under the cfg with lifecycle-trace ("CleanupStuck was not
 recorded"), on `main` too. The `#[tokio::test]` trace binaries (`lifecycle_trace`,
