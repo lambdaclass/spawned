@@ -2333,6 +2333,7 @@ impl Driver {
         }
 
         self.unlink_checks();
+        self.settle_start_downs().await;
         self.start_checks();
 
         let standalone: Vec<(ActorId, usize, Option<ExitReason>)> = self
@@ -2505,6 +2506,34 @@ impl Driver {
         }
     }
 
+    /// As X1 does for ordinary monitors: fence the parent of every
+    /// unwaited `start_monitor` whose child published, until its `Down` is
+    /// handled (a few rounds) or the parent exits.
+    async fn settle_start_downs(&mut self) {
+        let pending: Vec<(usize, ActorId)> = {
+            let s = self.world.lock();
+            s.starts
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.verb == Verb::Monitor && !r.waited && r.downs.is_empty())
+                .filter(|(_, r)| r.handle.as_ref().is_some_and(|h| h.exit_reason().is_some()))
+                .filter_map(|(i, r)| Some((i, r.parent.as_ref()?.id())))
+                .collect()
+        };
+        for (index, parent) in pending {
+            let Some(paref) = self.find(parent) else {
+                continue;
+            };
+            for _ in 0..5 {
+                let alive = self.fence(&paref).await;
+                if !alive || !self.world.lock().starts[index].downs.is_empty() {
+                    break;
+                }
+                rt::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
     /// Unified start, once everything settled (design 16.4): each start's
     /// answer against its plan, and its notice disposition.
     fn start_checks(&mut self) {
@@ -2609,10 +2638,21 @@ impl Driver {
             Verb::Monitor if !r.waited => {
                 if let Some(published) = handle.exit_reason() {
                     let ok = downs.len() == 1 && downs[0].1 == published;
-                    if !ok && parent.exit_reason().is_none() {
+                    // A parent whose exit began (in a slow `stopped()`, say)
+                    // runs no more handlers: only a running one is judged.
+                    let running = parent.exit_reason().is_none()
+                        && {
+                            let s = self.world.lock();
+                            s.instance_of(parent.id())
+                                .is_some_and(|i| s.insts[i].stopped_begin.is_none())
+                        }
+                        && self
+                            .find(parent.id())
+                            .is_some_and(|p| !p.context().exit_pending());
+                    if !ok && running {
                         self.violate(
                             "X8: an abandoned start_monitor's parent got no Down with the child's reason",
-                            format!("w{w} {published:?}: {downs:?}"),
+                            format!("w{w} {published:?}: {downs:?} (parent {})", self.world.lock().name(parent.id())),
                         );
                     }
                 }
