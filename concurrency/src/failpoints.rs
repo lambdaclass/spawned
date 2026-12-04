@@ -200,7 +200,15 @@ pub const SITES: &[Site] = &[
         name: "start.init_timer_fire",
         has_error: false,
         description: "The init timer expired and is about to reach the startup cell. \
-                      Delay lets the child commit ready first: the timer must lose.",
+                      Delay holds the task back; the expiry is an instant, so a later \
+                      decision is still the timer's.",
+    },
+    Site {
+        name: "start.before_reserved_commit",
+        has_error: false,
+        description: "A supervised generation passed its scope's admission check and is \
+                      about to commit. Delay lets the supervisor close admission first: \
+                      the commit must refuse (nothing registered, no started()).",
     },
     Site {
         name: "actor.thread_spawn",

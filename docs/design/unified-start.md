@@ -35,7 +35,14 @@ recorded-trace controls; S8's polite stop and scope deadline included).
   exceed Clippy's large-error bound. A generation is not a `start_link` from
   an actor (the supervisor is a task, not an actor): it is a `spawn` into the
   scope the supervisor reserved, with the spec's options, the attempt's
-  deadline rechecked in the commit and armed as the init timer. The
+  deadline rechecked in the commit (under the registry lock when a name is
+  inserted) and armed as the init timer. The commit runs under the
+  supervisor's admission gate and the group's lock (`Scope::admit_commit`),
+  so a supervisor that closes admission between the generation's check and
+  its commit refuses it: no name or instance appears. Observable
+  difference from a `start_link`: the generation has no link to the
+  supervisor (`links()`), and `ActorInfo::parent` is the system, with the
+  supervisor in `ActorInfo::supervisor`. The
   supervisor reads the init timer's `TimedOut` commitment directly and fails
   the attempt at once, as `Start(InitTimeout)`; the instance, killed when its
   `started()` returns, ends `Killed`. An invalid option is refused by `add()`

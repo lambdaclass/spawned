@@ -54,6 +54,9 @@ impl<A: Actor> ActorRef<A> {
         if !scope.can_start() {
             return Err(crate::start::StartError::Closed);
         }
+        // Between the check above and the commit, which rechecks admission
+        // under the gate (`Scope::admit_commit`).
+        fail_point!("start.before_reserved_commit");
         Self::launch_inner(
             actor,
             options,
@@ -372,7 +375,10 @@ impl<A: Actor> ActorRef<A> {
                         committed.managed = Some((scope, lease));
                         committed
                     }),
-                None => edge_commit(),
+                None => match &reserved {
+                    Some((scope, _)) => scope.admit_commit(edge_commit),
+                    None => edge_commit(),
+                },
             };
             trace::commit_end(result.as_ref().err().map(StartError::trace_refusal));
             result

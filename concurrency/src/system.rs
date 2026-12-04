@@ -1465,6 +1465,36 @@ impl Scope {
         let scope = lock(&self.state);
         !group.closing && scope.open
     }
+    /// A reserved (supervised) start's commit (design 3): `commit` runs
+    /// under the owner's admission gate and the group's lock, so a gate or
+    /// group that closes cannot let a name or edge appear after it (Codex
+    /// review of 0.9, item 9). The scope's own state, a leaf lock, is only
+    /// checked: `commit` takes the registry lock.
+    pub(crate) fn admit_commit<R>(
+        &self,
+        commit: impl FnOnce() -> Result<R, crate::start::StartError>,
+    ) -> Result<R, crate::start::StartError> {
+        let refuse = || {
+            crate::lifecycle_trace::commit_point(Some("closed"));
+            Err(crate::start::StartError::Closed)
+        };
+        let parent = self.parent.as_ref().map(|p| lock(&p.0));
+        if parent.as_deref() == Some(&false) {
+            return refuse();
+        }
+        let Some(group) = self.group.upgrade() else {
+            return refuse();
+        };
+        let group_state = lock(&group.state);
+        let open = {
+            let scope = lock(&self.state);
+            !group_state.closing && scope.open && !self.token.is_cancelled()
+        };
+        if !open {
+            return refuse();
+        }
+        commit()
+    }
     /// The readiness commit of a unified start (design 5.1): under this
     /// scope's admission (its owner's gate, the group, the scope), `decide`
     /// gets whether admission is open and returns its result and whether the
