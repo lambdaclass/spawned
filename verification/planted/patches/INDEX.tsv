@@ -49,7 +49,8 @@ id	name	file	bug
 48	start-scope-deadline-after-owner-done	system.rs	A scope's cleanup deadline starts when the owner is published, not when its scope is cancelled (a parent stuck before D delays the member kill)
 49	start-mark-not-cleared-at-ready	start.rs	A ready commit keeps the start edge marked while the waiter has not polled, so a post-ready death notice is diverted instead of delivered
 50	start-timedout-notice-dropped	start.rs	A timed-out start drops the link notice owed to a waiting non-trapping parent instead of diverting it
-51	start-name-check-then-insert	registry.rs	A named start checks its name under the read lock and inserts it under a separate write lock (two starts commit one name)
+51	start-name-check-then-insert	registry/name_commit.rs	A named start checks its name under the read lock and inserts it under a separate write lock (two starts commit one name)
 52	start-name-released-at-death	actor_cleanup.rs	A start's name is released at its death point D, before its state is dropped (a retry overlaps the old state)
 53	start-reason-frozen-at-resolution	link.rs	A non-ready startup decision does not freeze the reason: a kill or signal before D replaces the answered reason
 54	start-parent-notices-at-d	actor_cleanup.rs	A parent's link notices are delivered at its death point D, before its state is dropped and its slot released
+55	start-decision-ignores-expiry	start/commitment.rs	The startup decision ignores a passed init expiry: until the timer task runs, a decision at or after the instant commits ready (a delayed timer task extends the deadline)

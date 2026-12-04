@@ -1,0 +1,22 @@
+diff --git a/concurrency/src/start/commitment.rs b/concurrency/src/start/commitment.rs
+index 5184e062..17dbb966 100644
+--- a/concurrency/src/start/commitment.rs
++++ b/concurrency/src/start/commitment.rs
+@@ -147,14 +147,9 @@ impl<T> Commitment<T> {
+         after: impl FnOnce(),
+     ) -> X {
+         let mut request = request.lock().unwrap_or_else(|p| p.into_inner());
+-        let mut inner = loop {
+-            expire();
+-            let inner = self.lock();
+-            if self.commit() == Commit::Pending && inner.expires.is_some_and(Expiry::passed) {
+-                continue;
+-            }
+-            break inner;
+-        };
++        // The timer task commits TimedOut when it fires.
++        let _ = &mut expire;
++        let mut inner = self.lock();
+         let timed_out = self.commit() == Commit::TimedOut;
+         let (to, mut result) = decide(&mut request, timed_out);
+         self.try_commit(&mut inner, to, |rest| record(rest, &mut result));
