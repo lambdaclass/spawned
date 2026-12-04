@@ -126,29 +126,59 @@ impl<T> Commitment<T> {
         Commit::from_u8(self.state.load(Ordering::Acquire))
     }
 
-    /// The cell lock for a decision (design 6): when the expiry has passed
-    /// the timer's step is taken first (`expire`, the cell's
-    /// [`Commitment::expire_if_due`]), as if it had fired. The expiry is
+    /// The child's startup decision (design 5.1 and 6), under the child's
+    /// exit request (rank 4), then the cell lock (rank 6). When the expiry
+    /// has passed the timer's step is taken first (`expire`, the cell's
+    /// [`Commitment::expire_if_due`]), as if it had fired; the expiry is
     /// checked again under the lock that commits, so a decision that stalls
-    /// past it between the two cannot commit.
-    pub(crate) fn lock_decision(&self, mut expire: impl FnMut()) -> MutexGuard<'_, Locked<T>> {
-        loop {
+    /// past it between the two cannot commit. `decide` gets the request and
+    /// whether the timer already committed `TimedOut` (row 1), and returns
+    /// the commitment it asks for and its result; `record` records that
+    /// result if the commitment won (before the timer is cancelled);
+    /// `decided` runs under the cell lock whatever won; `after` runs once
+    /// the cell lock is released, still under the request.
+    pub(crate) fn decide<Q, X>(
+        &self,
+        request: &Mutex<Q>,
+        mut expire: impl FnMut(),
+        decide: impl FnOnce(&mut Q, bool) -> (Commit, X),
+        record: impl FnOnce(&mut T, &mut X),
+        decided: impl FnOnce(&mut T, &X),
+        after: impl FnOnce(),
+    ) -> X {
+        let mut request = request.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = loop {
             expire();
             let inner = self.lock();
             if self.commit() == Commit::Pending && inner.expires.is_some_and(Expiry::passed) {
                 continue;
             }
-            return inner;
-        }
+            break inner;
+        };
+        let timed_out = self.commit() == Commit::TimedOut;
+        let (to, mut result) = decide(&mut request, timed_out);
+        self.try_commit(&mut inner, to, |rest| record(rest, &mut result));
+        decided(&mut inner.rest, &result);
+        drop(inner);
+        after();
+        drop(request);
+        result
     }
 
-    /// Commit `to` under the cell lock if nothing is committed, and cancel
-    /// the timer. Returns whether this commitment won.
-    pub(crate) fn try_commit(&self, inner: &mut Locked<T>, to: Commit) -> bool {
+    /// Commit `to` under the cell lock if nothing is committed: store it,
+    /// `record` its metadata (the commitment instant anchors the cleanup
+    /// deadline), then cancel the timer. Returns whether this commitment won.
+    pub(crate) fn try_commit(
+        &self,
+        inner: &mut Locked<T>,
+        to: Commit,
+        record: impl FnOnce(&mut T),
+    ) -> bool {
         if self.commit() != Commit::Pending {
             return false;
         }
         self.state.store(to as u8, Ordering::Release);
+        record(&mut inner.rest);
         if let Some(timer) = inner.timer.take() {
             timer.cancel();
         }

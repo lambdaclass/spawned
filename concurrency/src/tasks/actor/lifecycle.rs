@@ -286,17 +286,20 @@ impl<A: Actor> ActorRef<A> {
                 start::Verb::Link(p) => {
                     let mut inner = Ok(None);
                     let mut adopted = None;
-                    let installed = link::install_start_edge(
+                    let installed = link::commit_start_edge(
                         &p.signal,
                         &p.links,
                         &actor_ref.shared.signal,
                         &links,
-                        || {
-                            let request = link::lock_request(&p.request);
-                            if request.reason().is_some() || request.is_dead() {
+                        &p.request,
+                        |request| {
+                            let exited = request.reason().is_some() || request.is_dead();
+                            if exited {
                                 trace::commit_point(Some("parentexited"));
-                                return false;
                             }
+                            exited
+                        },
+                        || {
                             // The registry is the innermost lock.
                             inner = register();
                             if inner.is_ok() {
@@ -1035,18 +1038,23 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
     // wakes `ctx.stopping()`; the wake runs after the locks are released.
     let mut stopping_wake = None;
     let mut decide = |open: bool| {
-        let mut req = link::lock_request(&request);
-        cell.decide(&returned, continued, trapping, |timed_out| {
-            let row = req.resolve_start(trapping, timed_out, &returned, open);
-            stopping_wake = req.take_stopping_wake();
-            let cause = match (&row, &returned) {
-                (crate::start::Row::Error, crate::start::Returned::Error(cause)) => {
-                    Some(cause.clone())
-                }
-                _ => None,
-            };
-            (row, req.reason().cloned(), cause)
-        })
+        cell.decide(
+            &request,
+            &returned,
+            continued,
+            trapping,
+            |req, timed_out| {
+                let row = req.resolve_start(trapping, timed_out, &returned, open);
+                stopping_wake = req.take_stopping_wake();
+                let cause = match (&row, &returned) {
+                    (crate::start::Row::Error, crate::start::Returned::Error(cause)) => {
+                        Some(cause.clone())
+                    }
+                    _ => None,
+                };
+                (row, req.reason().cloned(), cause)
+            },
+        )
     };
     let row = crate::lifecycle_trace::start_section(|| {
         crate::lifecycle_trace::life_section(trace_id, || {

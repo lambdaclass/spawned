@@ -507,50 +507,59 @@ impl StartupCell {
     }
 
     /// Commit the startup decision (the child, under its exit-request lock
-    /// and, when managed, its admission gate; design 5.1). `decide` runs
-    /// under the cell lock with whether the init timer already committed
-    /// `TimedOut` (row 1), and returns the row, the requested reason and an
-    /// `InitFailed` cause. Exactly one commitment wins `Pending`.
+    /// and, when managed, its admission gate; design 5.1). `request` is the
+    /// child's exit request, locked first (`commitment.rs`, Loom-checked).
+    /// `decide` runs under both locks with the request and whether the init
+    /// timer already committed `TimedOut` (row 1), and returns the row, the
+    /// requested reason and an `InitFailed` cause. Exactly one commitment
+    /// wins `Pending`. The deadline passed before this decision: the
+    /// timer's commitment wins, as if it had fired first (design 6, 9).
     pub(crate) fn decide(
         &self,
+        request: &crate::link::LinkedExitReason,
         returned: &Returned,
         continued: bool,
         trapping: bool,
-        decide: impl FnOnce(bool) -> (Row, Option<ExitReason>, Option<String>),
+        decide: impl FnOnce(
+            &mut crate::link::ExitRequest,
+            bool,
+        ) -> (Row, Option<ExitReason>, Option<String>),
     ) -> Row {
-        // The deadline passed before this decision: the timer's commitment
-        // wins, as if it had fired first (design 6, 9). The expiry is
-        // checked again under the lock that commits, so a decision that
-        // stalls past it between the two cannot commit ready.
-        let mut inner = self.core.lock_decision(|| {
-            self.expire_if_due();
-        });
-        let current = self.commit();
-        let (row, reason, cause) = decide(current == Commit::TimedOut);
-        if self.core.try_commit(&mut inner, row.commit()) {
-            inner.committed_at = Some(Instant::now());
-            inner.requested = reason.clone();
-            inner.cause = cause;
-        }
-        let id = inner.trace;
-        trace::start_emit(id, || {
-            trace::StartEvent::new("SResolve", id)
-                .x(returned.trace_name(continued))
-                .y(row.trace_name())
-                .z(reason.as_ref().map_or("", trace::life_reason))
-                .f(trapping)
-        });
-        // A held administrative stop begins the ready child's exit
-        // (`AdminStopApply`).
-        if row == Row::Ready {
-            if let Some(reason) = &reason {
+        let (row, _, _) = self.core.decide(
+            request,
+            || {
+                self.expire_if_due();
+            },
+            |request, timed_out| {
+                let decided = decide(request, timed_out);
+                (decided.0.commit(), decided)
+            },
+            |inner, (_, reason, cause)| {
+                inner.committed_at = Some(Instant::now());
+                inner.requested = reason.clone();
+                inner.cause = cause.take();
+            },
+            |inner, (row, reason, _)| {
+                let id = inner.trace;
                 trace::start_emit(id, || {
-                    trace::StartEvent::new("SExit", id).x(trace::life_reason(reason))
+                    trace::StartEvent::new("SResolve", id)
+                        .x(returned.trace_name(continued))
+                        .y(row.trace_name())
+                        .z(reason.as_ref().map_or("", trace::life_reason))
+                        .f(trapping)
                 });
-            }
-        }
-        drop(inner);
-        self.notify();
+                // A held administrative stop begins the ready child's exit
+                // (`AdminStopApply`).
+                if *row == Row::Ready {
+                    if let Some(reason) = reason {
+                        trace::start_emit(id, || {
+                            trace::StartEvent::new("SExit", id).x(trace::life_reason(reason))
+                        });
+                    }
+                }
+            },
+            || self.notify(),
+        );
         row
     }
 
@@ -561,13 +570,14 @@ impl StartupCell {
     /// drops are `Lifecycle.tla`'s).
     pub(crate) fn fail_at_death(&self, reason: &ExitReason) {
         let mut inner = self.lock();
-        if !self.core.try_commit(&mut inner, Commit::Failed) {
-            return;
-        }
-        inner.committed_at = Some(Instant::now());
-        inner.requested = Some(reason.clone());
+        let won = self.core.try_commit(&mut inner, Commit::Failed, |inner| {
+            inner.committed_at = Some(Instant::now());
+            inner.requested = Some(reason.clone());
+        });
         drop(inner);
-        self.notify();
+        if won {
+            self.notify();
+        }
     }
 
     /// The init timer's commitment if its expiry has passed and nothing is
@@ -1285,7 +1295,8 @@ mod parent_exit_tests {
         cell.prepare(true, None, Duration::from_secs(5), 0);
         let expiry = os_now() + Duration::from_secs(3600);
         assert!(cell.arm_timer(Expiry::Os(expiry)).is_some());
-        let row = cell.decide(&Returned::Ready, false, false, |timed_out| {
+        let request = crate::link::new_linked_exit_reason();
+        let row = cell.decide(&request, &Returned::Ready, false, false, |_, timed_out| {
             assert!(!timed_out);
             (Row::Ready, None, None)
         });
@@ -1303,7 +1314,8 @@ mod parent_exit_tests {
         cell.prepare(true, None, Duration::from_secs(5), 0);
         assert!(cell.arm_timer(Expiry::Os(os_now())).is_some());
         let mut saw = None;
-        cell.decide(&Returned::Ready, false, false, |timed_out| {
+        let request = crate::link::new_linked_exit_reason();
+        cell.decide(&request, &Returned::Ready, false, false, |_, timed_out| {
             saw = Some(timed_out);
             if timed_out {
                 (Row::Timer, Some(ExitReason::Killed), None)

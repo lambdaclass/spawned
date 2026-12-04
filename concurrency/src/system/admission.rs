@@ -86,45 +86,63 @@ impl Admission {
     }
 }
 
+/// A group, as the admission cores reach it: looked up lazily (a `Weak`
+/// upgraded only once the owner's gate is held, as before the cores were
+/// shared), then its admission state locked (rank 2).
+pub(crate) trait GroupRef {
+    type State: Admits;
+    fn state(&self) -> &Mutex<Self::State>;
+}
+
 /// What a start's commit finds at ranks 1 and 2.
-pub(crate) enum Reserve<'a, G> {
+pub(crate) enum Reserve<'a, A: GroupRef> {
     /// The owner's gate or the group is closed.
     Closed,
     /// The group is gone (its system was dropped).
     Gone,
-    /// Both admit: the group's state, still locked.
-    Open(&'a mut G),
+    /// Both admit: the group and its state, still locked.
+    Open(&'a A, &'a mut A::State),
 }
 
 /// A start's commit into a group (`ExecutionGroup::reserve_with`): the
-/// owner's gate, then the group's lock; `f` runs under both (the rest of
-/// the commit takes the inner ranks), also to refuse.
-pub(crate) fn reserve<G: Admits, R>(
+/// owner's gate, then the group (looked up under the gate) and its lock;
+/// `f` runs under both (the rest of the commit takes the inner ranks), also
+/// to refuse. The guards are released before the group reference is
+/// dropped. `f` should own nothing it does not use: whatever it captures by
+/// value is dropped under the locks.
+pub(crate) fn reserve<A: GroupRef, R>(
     gate: Option<&Admission>,
-    group: Option<&Mutex<G>>,
-    f: impl FnOnce(Reserve<'_, G>) -> R,
+    group: impl FnOnce() -> Option<A>,
+    f: impl FnOnce(Reserve<'_, A>) -> R,
 ) -> R {
     let gate_open = gate.map(|g| lock(&g.0));
     if gate_open.as_deref() == Some(&false) {
         return f(Reserve::Closed);
     }
-    let Some(group) = group else {
+    let Some(group) = group() else {
         return f(Reserve::Gone);
     };
-    let mut state = lock(group);
-    if !state.admits() {
-        return f(Reserve::Closed);
-    }
-    f(Reserve::Open(&mut state))
+    let result = {
+        let mut state = lock(group.state());
+        if state.admits() {
+            f(Reserve::Open(&group, &mut state))
+        } else {
+            f(Reserve::Closed)
+        }
+    };
+    drop(gate_open);
+    drop(group);
+    result
 }
 
 /// A reserved (supervised) generation's commit (`Scope::admit_commit`):
-/// `commit` runs under the owner's gate, the group's lock and the scope's
-/// state, and only while all three admit and `cancelled` is false;
-/// otherwise `refuse` runs (under the locks taken so far).
-pub(crate) fn admit_commit<G: Admits, S: Admits, R>(
+/// `commit` runs under the owner's gate, the group's lock (the group looked
+/// up under the gate) and the scope's state, and only while all three admit
+/// and `cancelled` is false; otherwise `refuse` runs (under the locks taken
+/// so far). An unused `commit` is dropped after the locks are released.
+pub(crate) fn admit_commit<A: GroupRef, S: Admits, R>(
     gate: Option<&Admission>,
-    group: Option<&Mutex<G>>,
+    group: impl FnOnce() -> Option<A>,
     scope: &Mutex<S>,
     cancelled: impl FnOnce() -> bool,
     refuse: impl FnOnce() -> R,
@@ -134,10 +152,10 @@ pub(crate) fn admit_commit<G: Admits, S: Admits, R>(
     if gate_open.as_deref() == Some(&false) {
         return refuse();
     }
-    let Some(group) = group else {
+    let Some(group) = group() else {
         return refuse();
     };
-    let group_state = lock(group);
+    let group_state = lock(group.state());
     let scope = lock(scope);
     if !group_state.admits() || !scope.admits() || cancelled() {
         return refuse();
@@ -146,18 +164,20 @@ pub(crate) fn admit_commit<G: Admits, S: Admits, R>(
 }
 
 /// The readiness commit (design 5.1, `Scope::ready_commit`): under the
-/// owner's gate, the group's lock and the scope's state, `decide` gets
-/// whether all three admit and returns its result and whether the instance
-/// became ready; `ready` then marks the scope, still under the locks.
-pub(crate) fn ready_commit<G: Admits, S: Admits, R>(
+/// owner's gate, the group's lock (the group looked up under the gate) and
+/// the scope's state, `decide` gets whether all three admit and returns its
+/// result and whether the instance became ready; `ready` then marks the
+/// scope, still under the locks.
+pub(crate) fn ready_commit<A: GroupRef, S: Admits, R>(
     gate: Option<&Admission>,
-    group: Option<&Mutex<G>>,
+    group: impl FnOnce() -> Option<A>,
     scope: &Mutex<S>,
     decide: impl FnOnce(bool) -> (R, bool),
     ready: impl FnOnce(&mut S),
 ) -> R {
     let gate_open = gate.map(|g| lock(&g.0));
-    let group_state = group.map(lock);
+    let group = group();
+    let group_state = group.as_ref().map(|g| lock(g.state()));
     let mut scope = lock(scope);
     let open = gate_open.as_deref() != Some(&false)
         && group_state.as_ref().is_some_and(|g| g.admits())

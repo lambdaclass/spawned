@@ -609,16 +609,28 @@ pub(crate) fn new_trap_exit_flag() -> TrapExitFlag {
 static NEXT_EDGE: AtomicU64 = AtomicU64::new(1);
 
 /// The edge of a `start_link`, in the start's commit (see
-/// [`table::install_start_edge`]). Returns whether it was installed.
-pub(crate) fn install_start_edge(
+/// [`table::commit_start_edge`]: the tables, then the parent's exit
+/// request, then `register`). Returns whether it was installed.
+pub(crate) fn commit_start_edge(
     parent: &Arc<SignalTarget>,
     parent_links: &LinkTable,
     child: &Arc<SignalTarget>,
     child_links: &LinkTable,
-    admit: impl FnOnce() -> bool,
+    request: &LinkedExitReason,
+    exited: impl FnOnce(&ExitRequest) -> bool,
+    register: impl FnOnce() -> bool,
 ) -> bool {
     let gen = NEXT_EDGE.fetch_add(1, Ordering::Relaxed);
-    table::install_start_edge(parent, parent_links, child, child_links, gen, admit)
+    table::commit_start_edge(
+        parent,
+        parent_links,
+        child,
+        child_links,
+        gen,
+        request,
+        exited,
+        register,
+    )
 }
 
 /// Link `own` and `peer` (OTP `link/1`). An existing record (live or

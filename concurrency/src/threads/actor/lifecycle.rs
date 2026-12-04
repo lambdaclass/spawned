@@ -146,17 +146,20 @@ impl<A: Actor> ActorRef<A> {
                 match &verb {
                     Verb::Link(p) => {
                         let mut inner = Ok(None);
-                        let installed = link::install_start_edge(
+                        let installed = link::commit_start_edge(
                             &p.signal,
                             &p.links,
                             &actor_ref.shared.signal,
                             &links,
-                            || {
-                                let request = link::lock_request(&p.request);
-                                if request.reason().is_some() || request.is_dead() {
+                            &p.request,
+                            |request| {
+                                let exited = request.reason().is_some() || request.is_dead();
+                                if exited {
                                     trace::commit_point(Some("parentexited"));
-                                    return false;
                                 }
+                                exited
+                            },
+                            || {
                                 inner = register();
                                 if inner.is_ok() {
                                     trace::commit_point(None);
@@ -403,18 +406,22 @@ pub(super) fn run_actor_receiving<A: Actor>(
     let continued = continuation.is_some();
     let row = crate::lifecycle_trace::start_section(|| {
         crate::lifecycle_trace::life_section(trace_id, || {
-            let mut req = link::lock_request(&request);
-            let row = cell.decide(&returned, continued, trapping, |timed_out| {
-                let row = req.resolve_start(trapping, timed_out, &returned, true);
-                let cause = match (&row, &returned) {
-                    (crate::start::Row::Error, crate::start::Returned::Error(cause)) => {
-                        Some(cause.clone())
-                    }
-                    _ => None,
-                };
-                (row, req.reason().cloned(), cause)
-            });
-            drop(req);
+            let row = cell.decide(
+                &request,
+                &returned,
+                continued,
+                trapping,
+                |req, timed_out| {
+                    let row = req.resolve_start(trapping, timed_out, &returned, true);
+                    let cause = match (&row, &returned) {
+                        (crate::start::Row::Error, crate::start::Returned::Error(cause)) => {
+                            Some(cause.clone())
+                        }
+                        _ => None,
+                    };
+                    (row, req.reason().cloned(), cause)
+                },
+            );
             if row == crate::start::Row::Panic {
                 crate::lifecycle_trace::life_emit(trace_id, || {
                     crate::lifecycle_trace::LifeEvent::new("Panic", trace_id).x("started")

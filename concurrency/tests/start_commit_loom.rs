@@ -3,20 +3,25 @@
 //! of 16.1). The production protocols are compiled here with Loom's
 //! `Mutex`, `RwLock` and atomics:
 //!
-//! - `src/system/admission.rs`: the owner gate (rank 1), the group's lock
-//!   (rank 2) and the scope's state: a start's commit into a group
-//!   (`reserve`), a supervised generation's commit (`admit_commit`), the
-//!   readiness commit (`ready_commit`) and closure (`close`);
-//! - `src/link/table.rs`: the parent's half of the start edge (ranks 3-4);
+//! - `src/system/admission.rs`: the owner gate (rank 1), the group (looked
+//!   up under the gate) and its lock (rank 2), and the scope's state: a
+//!   start's commit into a group (`reserve`), a supervised generation's
+//!   commit (`admit_commit`), the readiness commit (`ready_commit`) and
+//!   closure (`close`);
+//! - `src/link/table.rs`: a `start_link`'s commit below the admission locks
+//!   (`commit_start_edge`: the parent's table, then its exit request held
+//!   through the registration);
 //! - `src/registry/name_commit.rs`: the name (rank 5, the innermost lock);
-//! - `src/start/commitment.rs`: the startup cell's commitment word, the init
-//!   timer's commitment and the expiry the instance checks itself (rank 6).
+//! - `src/start/commitment.rs`: the child's decision under its exit request,
+//!   then the cell lock (`Commitment::decide`, with the expiry recheck), the
+//!   commitment word, the init timer's commitment and its cancellation.
 //!
 //! `ActorId`, `ExitReason`, `SignalTarget`, the group and scope states, the
-//! parent's exit request and the clock are stand-ins. The start's commit and
-//! the cell's decision are the production sequences
-//! (`tasks/actor/lifecycle.rs` `edge_commit`, `StartupCell::decide`) over
-//! the shared cores. `Arc`s are `std` (only the locks and the atomics are
+//! exit requests (`Mutex<bool>`: the exit has begun) and the clock are
+//! stand-ins. What remains in the production wrappers is the outermost
+//! composition: `ExecutionGroup::reserve_with` running `edge_commit` (here
+//! `start_link`), and `ready_commit` running `StartupCell::decide` (here
+//! `decide`). `Arc`s are `std` (only the locks and the atomics are
 //! explored; reference counts are not part of the protocol).
 //!
 //! Properties:
@@ -24,7 +29,10 @@
 //!   (no name, no edge, its group slot returned) and reports the winner;
 //! - the init timer racing the decision: exactly one commitment wins
 //!   `Pending`, the decision sees the timer's (row 1) exactly when it lost,
-//!   and a ready child is never `TimedOut`;
+//!   a ready child is never `TimedOut`, a decision that takes the cell lock
+//!   after the expiry passed is `TimedOut`, and the timer is cancelled only
+//!   after the commitment's metadata (the cleanup deadline's anchor) is
+//!   recorded;
 //! - the readiness commit racing the closure of the owner's gate, the group
 //!   or the scope: readiness is committed only while admission is open, so
 //!   a closer that found the scope not ready never sees it become ready;
@@ -96,7 +104,7 @@ mod name_commit;
 #[path = "../src/start/commitment.rs"]
 mod commitment;
 
-use admission::{Admission, Admits, Reserve};
+use admission::{Admission, Admits, GroupRef, Reserve};
 use commitment::{Commit, Commitment};
 use loom::sync::atomic::{AtomicBool, Ordering};
 use loom::sync::{Mutex, RwLock};
@@ -135,6 +143,29 @@ impl Admits for Group {
         self.closing = true;
     }
 }
+impl GroupRef for &Mutex<Group> {
+    type State = Group;
+    fn state(&self) -> &Mutex<Group> {
+        self
+    }
+}
+/// The group lookup (production: the group's `Weak` upgraded), which the
+/// cores make only once the owner's gate is held, so a start that waits at
+/// the gate does not keep the group alive.
+fn lookup<'a>(
+    gate: Option<&'a Admission>,
+    group: &'a Mutex<Group>,
+) -> impl FnOnce() -> Option<&'a Mutex<Group>> + 'a {
+    move || {
+        if let Some(gate) = gate {
+            assert!(
+                gate.0.try_lock().is_err(),
+                "the group was looked up before the owner's gate was held"
+            );
+        }
+        Some(group)
+    }
+}
 fn group(free: usize) -> Arc<Mutex<Group>> {
     Arc::new(Mutex::new(Group {
         closing: false,
@@ -163,14 +194,14 @@ type Registry = RwLock<HashMap<String, u64>>;
 struct Actor {
     target: Arc<SignalTarget>,
     links: LinkTable,
-    exiting: Mutex<bool>,
+    request: Mutex<bool>,
 }
 impl Actor {
     fn new(id: u64) -> Arc<Self> {
         Arc::new(Self {
             target: Arc::new(SignalTarget { id: ActorId(id) }),
             links: table::new_link_table(),
-            exiting: Mutex::new(false),
+            request: Mutex::new(false),
         })
     }
     fn id(&self) -> u64 {
@@ -189,11 +220,11 @@ enum Refused {
     AlreadyStarted(u64),
 }
 
-/// A named `start_link` of `child` by `parent` into `group` (stage 1's
-/// commit, `edge_commit` inside `ExecutionGroup::reserve_with`): the owner's
-/// gate, the group's slot, the parent's table and exit request, then the
-/// name. A refusal applies nothing; the slot choice is undone under the
-/// group's lock.
+/// A named `start_link` of `child` by `parent` into `group`: stage 1's
+/// commit (`ExecutionGroup::reserve_with` running `edge_commit`). The owner's
+/// gate, the group's slot, then `commit_start_edge` (the parent's table, its
+/// exit request held through the registration) and the name. A refusal
+/// applies nothing; the slot choice is undone under the group's lock.
 fn start_link(
     gate: Option<&Admission>,
     group: &Mutex<Group>,
@@ -202,8 +233,8 @@ fn start_link(
     registry: &Registry,
     name: &str,
 ) -> Result<(), Refused> {
-    admission::reserve(gate, Some(group), |admit| {
-        let Reserve::Open(group) = admit else {
+    admission::reserve(gate, lookup(gate, group), |admit| {
+        let Reserve::Open(_, group) = admit else {
             return Err(Refused::Closed);
         };
         if group.free == 0 {
@@ -211,16 +242,15 @@ fn start_link(
         }
         group.free -= 1;
         let mut named = Ok(Ok(()));
-        let installed = table::install_start_edge(
+        let installed = table::commit_start_edge(
             &parent.target,
             &parent.links,
             &child.target,
             &child.links,
             child.id(),
+            &parent.request,
+            |exiting| *exiting,
             || {
-                if *parent.exiting.lock().unwrap() {
-                    return false;
-                }
                 // The registry is the innermost lock.
                 named = name_commit::commit_name(
                     registry,
@@ -280,9 +310,17 @@ fn two_commits_one_name() {
 }
 
 /// The rest of the cell, under its lock.
-#[derive(Default)]
 struct Cell {
     requested: Option<&'static str>,
+    /// The decision's metadata was recorded (read by the timer's cancel
+    /// action, which runs under the cell lock).
+    recorded: Arc<AtomicBool>,
+}
+fn cell() -> Arc<Commitment<Cell>> {
+    Arc::new(Commitment::new(Cell {
+        requested: None,
+        recorded: Arc::new(AtomicBool::new(false)),
+    }))
 }
 
 /// The timer's step under the cell lock (`StartupCell::timed_out`).
@@ -292,9 +330,7 @@ fn timed_out(cell: &mut Cell, won: bool) {
     }
 }
 
-/// `StartupCell::decide`: the cell lock with the timer's step taken first
-/// when the expiry has passed, then the decision (`ready` unless closed or
-/// timed out) and its commitment if nothing is committed.
+/// What a decision found and did.
 struct Decision {
     /// The instance took the timer's step itself, and it won.
     expired: bool,
@@ -303,14 +339,36 @@ struct Decision {
     /// The decision's own commitment won.
     won: bool,
 }
-fn decide(cell: &Commitment<Cell>, open: bool) -> Decision {
+
+/// `StartupCell::decide` for a ready return: the child's exit request, then
+/// the cell lock with the timer's step taken first when the expiry has
+/// passed (`expire_if_due`, then `checked`), then the decision (`ready`
+/// unless admission is closed) and its metadata if it won.
+fn decide(
+    cell: &Commitment<Cell>,
+    request: &Mutex<bool>,
+    open: bool,
+    mut checked: impl FnMut(),
+) -> Decision {
     let mut expired = false;
-    let mut inner = cell.lock_decision(|| {
-        expired |= cell.expire_if_due(timed_out);
-    });
-    let timed = cell.commit() == Commit::TimedOut;
-    let row = if open { Commit::Ready } else { Commit::Failed };
-    let won = cell.try_commit(&mut inner, row);
+    let (timed, won) = cell.decide(
+        request,
+        || {
+            expired |= cell.expire_if_due(timed_out);
+            checked();
+        },
+        |_, timed| {
+            let to = if open { Commit::Ready } else { Commit::Failed };
+            (to, (timed, false))
+        },
+        |cell, (_, won)| {
+            cell.requested = Some(if open { "ready" } else { "closed" });
+            cell.recorded.store(true, Ordering::Release);
+            *won = true;
+        },
+        |_, _| {},
+        || {},
+    );
     Decision {
         expired,
         timed,
@@ -318,53 +376,104 @@ fn decide(cell: &Commitment<Cell>, open: bool) -> Decision {
     }
 }
 
+/// How the clock reaches the timer's instant in `ready_commit_races_timer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Clock {
+    /// On its own thread, racing the decision and the timer's task.
+    Racing,
+    /// Between the decision's expiry check and its cell lock (the
+    /// interleaving the recheck under the lock exists for).
+    AfterTheCheck,
+}
+
 /// The init timer racing the child's decision (`TimeoutNeverKillsReady`,
-/// design 6): the timer's task fires at its instant unless cancelled, and
-/// the decision takes the timer's step itself once the instant has passed.
-/// Exactly one commitment wins `Pending`; the decision sees `TimedOut`
-/// exactly when it lost; a ready child is never `TimedOut`.
+/// design 6). The clock is driven apart from the timer's delivery: the
+/// timer's task fires once the instant has passed unless it was cancelled
+/// first, and the decision takes the timer's step itself once the instant
+/// has passed. Exactly one commitment wins `Pending`; the decision sees
+/// `TimedOut` exactly when it lost; a ready child is never `TimedOut`; a
+/// decision whose lock is taken after the instant is `TimedOut`; and a won
+/// decision records its metadata before the timer is cancelled.
 #[test]
 fn ready_commit_races_timer() {
-    model("ready_commit_races_timer", || {
-        let cell = Arc::new(Commitment::new(Cell::default()));
-        let cancel = cell.arm_timer(Expiry).expect("armed while pending");
-        let cancelled = Arc::new(AtomicBool::new(false));
-        {
-            let cancelled = cancelled.clone();
-            cancel.on_cancel(Box::new(move || cancelled.store(true, Ordering::Release)));
-        }
-        let timer = {
-            let (cell, cancelled) = (cell.clone(), cancelled.clone());
-            spawn(move || {
-                // The instant arrives; the task fires unless it was cancelled.
-                PASSED.store(true, Ordering::Release);
-                !cancelled.load(Ordering::Acquire) && cell.time_out(timed_out)
-            })
-        };
-        let Decision {
-            expired,
-            timed,
-            won: decided,
-        } = decide(&cell, true);
-        let fired = timer.join().unwrap();
-        assert_eq!(
-            usize::from(decided) + usize::from(fired) + usize::from(expired),
-            1,
-            "not exactly one commitment: decided {decided}, timer {fired}, expiry {expired}"
-        );
-        assert_eq!(
-            decided, !timed,
-            "the decision's row disagrees with the commitment"
-        );
-        let requested = cell.lock().requested;
-        if decided {
-            assert_eq!(cell.commit(), Commit::Ready, "a ready child ended TimedOut");
-            assert_eq!(requested, None);
-        } else {
-            assert_eq!(cell.commit(), Commit::TimedOut);
-            assert_eq!(requested, Some("killed"));
-        }
-    });
+    for clock in [Clock::Racing, Clock::AfterTheCheck] {
+        model("ready_commit_races_timer", move || {
+            let cell = cell();
+            let request = Mutex::new(false);
+            let cancel = cell.arm_timer(Expiry).expect("armed while pending");
+            let cancelled = Arc::new(AtomicBool::new(false));
+            {
+                let (cancelled, weak) = (cancelled.clone(), Arc::downgrade(&cell));
+                let recorded = cell.lock().recorded.clone();
+                cancel.on_cancel(Box::new(move || {
+                    // Under the cell lock: a commitment cancelling the timer
+                    // has recorded its metadata (the cleanup deadline's
+                    // anchor) first.
+                    if weak
+                        .upgrade()
+                        .is_some_and(|c| c.commit() != Commit::Pending)
+                    {
+                        assert!(
+                            recorded.load(Ordering::Acquire),
+                            "the timer was cancelled before the commitment was recorded"
+                        );
+                    }
+                    cancelled.store(true, Ordering::Release);
+                }));
+            }
+            drop(cancel);
+            let ticking =
+                (clock == Clock::Racing).then(|| spawn(|| PASSED.store(true, Ordering::Release)));
+            let timer = {
+                let (cell, cancelled) = (cell.clone(), cancelled.clone());
+                spawn(move || loop {
+                    if cancelled.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    if PASSED.load(Ordering::Acquire) {
+                        return cell.time_out(timed_out);
+                    }
+                    loom::thread::yield_now();
+                })
+            };
+            let Decision {
+                expired,
+                timed,
+                won: decided,
+            } = decide(&cell, &request, true, || {
+                if clock == Clock::AfterTheCheck {
+                    PASSED.store(true, Ordering::Release);
+                }
+            });
+            if let Some(ticking) = ticking {
+                ticking.join().unwrap();
+            }
+            let fired = timer.join().unwrap();
+            assert_eq!(
+                usize::from(decided) + usize::from(fired) + usize::from(expired),
+                1,
+                "{clock:?}: not exactly one commitment: decided {decided}, timer {fired}, expiry {expired}"
+            );
+            assert_eq!(
+                decided, !timed,
+                "the decision's row disagrees with the commitment"
+            );
+            if clock == Clock::AfterTheCheck {
+                assert!(
+                    !decided,
+                    "a decision that took the cell lock after the expiry committed ready"
+                );
+            }
+            let requested = cell.lock().requested;
+            if decided {
+                assert_eq!(cell.commit(), Commit::Ready, "a ready child ended TimedOut");
+                assert_eq!(requested, Some("ready"));
+            } else {
+                assert_eq!(cell.commit(), Commit::TimedOut);
+                assert_eq!(requested, Some("killed"));
+            }
+        });
+    }
 }
 
 /// What closes admission in `ready_commit_races_scope_close`.
@@ -378,12 +487,12 @@ enum Closer {
     Scope,
 }
 
-/// The readiness commit (`Scope::ready_commit` around the cell's decision)
-/// racing the closure of the owner's gate, the group or the scope
-/// (`ReadyOnlyWhileOpen`, design 5.1): readiness is committed only while
-/// admission is open. The closer then looks at the scope (as shutdown's
-/// member stop does): if it found it not ready, the child never becomes
-/// ready, and a ready child's scope is always marked.
+/// The readiness commit (`Scope::ready_commit` around the cell's decision,
+/// under the child's exit request) racing the closure of the owner's gate,
+/// the group or the scope (`ReadyOnlyWhileOpen`, design 5.1): readiness is
+/// committed only while admission is open. The closer then looks at the
+/// scope (as shutdown's member stop does): if it found it not ready, the
+/// child never becomes ready, and a ready child's scope is always marked.
 #[test]
 fn ready_commit_races_scope_close() {
     for closer in [Closer::Gate, Closer::Group, Closer::Scope] {
@@ -391,7 +500,7 @@ fn ready_commit_races_scope_close() {
             let gate = Admission::new();
             let group = group(0);
             let scope = Arc::new(Mutex::new(Scope::default()));
-            let cell = Commitment::new(Cell::default());
+            let (cell, request) = (cell(), Mutex::new(false));
             let closing = {
                 let (gate, group, scope) = (gate.clone(), group.clone(), scope.clone());
                 spawn(move || {
@@ -405,10 +514,10 @@ fn ready_commit_races_scope_close() {
             };
             let (timed, won) = admission::ready_commit(
                 Some(&gate),
-                Some(&group),
+                lookup(Some(&gate), &group),
                 &scope,
                 |open| {
-                    let decision = decide(&cell, open);
+                    let decision = decide(&cell, &request, open, || {});
                     let ready = decision.won && open;
                     ((decision.timed, decision.won), ready)
                 },
@@ -430,9 +539,9 @@ fn ready_commit_races_scope_close() {
 /// tree's owner gate. At the same time a supervised generation of P's tree
 /// commits into G_c (`admit_commit`: P's gate, G_c, the scope's state, then
 /// the registry) and a child of C's tree, placed in G_p, commits readiness
-/// (`ready_commit`: C's gate, G_p, the scope's state, then the cell). Every
-/// path takes gate, then one group, then the inner ranks: no deadlock, and
-/// every commit applies.
+/// (`ready_commit`: C's gate, G_p, the scope's state, the child's exit
+/// request, then the cell). Every path takes gate, then one group, then the
+/// inner ranks: no deadlock, and every commit applies.
 #[test]
 fn cross_group_commits() {
     model("cross_group_commits", || {
@@ -467,7 +576,7 @@ fn cross_group_commits() {
                 let scope = Mutex::new(Scope::default());
                 admission::admit_commit(
                     Some(&gate_p),
-                    Some(&g_c),
+                    lookup(Some(&gate_p), &g_c),
                     &scope,
                     || false,
                     || Err(Refused::Closed),
@@ -486,13 +595,13 @@ fn cross_group_commits() {
             })
         };
         let scope = Mutex::new(Scope::default());
-        let cell = Commitment::new(Cell::default());
+        let (cell, request) = (cell(), Mutex::new(false));
         let ready = admission::ready_commit(
             Some(&gate_c),
-            Some(&g_p),
+            lookup(Some(&gate_c), &g_p),
             &scope,
             |open| {
-                let ready = decide(&cell, open).won && open;
+                let ready = decide(&cell, &request, open, || {}).won && open;
                 (ready, ready)
             },
             |scope| scope.ready = true,

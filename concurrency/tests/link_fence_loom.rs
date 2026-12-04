@@ -332,33 +332,55 @@ fn mutual_death_delivers_at_most_one_notice() {
     });
 }
 
-/// The commit of a `start_link` (unified start, stage 1) racing the
-/// parent's exit begin and death point: the edge is installed only while
-/// the parent's exit has not begun (read under the parent's exit request,
-/// inside the table transaction), and an installed edge always gets its
+/// The commit of a `start_link` (unified start, stage 1;
+/// `table::commit_start_edge`) racing the parent's exit begin and death
+/// point: the edge is installed only while the parent's exit has not begun
+/// (read under the parent's exit request, inside the table transaction),
+/// and an installed edge always gets its
 /// notice at the parent's D. A refused commit leaves no record on either
 /// side (`EdgeOnlyToRunningParent`, `NoEdgeToDeadParent`, `AbortInvisible`).
+/// The name is registered under the parent's exit request too: an exit
+/// that began without finding the name never sees one appear.
 #[test]
 fn start_edge_commit_races_parent_exit_begin() {
     model("start_edge_commit_races_parent_exit_begin", || {
         let (parent, child) = (Arc::new(Actor::new(1)), Arc::new(Actor::new(2)));
         let exiting = Arc::new(loom::sync::Mutex::new(false));
+        // A stand-in registry: the names registered by the commit.
+        let names = Arc::new(loom::sync::Mutex::new(0));
         let exit = {
-            let (parent, exiting) = (parent.clone(), exiting.clone());
+            let (parent, exiting, names) = (parent.clone(), exiting.clone(), names.clone());
             spawn(move || {
                 *exiting.lock().unwrap() = true;
+                let named = *names.lock().unwrap();
                 die(&parent, ExitReason::Shutdown, &[]);
+                named
             })
         };
-        let installed = table::install_start_edge(
+        // The production composition: the tables, then the parent's exit
+        // request, held through the registration.
+        let installed = table::commit_start_edge(
             &parent.target,
             &parent.links,
             &child.target,
             &child.links,
             1,
-            || !*exiting.lock().unwrap(),
+            &exiting,
+            |exiting| *exiting,
+            || {
+                *names.lock().unwrap() += 1;
+                true
+            },
         );
-        exit.join().unwrap();
+        let named_at_exit = exit.join().unwrap();
+        let named = *names.lock().unwrap();
+        assert_eq!(named, usize::from(installed));
+        if named_at_exit == 0 {
+            assert_eq!(
+                named, 0,
+                "a name was registered after the parent's exit began"
+            );
+        }
         if installed {
             assert_eq!(
                 child.log(),

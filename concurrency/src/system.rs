@@ -27,7 +27,7 @@ mod sync {
 }
 mod admission;
 pub(crate) use admission::Admission;
-use admission::{Admits, Reserve};
+use admission::{Admits, GroupRef, Reserve};
 
 /// Resource models are opt-in; thread pools reserve one native thread per live
 /// actor, while pinned shards multiplex actors cooperatively on fixed CPUs.
@@ -833,11 +833,17 @@ pub(crate) async fn wait_true(mut rx: watch::Receiver<bool>) -> bool {
     }
 }
 
-struct GroupState {
+pub(crate) struct GroupState {
     closing: bool,
     retiring: bool,
     scopes: BTreeMap<u64, Arc<Scope>>,
     free: Option<std::collections::BTreeSet<usize>>,
+}
+impl GroupRef for Arc<GroupInner> {
+    type State = GroupState;
+    fn state(&self) -> &Mutex<GroupState> {
+        &self.state
+    }
 }
 impl Admits for GroupState {
     fn admits(&self) -> bool {
@@ -948,15 +954,17 @@ impl ExecutionGroup {
             crate::lifecycle_trace::commit_point(Some(error.trace_refusal()));
             Err(error)
         };
-        let group = self.inner.upgrade();
+        // Taken only when used: what the commit does not use is dropped
+        // after the admission locks are released.
+        let (mut commit, mut parts) = (Some(commit), Some((token, cause)));
         admission::reserve(
             gate.as_deref(),
-            group.as_deref().map(|g| &g.state),
+            || self.inner.upgrade(),
             |admit| {
-                let (state, group) = match (admit, &group) {
-                    (Reserve::Open(state), Some(group)) => (state, group),
-                    (Reserve::Closed, _) => return refuse(StartError::Closed),
-                    (Reserve::Gone | Reserve::Open(_), _) => return Err(StartError::Closed),
+                let (group, state) = match admit {
+                    Reserve::Open(group, state) => (group, state),
+                    Reserve::Closed => return refuse(StartError::Closed),
+                    Reserve::Gone => return Err(StartError::Closed),
                 };
                 let id = match next_admission() {
                     Ok(id) => id,
@@ -965,6 +973,9 @@ impl ExecutionGroup {
                 let target = match group.choose(state, self.selection) {
                     Ok(target) => target,
                     Err(error) => return refuse(error.into()),
+                };
+                let Some(commit) = commit.take() else {
+                    unreachable!("the commit runs once");
                 };
                 let committed = match commit() {
                     Ok(committed) => {
@@ -978,6 +989,9 @@ impl ExecutionGroup {
                         }
                         return Err(error);
                     }
+                };
+                let Some((token, cause)) = parts.take() else {
+                    unreachable!("the scope is created once");
                 };
                 let scope = self.new_scope(group, id, target, gate.clone(), token, cause);
                 state.scopes.insert(id, scope.clone());
@@ -1496,10 +1510,9 @@ impl Scope {
             crate::lifecycle_trace::commit_point(Some("closed"));
             Err(crate::start::StartError::Closed)
         };
-        let group = self.group.upgrade();
         admission::admit_commit(
             self.parent.as_deref(),
-            group.as_deref().map(|g| &g.state),
+            || self.group.upgrade(),
             &self.state,
             || self.token.is_cancelled(),
             refuse,
@@ -1511,10 +1524,9 @@ impl Scope {
     /// gets whether admission is open and returns its result and whether the
     /// instance became ready, which then marks the scope ready.
     pub(crate) fn ready_commit<R>(&self, decide: impl FnOnce(bool) -> (R, bool)) -> R {
-        let group = self.group.upgrade();
         admission::ready_commit(
             self.parent.as_deref(),
-            group.as_deref().map(|g| &g.state),
+            || self.group.upgrade(),
             &self.state,
             decide,
             |scope| {
@@ -1844,6 +1856,61 @@ mod coordinator_tests {
         let refused: Result<(), _> = scope.admit_commit(|| panic!("committed after the close"));
         assert!(matches!(refused, Err(crate::start::StartError::Closed)));
         drop(lease);
+        assert!(system.shutdown(LIMIT).await.complete);
+    }
+
+    /// Codex review of #337, item 4: a refused reservation (closed owner
+    /// gate, closing group) drops the unused commit, and what it captured,
+    /// after the admission locks are released, as before the cores were
+    /// shared.
+    #[tokio::test]
+    async fn a_refused_reservation_drops_its_commit_after_the_locks() {
+        struct Probe(Arc<Admission>, Arc<GroupInner>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                assert!(
+                    !matches!(
+                        self.0 .0.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ),
+                    "the commit was dropped under the owner's gate"
+                );
+                assert!(
+                    !matches!(
+                        self.1.state.try_lock(),
+                        Err(std::sync::TryLockError::WouldBlock)
+                    ),
+                    "the commit was dropped under the group's lock"
+                );
+            }
+        }
+        let system = ActorSystem::new().unwrap();
+        let group = system.async_group("refused-reservation", 2).unwrap();
+        let inner = group.inner.upgrade().unwrap();
+        let reserve = |gate: &Arc<Admission>| {
+            let probe = Probe(gate.clone(), inner.clone());
+            group.reserve_with(
+                StopToken::new(),
+                crate::link::new_linked_exit_reason(),
+                Some(gate.clone()),
+                move || -> Result<(), crate::start::StartError> {
+                    drop(probe);
+                    panic!("a refused reservation ran its commit")
+                },
+            )
+        };
+        let closed = Admission::new();
+        closed.close();
+        assert!(matches!(
+            reserve(&closed),
+            Err(crate::start::StartError::Closed)
+        ));
+        inner.close_admission();
+        assert!(matches!(
+            reserve(&Admission::new()),
+            Err(crate::start::StartError::Closed)
+        ));
+        drop(inner);
         assert!(system.shutdown(LIMIT).await.complete);
     }
     use crate::tasks::Actor;
