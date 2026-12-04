@@ -973,8 +973,9 @@ start traces `init_timeout_waiting`, `abandoned_timeout_delivers_killed` and
 the control "init timer wins after a ready commitment";
 [`start_contract`][start_contract]`::tasks_mode::{init_timeout_never_reaches_the_parent, stuck_started_reports_pending_after_the_timeout}`;
 `supervised_start::{a_started_blocking_past_init_timeout_times_out, a_supervised_started_blocking_past_the_deadline_times_out}`;
-`failpoints::an_expired_start_never_begins_started`;
-`start_races::{a_delayed_timer_task_does_not_extend_the_deadline, a_huge_init_timeout_is_no_timeout}`;
+`failpoints::{an_expired_start_never_begins_started, a_delayed_timer_task_does_not_extend_the_deadline}`;
+`start_races::a_huge_init_timeout_is_no_timeout`;
+`start_sim::{timeout_races_ready_commit, late_timer_task_after_a_ready_commit}` (PCT and DFS);
 the startup cell's unit tests `a_timer_firing_after_a_ready_commit_loses` and
 `a_decision_after_the_expiry_is_the_timers`.
 
