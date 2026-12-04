@@ -489,10 +489,10 @@ pub(crate) fn deliver_signal(
 
 /// S8's polite stop of a member (and its fallback, Codex review of 0.9,
 /// item 6): a parent `Shutdown`, applied only if, under the same
-/// exit-request lock, the member has no exit begun or queued and holds no
-/// parent exit; so it never replaces a reason that arrived after the
-/// caller decided. Other held signals (an unrelated `Normal`, say) do not
-/// guarantee an exit, so the `Shutdown` is held behind them.
+/// exit-request lock, the member has no exit begun or queued; so it never
+/// replaces a reason that arrived after the caller decided. A member still
+/// in `started()` holds it behind any signals it already holds (which may
+/// not end it: a `Normal`, say); the first that does end it wins.
 #[cfg(feature = "async")]
 pub(crate) fn polite_stop_if_unsignalled(target: &SignalTarget) {
     let reason = ExitReason::Shutdown(None);
@@ -509,7 +509,7 @@ pub(crate) fn polite_stop_if_unsignalled(target: &SignalTarget) {
             reason,
             Origin::Direct,
             true,
-            |request| !request.exit_pending() && !request.held_parent,
+            |request| !request.exit_pending(),
         )
     })
 }

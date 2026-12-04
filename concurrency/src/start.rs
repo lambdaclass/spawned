@@ -1152,7 +1152,7 @@ pub(crate) fn spawn_init_timer_async(
     let Ok(runtime) = spawned_rt::tasks::Handle::try_current() else {
         // The shared timer thread runs on the OS clock.
         let left = expires.saturating_duration_since(Instant::now());
-        let Some(at) = std::time::Instant::now().checked_add(left) else {
+        let Some(at) = os_now().checked_add(left) else {
             return;
         };
         return spawn_init_timer(cell, handle, at);
@@ -1164,8 +1164,13 @@ pub(crate) fn spawn_init_timer_async(
     let cell = Arc::downgrade(cell);
     let theirs = token.clone();
     drop(runtime.spawn(async move {
-        // Until the instant, however late this task first runs.
-        let sleep = std::pin::pin!(spawned_rt::tasks::sleep_until(expires));
+        // Until the instant, however late this task first runs: the rest
+        // of it, measured on the expiry's own clock, slept relative to the
+        // runtime's (an absolute Tokio deadline would be wrong under paused
+        // time). The cell's own check (`expire_if_due`) holds the instant
+        // whatever this task's lateness.
+        let left = expires.saturating_duration_since(Instant::now());
+        let sleep = std::pin::pin!(spawned_rt::tasks::sleep(left));
         let cancelled = std::pin::pin!(theirs.cancelled());
         if let futures::future::Either::Left(_) = futures::future::select(sleep, cancelled).await {
             fail_point!("start.init_timer_fire", async);
@@ -1245,7 +1250,7 @@ fn shared_timers() -> Option<&'static Timers> {
 fn run_timers(timers: &'static Timers) {
     let mut queue = timers.queue.lock().unwrap_or_else(|p| p.into_inner());
     loop {
-        let now = std::time::Instant::now();
+        let now = os_now();
         match queue.first_key_value().map(|(key, _)| *key) {
             Some(key) if key.0 <= now => {
                 let fire = queue.remove(&key);
@@ -1284,7 +1289,7 @@ impl Expiry {
     fn passed(self) -> bool {
         match self {
             Expiry::Runtime(at) => Instant::now() >= at,
-            Expiry::Os(at) => std::time::Instant::now() >= at,
+            Expiry::Os(at) => os_now() >= at,
         }
     }
 }
@@ -1293,8 +1298,22 @@ impl Expiry {
 /// without one or when it is not representable.
 pub(crate) fn native_init_expiry(init_timeout: Timeout) -> Option<std::time::Instant> {
     match init_timeout {
-        Timeout::After(after) => std::time::Instant::now().checked_add(after),
+        Timeout::After(after) => os_now().checked_add(after),
         Timeout::Infinity => None,
+    }
+}
+
+/// The OS monotonic clock, for native starts and the shared timer thread:
+/// in a simulator build, also when sampled inside a simulated poll, where
+/// `std::time::Instant::now` reads virtual time.
+fn os_now() -> std::time::Instant {
+    #[cfg(spawned_sim)]
+    {
+        spawned_rt::tasks::sim::wall_now()
+    }
+    #[cfg(not(spawned_sim))]
+    {
+        std::time::Instant::now()
     }
 }
 
@@ -1348,7 +1367,7 @@ mod parent_exit_tests {
     fn a_timer_firing_after_a_ready_commit_loses() {
         let cell = StartupCell::new();
         cell.prepare(true, None, Duration::from_secs(5), 0);
-        let expiry = std::time::Instant::now() + Duration::from_secs(3600);
+        let expiry = os_now() + Duration::from_secs(3600);
         assert!(cell.arm_timer(Expiry::Os(expiry)).is_some());
         let row = cell.decide(&Returned::Ready, false, false, |timed_out| {
             assert!(!timed_out);
@@ -1366,9 +1385,7 @@ mod parent_exit_tests {
     fn a_decision_after_the_expiry_is_the_timers() {
         let cell = StartupCell::new();
         cell.prepare(true, None, Duration::from_secs(5), 0);
-        assert!(cell
-            .arm_timer(Expiry::Os(std::time::Instant::now()))
-            .is_some());
+        assert!(cell.arm_timer(Expiry::Os(os_now())).is_some());
         let mut saw = None;
         cell.decide(&Returned::Ready, false, false, |timed_out| {
             saw = Some(timed_out);

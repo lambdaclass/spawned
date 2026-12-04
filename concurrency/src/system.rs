@@ -1271,12 +1271,11 @@ impl Scope {
             let Some(timeout) = scope.upgrade().map(|s| s.cleanup_timeout()) else {
                 return;
             };
-            // From the exit begin itself, not from when this task ran.
-            let began = token.cancelled_at().unwrap_or_else(Instant::now);
-            match began.checked_add(timeout) {
-                Some(at) => rt::sleep_until(at).await,
-                None => rt::sleep(timeout).await,
-            }
+            // Measured from when this task observes the exit begin (at
+            // once unless its runtime is starved): a relative sleep, which
+            // stays on the runtime's own clock (paused Tokio time, the
+            // simulator) whichever thread began the exit.
+            rt::sleep(timeout).await;
             if let Some(scope) = scope.upgrade() {
                 crate::lifecycle_trace::start_scope_deadline(&scope.cause, || scope.kill_members());
             }
