@@ -1327,24 +1327,32 @@ death point, a close that keeps the table open) each fail at least one test.
 
 `start_commit_loom` checks the unified start's commits and their global lock
 order (design `unified-start.md` sections 3, 5.1 and 6) over four shared
-cores: `src/system/admission.rs` (the owner gate, then one group's lock,
-then the scope's state: a start's commit into a group, a supervised
-generation's `admit_commit`, the readiness commit and closure),
-`src/link/table.rs` (the parent's edge), `src/registry/name_commit.rs` (the
-name, the innermost lock) and `src/start/commitment.rs` (the startup cell's
-commitment word and the init timer). The start's commit and the cell's
-decision follow `edge_commit` and `StartupCell::decide`; the group and scope
-states, the exit request and the clock are stand-ins. Its four tests are
-explored without a preemption bound:
+cores: `src/system/admission.rs` (the owner gate, then the group, looked
+up under the gate, and its lock, then the scope's state: a start's commit
+into a group, a supervised generation's `admit_commit`, the readiness commit
+and closure), `src/link/table.rs` (`commit_start_edge`: the parent's table,
+then its exit request held through the registration),
+`src/registry/name_commit.rs` (the name, the innermost lock) and
+`src/start/commitment.rs` (`Commitment::decide`: the child's exit request,
+then the cell lock with the expiry recheck; the commitment word, the init
+timer and its cancellation). Both modes' lifecycles call these
+compositions; only the outermost nesting (`reserve_with` running
+`edge_commit`, `ready_commit` running `StartupCell::decide`) stays in the
+wrappers. The group and scope states, the exit requests and the clock are
+stand-ins. Its four tests are explored without a preemption bound:
 
 - `two_commits_one_name`: two starts of one name, by different parents into
   different groups, so only the registry orders them. Exactly one commits;
   the loser reports the holder and applies nothing (no name, no edge, its
   slot returned).
-- `ready_commit_races_timer`: the init timer's task racing the decision,
-  which takes the timer's step itself once the instant has passed. Exactly
-  one commitment wins `Pending`, the decision sees `TimedOut` exactly when
-  it lost, and a ready child is never `TimedOut`.
+- `ready_commit_races_timer`: the clock, driven apart from the timer's
+  delivery, racing the timer's task and the decision, which takes the
+  timer's step itself once the instant has passed; and the clock reaching
+  the instant between the decision's check and its cell lock. Exactly one
+  commitment wins `Pending`, the decision sees `TimedOut` exactly when it
+  lost, a ready child is never `TimedOut`, a decision that locks after the
+  instant is `TimedOut`, and the timer is cancelled only after the
+  commitment's metadata (the cleanup deadline's anchor) is recorded.
 - `ready_commit_races_scope_close`: `ready_commit` racing the closure of the
   owner's gate, the group or the scope. A closer that then finds the scope
   not ready never sees it become ready (`ReadyOnlyWhileOpen`).
@@ -1353,13 +1361,23 @@ explored without a preemption bound:
   gate and a readiness commit in G_p under C's gate. No deadlock (Loom
   reports one when every thread is blocked), and every commit applies.
 
+Every lookup of the group asserts the owner's gate is held.
+
 Planted bugs, each failing its test: the name checked under a read lock and
 inserted under a separate write lock (`two_commits_one_name`: two winners);
 the timer committing without checking the cell (`ready_commit_races_timer`:
-two commitments, a ready child `TimedOut`); admission checked outside the
-lock that commits (`ready_commit_races_scope_close`, for each of the three
+two commitments, a ready child `TimedOut`); the expiry recheck under the cell
+lock deleted (`ready_commit_races_timer`: a decision locked after the
+instant commits ready); the timer cancelled before the commitment's metadata
+is recorded (`ready_commit_races_timer`); admission checked outside the lock
+that commits (`ready_commit_races_scope_close`, for each of the three
 closers); the group's lock taken before the owner's gate, in the start's
-commit or in `admit_commit` (`cross_group_commits`: deadlock).
+commit or in `admit_commit` (`cross_group_commits`: deadlock); the group
+looked up before the gate is taken, in `reserve` or `ready_commit`
+(`cross_group_commits`, `ready_commit_races_scope_close`); the parent's exit
+request released before the name is registered
+(`link_fence_loom::start_edge_commit_races_parent_exit_begin`, which also
+registers a name: an exit that began without finding it sees one appear).
 
 Run sustained actor creation, traffic, monitoring, and shutdown:
 
@@ -1801,6 +1819,17 @@ by `demonitor_before_target_dies_suppresses_down` and
 `demonitor_releases_waiter` in both modes. The table predates the
 regeneration except rows 15 and 17 (rerun below); rerun the matrix before
 citing rows 04, 10-14, 16, 19 and 20.
+
+Regenerated in #337, when the start's commit and readiness moved into the
+Loom-shared cores, each planting the same fault where the code now lives:
+25 (`start/commitment.rs` `Commitment::time_out`), 32 (the parent-exited
+check passed to `link::commit_start_edge` in `tasks/actor/lifecycle.rs`), 34
+(`system/admission.rs` `ready_commit`). Each still fails its regression
+check: 25 `start::parent_exit_tests::a_timer_firing_after_a_ready_commit_loses`
+(and Loom `ready_commit_races_timer`), 32
+`start_races::start_link_through_an_exiting_parent_is_refused` and 34
+`start_races::ready_after_the_group_closed_fails_the_start` (both on Tokio
+and under the simulator; 34 also Loom `ready_commit_races_scope_close`).
 
 **Results** (2026-11-12, after the follow-ups below, `53c0995d`, the 30-core
 shared server at `nice 19`, one patch at a time). Times are seconds for the

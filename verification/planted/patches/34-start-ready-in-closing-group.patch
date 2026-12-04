@@ -1,15 +1,15 @@
-diff --git a/concurrency/src/system.rs b/concurrency/src/system.rs
-index b1354adf..bb654d6f 100644
---- a/concurrency/src/system.rs
-+++ b/concurrency/src/system.rs
-@@ -1249,9 +1249,7 @@ impl Scope {
-         let group = self.group.upgrade();
-         let group_state = group.as_ref().map(|g| lock(&g.state));
-         let mut scope = lock(&self.state);
--        let open = parent.as_deref() != Some(&false)
--            && group_state.as_ref().is_some_and(|g| !g.closing)
--            && scope.open;
-+        let open = parent.as_deref() != Some(&false) && group_state.is_some() && scope.open;
-         let (result, ready) = decide(open);
-         if ready {
-             scope.ready_at = Some(Instant::now());
+diff --git a/concurrency/src/system/admission.rs b/concurrency/src/system/admission.rs
+index f980d449..c38c07b0 100644
+--- a/concurrency/src/system/admission.rs
++++ b/concurrency/src/system/admission.rs
+@@ -179,9 +179,7 @@ pub(crate) fn ready_commit<A: GroupRef, S: Admits, R>(
+     let group = group();
+     let group_state = group.as_ref().map(|g| lock(g.state()));
+     let mut scope = lock(scope);
+-    let open = gate_open.as_deref() != Some(&false)
+-        && group_state.as_ref().is_some_and(|g| g.admits())
+-        && scope.admits();
++    let open = gate_open.as_deref() != Some(&false) && group_state.is_some() && scope.admits();
+     let (result, became_ready) = decide(open);
+     if became_ready {
+         ready(&mut scope);
