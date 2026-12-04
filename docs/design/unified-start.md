@@ -18,14 +18,19 @@ with `pending`), 6 (the init timer and stuck policy), 7 (start-time names), 8
 `TestSystem::spawn`/`start`/`spawn_mock`/`options`), 12 (migration), 4.1 (S8, scope ownership: tasks mode; see the deviations
 below), 16.2 (trace validation:
 `TraceStart.tla`, all 29 event kinds, 23 recorded scenarios, 24
-recorded-trace controls; S8's polite stop and scope deadline included).
+recorded-trace controls; S8's polite stop and scope deadline included),
+16.4 (the fuzzer's start generator and oracles, tasks mode, each oracle
+checked against a planted bug: `docs/TESTING.md`, "Unified start"; beyond
+16.4's `abandon: bool`, a wait is also abandoned after a pending poll or
+after a failure's notice was diverted, and supervised children get
+`ChildSpec::options`).
 
 **Not yet implemented** (follow-up PRs):
 
 - 9: the `ChildInfo`/`ChildCounts` rows of an ignored child, which come
   with introspection's `which_children`/`count_children`.
-- 16.3-16.5: the simulator races, the fuzzer's start generator and oracles,
-  the planted-bug patches of 16.5.
+- 16.3 and 16.5: the simulator races and the committed planted-bug patches
+  of 16.5 (16.4's planted checks were run by hand, not committed).
 
 **Loom** (16.1, "Lock order"): all five tests.
 `link_fence_loom::start_edge_commit_races_parent_exit_begin`, and

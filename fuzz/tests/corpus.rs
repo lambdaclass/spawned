@@ -6,7 +6,8 @@
 //! ```
 //!
 //! `SPAWNED_FUZZ_RANDOM=n` sets the number of generated inputs (default 64),
-//! decoded as the fuzz target does (with fault-injection steps).
+//! decoded as the fuzz target does (fault-injection steps and the
+//! unified-start generator).
 #![cfg(spawned_sim)]
 
 use spawned_fuzz::{decode_as, execute, Format};
@@ -50,12 +51,17 @@ fn seed_corpus_passes() {
     for path in &entries {
         let bytes = std::fs::read(path).unwrap();
         // Seeds are base-format inputs; the fuzz target reads them with
-        // fault steps, so run both decodings.
+        // fault steps and the start generator, so run every decoding.
         if !check(&path.display().to_string(), &bytes, Format::Base)
             || !check(
                 &format!("{} (faults)", path.display()),
                 &bytes,
                 Format::Faults,
+            )
+            || !check(
+                &format!("{} (start)", path.display()),
+                &bytes,
+                Format::Start,
             )
         {
             failed += 1;
@@ -91,7 +97,7 @@ fn generated_inputs_pass() {
         .unwrap_or(64);
     let mut failed = 0;
     for (i, bytes) in generated(n).iter().enumerate() {
-        if !check(&format!("generated input {i}"), bytes, Format::Faults) {
+        if !check(&format!("generated input {i}"), bytes, Format::Start) {
             failed += 1;
         }
     }
@@ -104,7 +110,7 @@ fn generated_inputs_pass() {
 fn reports_are_per_run() {
     let inputs: Vec<_> = generated(64)
         .iter()
-        .filter_map(|b| decode_as(b, Format::Faults))
+        .filter_map(|b| decode_as(b, Format::Start))
         .collect();
     let alone: Vec<_> = inputs.iter().map(|s| execute(s, None).sites).collect();
     assert!(

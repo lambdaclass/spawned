@@ -3,6 +3,7 @@
 //! so any byte string decodes to a runnable scenario.
 
 use arbitrary::Arbitrary;
+use std::cell::Cell;
 
 /// Most operations a scenario runs; the rest of a long input is ignored.
 pub const MAX_OPS: usize = 64;
@@ -19,8 +20,8 @@ pub struct Scenario {
 }
 
 /// One step: an operation of the base language, or a fault-injection step
-/// (only in the [`Format::Faults`] decoding, so committed inputs of the
-/// base format decode exactly as before).
+/// (only in the [`Format::Faults`] and [`Format::Start`] decodings, so
+/// committed inputs of the base format decode exactly as before).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     Op(Op),
@@ -33,9 +34,62 @@ pub enum Format {
     /// Base operations only: the format of every input committed before
     /// fault injection (`fuzz/seeds`, `fuzz/regressions`).
     Base,
-    /// The fuzz target's format: an operation whose 4-byte discriminant is
-    /// `7 (mod 8)` is a [`FaultOp`] instead; the rest decode as in `Base`.
+    /// An operation whose 4-byte discriminant is `7 (mod 8)` is a
+    /// [`FaultOp`] instead; the rest decode as in `Base` (the fuzz target's
+    /// format before the unified-start generator; the committed `Faults`
+    /// regressions keep their meaning).
     Faults,
+    /// The fuzz target's format: `Faults` plus the unified-start generator
+    /// (design `unified-start.md` 16.4). [`SpawnHow`] decodes every verb,
+    /// placement, name, init timeout and abandonment, [`Hooks`] a
+    /// `started()` outcome and [`WorkerDef`] a factory `Ignore` mask: the
+    /// [`Ext`] fields, which the older formats leave at their defaults
+    /// without reading a byte.
+    Start,
+}
+
+thread_local! {
+    /// The format being decoded on this thread ([`Ext`] reads it).
+    static DECODING: Cell<Format> = const { Cell::new(Format::Base) };
+}
+
+/// The format of the decode in progress on this thread.
+pub fn decoding() -> Format {
+    DECODING.with(Cell::get)
+}
+
+/// A field that exists only in [`Format::Start`]: decoded there, and
+/// `T::default()` without consuming input in the older formats, so their
+/// committed inputs decode exactly as before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ext<T>(pub T);
+
+impl<'a, T: Arbitrary<'a> + Default> Arbitrary<'a> for Ext<T> {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        if decoding() == Format::Start {
+            u.arbitrary().map(Ext)
+        } else {
+            Ok(Ext(T::default()))
+        }
+    }
+    fn size_hint(_depth: usize) -> (usize, Option<usize>) {
+        (0, None)
+    }
+}
+
+/// Restores the thread's decoding format when a decode ends.
+struct Decoding(Format);
+
+impl Decoding {
+    fn set(format: Format) -> Self {
+        Self(DECODING.with(|d| d.replace(format)))
+    }
+}
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        DECODING.with(|d| d.set(self.0));
+    }
 }
 
 impl Scenario {
@@ -43,11 +97,12 @@ impl Scenario {
         mut u: arbitrary::Unstructured<'_>,
         format: Format,
     ) -> arbitrary::Result<Self> {
+        let _format = Decoding::set(format);
         let seed = u.arbitrary()?;
         let sched = u.arbitrary()?;
         let mut ops = Vec::new();
         while !u.is_empty() && ops.len() < MAX_OPS {
-            let fault = format == Format::Faults
+            let fault = format != Format::Base
                 && u.peek_bytes(4)
                     .is_some_and(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) % 8 == 7);
             if fault {
@@ -62,7 +117,9 @@ impl Scenario {
 }
 
 impl<'a> Arbitrary<'a> for Scenario {
+    /// The base format (no fault or start steps).
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let _format = Decoding::set(Format::Base);
         let seed = u.arbitrary()?;
         let sched = u.arbitrary()?;
         let ops: Vec<Op> = u.arbitrary()?;
@@ -112,6 +169,65 @@ pub struct Hooks {
     pub started_sleep: u8,
     /// `>= 200`: `stopped()` sleeps `(v - 200) * 50` ms.
     pub stopped_sleep: u8,
+    /// What `started()` returns ([`Format::Start`] only; ready otherwise).
+    pub init: Ext<InitHooks>,
+}
+
+/// A worker's `started()` beyond sleeping and panicking (unified start 2.3):
+/// what it returns, and the trap flag it sets first.
+#[derive(Arbitrary, Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InitHooks {
+    pub outcome: InitOutcome,
+    /// `ctx.trap_exit(v)` at the top of `started()`.
+    pub trap: Option<bool>,
+}
+
+/// What `started()` returns. Decoded from one byte, ready about half of the
+/// time, so most generated actors live long enough to do something.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InitOutcome {
+    /// `Init::ready()`.
+    #[default]
+    Ready,
+    /// `Init::continue_with(Cont)`: the continuation runs first (L10).
+    Continue,
+    /// `Init::error(..)`: `InitFailed`, the actor ends `Normal`.
+    Error,
+    /// `Init::ignore()`: `Ignored`, the actor ends `Normal`.
+    Ignore,
+    /// `Init::stop(reason)`: `InitExited { reason }`.
+    Stop(Reason),
+    /// A panic in `started()` (as `Hooks` bits 0-2).
+    Panic,
+}
+
+impl<'a> Arbitrary<'a> for InitOutcome {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let v: u8 = u.arbitrary()?;
+        Ok(match v % 16 {
+            0..=6 | 15 => Self::Ready,
+            7..=9 => Self::Continue,
+            10 => Self::Error,
+            11 => Self::Ignore,
+            12 | 13 => Self::Stop(match (v >> 4) % 4 {
+                0 => Reason::Normal,
+                1 => Reason::Shutdown,
+                2 => Reason::Kill,
+                _ => Reason::Panic,
+            }),
+            _ => Self::Panic,
+        })
+    }
+    fn size_hint(_depth: usize) -> (usize, Option<usize>) {
+        (1, Some(1))
+    }
+}
+
+impl InitOutcome {
+    /// `started()` returns ready (or a continuation).
+    pub fn ready(self) -> bool {
+        matches!(self, Self::Ready | Self::Continue)
+    }
 }
 
 /// What a worker does with one `Do` message. Actor operands are indices into
@@ -138,14 +254,135 @@ pub enum Cmd {
     Helper(u8),
 }
 
-#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq)]
+/// How a standalone actor is started (unified start, design 16.4).
+///
+/// [`Format::Start`] decodes every field. The older formats decode their
+/// three original shapes ([`LegacySpawn`]) into it, so their committed
+/// inputs keep their meaning: `Unmanaged` is a `Spawn` with the default
+/// placement, `Managed { group }` a `Spawn` into `Group(group)`, and
+/// `Linked { parent }` an abandoned `Link` from a standalone parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnHow {
-    /// `.spawn()`: unmanaged async actor.
+    Start {
+        verb: Verb,
+        placement: Placement,
+        /// The parent of a `Link`, a `Monitor` or `SameAsParent`.
+        parent: Parent,
+        /// `StartOptions::name`: `fz-reg-start-{v % 3}`.
+        name: Option<u8>,
+        /// `StartOptions::init_timeout`: `10 + 15 * v` ms.
+        init_timeout: Option<u8>,
+        /// When the `Starting` is dropped, if ever (a `Spawn` has no
+        /// waiter).
+        abandon: Abandon,
+    },
+}
+
+/// When a start's wait is abandoned (design 5.4: dropping the `Starting`).
+///
+/// Decoded from one byte: bit 0 clear keeps the wait (the older `bool`),
+/// else `(v >> 1) % 3` picks the moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Abandon {
+    /// The waiter awaits the answer.
+    No,
+    /// Dropped in the call, before any poll.
+    Launch,
+    /// Dropped after its first poll returned pending.
+    AfterPoll,
+    /// Dropped once the child's exit is published while still waiting: a
+    /// diverted notice is then handed on (5.4 "Already diverted").
+    AfterDivert,
+}
+
+impl<'a> Arbitrary<'a> for Abandon {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let v: u8 = u.arbitrary()?;
+        Ok(match (v & 1, (v >> 1) % 3) {
+            (0, _) => Abandon::No,
+            (_, 0) => Abandon::Launch,
+            (_, 1) => Abandon::AfterPoll,
+            _ => Abandon::AfterDivert,
+        })
+    }
+    fn size_hint(_depth: usize) -> (usize, Option<usize>) {
+        (1, Some(1))
+    }
+}
+
+/// The start verb.
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    /// `with_options(..).spawn()`: no waiter (`ready()` observes it).
+    Spawn,
+    /// `start()`.
+    Start,
+    /// `start_link(&parent)`.
+    Link,
+    /// `start_monitor(&parent)`.
+    Monitor,
+}
+
+/// The start's placement option.
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// None: a link or monitor inherits the parent's placement, any other
+    /// verb runs unmanaged on `Backend::Async` (design section 4).
+    Default,
+    /// `group(g)`: an async group of any system.
+    Group(u8),
+    /// `backend(Backend::Async)`.
     Unmanaged,
-    /// `.with_options(group).spawn()`: managed by an `ActorSystem` async group.
+    /// `placement_of(&parent)`.
+    SameAsParent,
+}
+
+/// The population a start's parent index picks from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parent {
+    /// Standalone actors only (the older formats' `Linked`).
+    Standalone(u8),
+    /// Standalone actors, then every running supervised generation.
+    Any(u8),
+}
+
+/// The original `SpawnHow` of the base and fault formats.
+#[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacySpawn {
+    Unmanaged,
     Managed { group: u8 },
-    /// `.start_link(parent)`, its wait abandoned (the 0.8 `start_linked`).
     Linked { parent: u8 },
+}
+
+impl<'a> Arbitrary<'a> for SpawnHow {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        if decoding() == Format::Start {
+            return Ok(Self::Start {
+                verb: u.arbitrary()?,
+                placement: u.arbitrary()?,
+                parent: Parent::Any(u.arbitrary()?),
+                name: u.arbitrary()?,
+                init_timeout: u.arbitrary()?,
+                abandon: u.arbitrary()?,
+            });
+        }
+        let start = |verb, placement, parent| Self::Start {
+            verb,
+            placement,
+            parent: Parent::Standalone(parent),
+            name: None,
+            init_timeout: None,
+            abandon: Abandon::Launch,
+        };
+        Ok(match u.arbitrary()? {
+            LegacySpawn::Unmanaged => start(Verb::Spawn, Placement::Default, 0),
+            LegacySpawn::Managed { group } => start(Verb::Spawn, Placement::Group(group), 0),
+            LegacySpawn::Linked { parent } => start(Verb::Link, Placement::Default, parent),
+        })
+    }
+    fn size_hint(_depth: usize) -> (usize, Option<usize>) {
+        (0, None)
+    }
 }
 
 #[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +412,13 @@ pub struct WorkerDef {
     pub startup_timeout: u8,
     /// `< 200`: default 5 s; else `10 + (v - 200) * 50` ms.
     pub shutdown_timeout: u8,
+    /// Bit `g % 8` set (and not failing or panicking): the factory returns
+    /// `ChildStart::Ignore` for generation `g` ([`Format::Start`] only).
+    pub ignore_mask: Ext<u8>,
+    /// `ChildSpec::options` ([`Format::Start`] only): bit 0 a start-time
+    /// name (`fz-start-{run}-{path}`), bit 1 an `init_timeout` of
+    /// `10 + 15 * ((v >> 2) % 16)` ms, bit 6 a label.
+    pub options: Ext<u8>,
 }
 
 #[derive(Arbitrary, Debug, Clone, PartialEq, Eq)]
@@ -313,8 +557,13 @@ pub enum Op {
 }
 
 impl Hooks {
+    /// `started()` panics: `Hooks` bits 0-2, or the `Panic` outcome.
     pub fn started_panic(&self) -> bool {
-        self.flags & 0b0000_0111 == 0b0000_0111
+        self.flags & 0b0000_0111 == 0b0000_0111 || self.init.0.outcome == InitOutcome::Panic
+    }
+    /// `started()` returns ready (or a continuation).
+    pub fn starts_ready(&self) -> bool {
+        self.init.0.outcome.ready() && !self.started_panic()
     }
     pub fn stopped_panic(&self) -> bool {
         self.flags & 0b0011_1000 == 0b0011_1000
@@ -410,7 +659,7 @@ pub mod site {
     ];
 }
 
-/// A fault-injection step (decoded only in [`Format::Faults`]).
+/// A fault-injection step (decoded in [`Format::Faults`] and [`Format::Start`]).
 #[derive(Arbitrary, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FaultOp {
     /// Arm `sites & mask` (each site about one time in four) for every

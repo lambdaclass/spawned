@@ -11,7 +11,7 @@
 //! have finished. An instance that could not was stopped by its supervisor
 //! (a cohort round, a close or a failure).
 
-use crate::world::{Call, Inst, Outcome, State, SupInst, World};
+use crate::world::{Call, Inst, Outcome, StartAns, State, SupInst, World};
 use spawned_concurrency::{
     supervision::{RestartMode, SupervisorStrategy},
     ExitReason,
@@ -49,8 +49,12 @@ pub fn check(world: &World) {
         restart_justified(&s, sup, &slots, &mut found);
         required_restarts(&s, sup, &slots, &mut found);
         budget_exhaustion(&s, sup, &calls, &mut found);
+        generations_end_after_owned(&s, &slots, &mut found);
         if sup.strategy == SupervisorStrategy::OneForOne {
             backoff_delays(&s, sup, &slots, &mut found);
+            ignored_not_restarted(&s, &slots, &mut found);
+        } else {
+            ignored_restarted_with_cohort(&s, sup, &slots, &mut found);
         }
     }
     timers(&s, &mut found);
@@ -75,7 +79,7 @@ fn could_stop_itself(s: &State, x: &Inst) -> bool {
 /// instance's state (before its exit is published, L6/L7).
 fn ended(s: &State, c: &Call) -> Option<u64> {
     match c.outcome {
-        Outcome::Error | Outcome::Panic => Some(c.seq),
+        Outcome::Error | Outcome::Panic | Outcome::Ignore => Some(c.seq),
         Outcome::Instance(i) => s.insts[i].dropped,
         Outcome::Pending => None,
     }
@@ -83,10 +87,23 @@ fn ended(s: &State, c: &Call) -> Option<u64> {
 
 fn ended_at(s: &State, c: &Call) -> Option<Duration> {
     match c.outcome {
-        Outcome::Error | Outcome::Panic => Some(c.at),
-        Outcome::Instance(i) => s.insts[i].dropped_at,
+        Outcome::Error | Outcome::Panic | Outcome::Ignore => Some(c.at),
+        Outcome::Instance(i) => generation_end(s, i),
         Outcome::Pending => None,
     }
+}
+
+/// S8 (unified start 4.1, `GenerationEndsAfterOwned`): a generation ends
+/// when its instance and every member its scope owns (transitively) are
+/// dropped; the restart's delay runs from there.
+fn generation_end(s: &State, i: usize) -> Option<Duration> {
+    let mut end = s.insts[i].dropped_at?;
+    for (j, x) in s.insts.iter().enumerate() {
+        if x.owner == Some(i) {
+            end = end.max(generation_end(s, j)?);
+        }
+    }
+    Some(end)
 }
 
 /// Siblings whose failure or stop can make `j` collateral: every other slot
@@ -370,6 +387,113 @@ fn backoff_delays(
                 return;
             }
             (lo, hi) = (lo.saturating_add(1), hi.saturating_add(1));
+        }
+    }
+}
+
+/// S8: a slot's next attempt starts only after the previous generation
+/// ended, its owned members included.
+fn generations_end_after_owned(
+    s: &State,
+    slots: &[Vec<&Call>],
+    found: &mut Vec<(&'static str, String)>,
+) {
+    for attempts in slots {
+        for pair in attempts.windows(2) {
+            let Outcome::Instance(i) = pair[0].outcome else {
+                continue;
+            };
+            let (Some(own), Some(end)) = (s.insts[i].dropped_at, generation_end(s, i)) else {
+                continue;
+            };
+            if end > own && pair[1].at < end {
+                found.push((
+                    "S8: a generation was restarted before its owned members ended",
+                    format!(
+                        "{}: restarted at {:?}, generation ended {end:?}",
+                        pair[1].slot, pair[1].at
+                    ),
+                ));
+                return;
+            }
+        }
+    }
+}
+
+/// V1 with `ignore` (unified start 9, `IgnoredNotRestarted`), OneForOne:
+/// an attempt that ended in `ignore` (a factory `ChildStart::Ignore`, or an
+/// instance whose startup committed `Ignored`) leaves the spec with no
+/// process, so nothing restarts it: no later attempt of the slot follows.
+fn ignored_not_restarted(s: &State, slots: &[Vec<&Call>], found: &mut Vec<(&'static str, String)>) {
+    for attempts in slots {
+        for pair in attempts.windows(2) {
+            let ignored = match pair[0].outcome {
+                Outcome::Ignore => true,
+                Outcome::Instance(i) => {
+                    s.insts[i].startup == Some(StartAns::Ignored { pending: false })
+                        || s.insts[i].startup == Some(StartAns::Ignored { pending: true })
+                }
+                _ => false,
+            };
+            if ignored {
+                found.push((
+                    "V1: a OneForOne child was restarted after its start returned ignore",
+                    format!("{} ({:?})", pair[1].slot, pair[0].outcome),
+                ));
+                return;
+            }
+        }
+    }
+}
+
+/// An attempt that ended in `ignore`: a factory `ChildStart::Ignore`, or an
+/// instance whose startup committed `Ignored`.
+fn ignored(s: &State, c: &Call) -> bool {
+    match c.outcome {
+        Outcome::Ignore => true,
+        Outcome::Instance(i) => matches!(s.insts[i].startup, Some(StartAns::Ignored { .. })),
+        _ => false,
+    }
+}
+
+/// V2 with `ignore` (unified start 9, `IgnoreSkippedInCohort`),
+/// OneForAll and RestForOne: a later round that covers an ignored
+/// Permanent child starts it again with the rest of the cohort. A round
+/// rebuilds its children in declaration order from the first one it
+/// covers, so an attempt of an upstream slot `k < j` after slot `j`'s
+/// ignore begins a later round that covers `j` (OneForAll: every slot;
+/// RestForOne: `k` and every later slot). Judged for a round that began
+/// before teardown found the tree settled, without failing: that round
+/// then finished, so `j` was attempted after it began.
+fn ignored_restarted_with_cohort(
+    s: &State,
+    sup: &SupInst,
+    slots: &[Vec<&Call>],
+    found: &mut Vec<(&'static str, String)>,
+) {
+    let (Some(settled), None) = (sup.settled, &sup.failure) else {
+        return;
+    };
+    for (j, attempts) in slots.iter().enumerate() {
+        for c in attempts {
+            if c.mode != RestartMode::Permanent || !ignored(s, c) {
+                continue;
+            }
+            let covering = slots[..j]
+                .iter()
+                .flatten()
+                .filter(|k| k.seq > c.seq && k.seq < settled)
+                .map(|k| k.seq)
+                .min();
+            if let Some(round) = covering {
+                if !attempts.iter().any(|a| a.seq > round) {
+                    found.push((
+                        "V2: a cohort round skipped an ignored Permanent child",
+                        format!("{} ({:?}, {:?})", c.slot, c.outcome, sup.strategy),
+                    ));
+                    return;
+                }
+            }
         }
     }
 }
