@@ -397,6 +397,7 @@ impl<A: Actor> Context<A> {
             monitors: self.shared.monitors.clone(),
             token: self.shared.cancellation_token.clone(),
             placement: self.placement(),
+            scope: self.shared.managed().cloned(),
         }
     }
 

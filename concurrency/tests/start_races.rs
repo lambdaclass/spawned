@@ -316,3 +316,93 @@ async fn a_timer_reaching_the_cell_after_ready_loses() {
         "the late timer killed a ready child"
     );
 }
+
+/// S8 (`OwnerRefusalOnlyOnShutdown`, `PPublish`): a managed parent that
+/// exits `Normal` while its owned linked child is still in `started()`
+/// refuses nothing through its scope; the child gets the `Shutdown` its
+/// scope sends at the parent's publication, held until `started()` returns
+/// (design 2.3). A trapping child commits ready (`Started`) and then ends
+/// `Shutdown` through `stopped()`; a non-trapping one fails its start with
+/// it, as an OTP process in `init/1` dies of an untrapped parent exit.
+#[spawned_macros::sim_test]
+async fn an_owned_child_in_started_gets_shutdown_after_init() {
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("start-races-owned", 4).unwrap();
+    for trap in [true, false] {
+        let parent = TakesExactly(Duration::ZERO)
+            .with_options(&group)
+            .start()
+            .await
+            .unwrap();
+        let (child, entered, release) = Gated::new(trap);
+        let starting = child.start_link(&parent.context());
+        let handle = starting.actor_ref().unwrap().child_handle();
+        entered.await.unwrap();
+        parent.child_handle().stop();
+        assert_eq!(parent.wait_exit().await, ExitReason::Normal);
+        release.send(()).unwrap();
+        let result = starting.await;
+        if trap {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(StartError::InitExited {
+                        reason: ExitReason::Shutdown(None),
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(handle.wait_exit_async().await, ExitReason::Shutdown(None));
+    }
+    assert!(system.shutdown(LIMIT).await.complete);
+}
+
+/// A managed parent that traps exits and whose `stopped()` waits on a gate.
+struct StuckParent {
+    gate: Mutex<Option<oneshot::Receiver<()>>>,
+}
+impl Actor for StuckParent {
+    async fn stopped(&mut self, _: &Context<Self>) {
+        let gate = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.await;
+        }
+    }
+}
+
+/// S8 deadlines: the scope deadline is anchored at the parent's exit begin,
+/// so a parent stuck in `stopped()` (never published, so its members get no
+/// polite `Shutdown`) delays nothing: at its `shutdown_timeout` (5 s) its
+/// owned member is killed.
+#[spawned_macros::sim_test]
+async fn a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline() {
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("start-races-stuck", 4).unwrap();
+    let (release, gate) = oneshot::channel();
+    let parent = StuckParent {
+        gate: Mutex::new(Some(gate)),
+    }
+    .with_options(&group)
+    .start()
+    .await
+    .unwrap();
+    let child = TakesExactly(Duration::ZERO)
+        .start_link(&parent.context())
+        .await
+        .unwrap();
+    let began = spawned_rt::time::Instant::now();
+    parent.child_handle().stop();
+    assert_eq!(child.wait_exit().await, ExitReason::Killed);
+    assert!(
+        began.elapsed() >= Duration::from_secs(5),
+        "killed before the deadline"
+    );
+    assert!(parent.child_handle().is_alive(), "the parent was not stuck");
+    release.send(()).unwrap();
+    parent.wait_exit().await;
+    assert!(system.shutdown(LIMIT).await.complete);
+}

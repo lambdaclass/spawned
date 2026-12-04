@@ -860,12 +860,28 @@ Checked by: [`execution_groups::ambient_actor_started_inside_group_is_unmanaged_
 child is placed in its parent's placement (its group and pinned shard, or its
 backend) unless the start names one; `spawn` and `start` never inherit
 (`placement_of(&ctx)` opts in). A closed or full inherited group fails the
-start (`Closed`, `Capacity`), with no fallback. Scope ownership of linked
-children (design S8) is not implemented yet.
+start (`Closed`, `Capacity`), with no fallback.
 Checked by: `Start!InheritedPlacement`, `Start!AdmittedOnlyOpen`,
 `Start!CapacityRespected` (TLC); start trace
 `inherited_thread_group_capacity` and its control "linked child not in its
 parent's group"; [`start_contract`][start_contract]`::tasks_mode::{link_and_monitor_inherit_the_parents_group, inherited_start_into_full_thread_group_fails_capacity}`.
+
+**S8. Linked children owned by the parent's scope (v0.9).** A `start_link`
+child of a managed parent, admitted to a group of the parent's system, is
+owned by the parent's scope (ownership is transitive); a `start_monitor`
+child, an unmanaged one and one in another system are linked only, as in
+OTP. Ownership is attached in the start's commit, under the parent's exit
+request and its ancestor's admission gate (closed: `Closed`). At the
+parent's publication every live member not already exiting gets the parent
+exit as `Shutdown` (E3), unless an abnormal parent reason reaches it through
+its link: so a `Normal` parent exit, which alone leaves a linked child
+running, ends its owned members. From the parent's exit begin, at its
+`shutdown_timeout`, every live member is killed, exiting ones included. The
+parent's generation, and its group slot, end only once every member's has.
+Checked by: `Start!OwnedOnlyWhileOwnerOpen`, `Start!OwnerRefusalOnlyOnShutdown`,
+`Start!GenDoneMeansOwnedDone`, `Start!DeadlineKillsAllOwned`,
+`Start!ParentSlotHeld`, liveness `Start!OwnedScopeFinishes` (TLC,
+`MCStartScope`); simulator races [`start_races`][start_races]`::{an_owned_child_in_started_gets_shutdown_after_init, a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline}`; [`start_scope`][start_scope]`::{normal_parent_exit_shuts_owned_children_down, abnormal_parent_reason_is_not_replaced, unowned_children_survive_a_normal_parent_exit, ownership_is_transitive, generation_waits_for_owned_members, scope_deadline_kills_a_lingering_member}`.
 
 **S9. Start-time names (v0.9).** `StartOptions::name(Name<A>)` registers the
 name in the start's commit (a clash is `AlreadyStarted` with the holder's
@@ -1287,6 +1303,8 @@ own cost is measured, not gated (`benches/introspection_overhead.rs` and the
 gate's driver built with `--features introspection`; numbers in the design).
 
 [start_contract]: ../../concurrency/tests/start_contract.rs
+[start_scope]: ../../concurrency/tests/start_scope.rs
+[start_races]: ../../concurrency/tests/start_races.rs
 [start_trace]: ../../concurrency/tests/start_trace.rs
 [deferred_replies]: ../../concurrency/tests/deferred_replies.rs
 [deadline_service]: ../../concurrency/tests/deadline_service.rs
