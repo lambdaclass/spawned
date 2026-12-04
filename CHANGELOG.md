@@ -22,7 +22,10 @@
   without `SPAWNED_FAILPOINTS_SEED` seeds from the world's entropy stream,
   not the wall clock. New CI check `scripts/check-sim-rerun.py` (S2) runs
   the trace suites twice with the same seeds and compares the trace bytes;
-  `scripts/run-sim-tests.py` gains `--features` and `--trace-dir`.
+  `scripts/run-sim-tests.py` gains `--features`, `--skip` and `--trace-dir`.
+  The `sim` job's lifecycle-trace step (#342) is dropped: `sim-rerun`'s
+  first run is the same run (each simulated trace binary in one process,
+  seeds 0-7, with `lifecycle-trace,failpoints`).
   `PendingReplies::drain` already drains in insertion order (0.8, #261).
   Production builds are unchanged (the id seam is the same `fetch_add`). (#340)
 

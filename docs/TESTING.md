@@ -836,14 +836,12 @@ instead of hanging the binary. Failing seeds leave their decision tapes in the
 `sim-tapes` artifact. The run takes under a minute after the build; the
 seed counts are the defaults (8 per `sim_test`, 200 for the `sim.rs`
 sweeps, 64 for the `supervision_races` sweep, which also asserts that some
-seed reached its window). A further step runs the simulated trace suites
-(`supervision_trace`, `cohort_trace`, `tree_trace`, `coordinator_trace`,
-`nested_supervision`) built with `lifecycle-trace,failpoints`, each binary in
-one process with `--test-threads 1` (recordings are process-wide): the step
-above compiles recording out, and a test can wrongly assume what its trace
-shows (`trace_unpublished_generation_killed_or_stuck` failed seed 2 that
-way). It adds one build of `spawned-concurrency` with those features and
-about 15 s of tests. Larger sweeps (`SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_ITERATIONS`, the
+seed reached its window). This run compiles lifecycle recording out; the
+simulated trace suites built with `lifecycle-trace,failpoints` run in the
+`sim-rerun` job ([Same-seed reruns (S2)](#same-seed-reruns-s2)), whose first
+run is each of those binaries in one process over seeds 0-7: a test can
+wrongly assume what its trace shows (`trace_unpublished_generation_killed_or_stuck`
+failed seed 2 that way, #342). Larger sweeps (`SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_ITERATIONS`, the
 ignored `explore_budget_table`) stay manual. Same run locally:
 
 ```sh
@@ -887,10 +885,8 @@ check that nothing else (clock, entropy, an unordered walk) leaks into a
 run. Planting a process-global counter back (`TraceId::next` as a plain
 `fetch_add`) fails the check on both tree traces. Both runs take about 10 s
 after the build (four processes at a time, as in CI).
-`supervision_trace::trace_unpublished_generation_killed_or_stuck` is skipped:
-its seed 2 fails under the cfg with lifecycle-trace ("CleanupStuck was not
-recorded"), on `main` too: the test shuts down before the replacement's
-first poll (fixed by #342, after which the skip goes). The `#[tokio::test]` trace binaries (`lifecycle_trace`,
+The first run is also the simulated trace suites' only run with
+lifecycle-trace (the `sim` job compiles recording out). The `#[tokio::test]` trace binaries (`lifecycle_trace`,
 `reply_trace`, `job_trace`, `coverage_trace`, `disposal_trace`) are not
 simulated suites and hang or fail under the cfg; `start_trace` and
 `introspection_trace` are compiled out there. Same run locally:
@@ -899,8 +895,7 @@ simulated suites and hang or fail under the cfg; `start_trace` and
 RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim-rerun \
   python3 scripts/check-sim-rerun.py --jobs 4 --timeout 120 \
     --test supervision_trace --test cohort_trace --test tree_trace \
-    --test coordinator_trace --test nested_supervision \
-    --skip supervision_trace::trace_unpublished_generation_killed_or_stuck
+    --test coordinator_trace --test nested_supervision
 ```
 
 `--out DIR` keeps both runs' traces; on a difference the script prints the
