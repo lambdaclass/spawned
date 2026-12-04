@@ -9,7 +9,7 @@ For the 0.8 release, add it as a development dependency:
 
 ```toml
 [dev-dependencies]
-spawned-test = "0.8"
+spawned-test = "0.9"
 ```
 
 - `tasks::Mock` and `threads::Mock` reply from per-message closures and record

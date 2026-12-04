@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 — unreleased (date set at tagging)
 
 - Client qualification judges `messages_rejected` against the paired control
   (binomial test on the candidate's share of handled messages,
