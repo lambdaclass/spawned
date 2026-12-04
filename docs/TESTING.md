@@ -828,7 +828,14 @@ instead of hanging the binary. Failing seeds leave their decision tapes in the
 `sim-tapes` artifact. The run takes under a minute after the build; the
 seed counts are the defaults (8 per `sim_test`, 200 for the `sim.rs`
 sweeps, 64 for the `supervision_races` sweep, which also asserts that some
-seed reached its window). Larger sweeps (`SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_ITERATIONS`, the
+seed reached its window). A further step runs the simulated trace suites
+(`supervision_trace`, `cohort_trace`, `tree_trace`, `coordinator_trace`,
+`nested_supervision`) built with `lifecycle-trace,failpoints`, each binary in
+one process with `--test-threads 1` (recordings are process-wide): the step
+above compiles recording out, and a test can wrongly assume what its trace
+shows (`trace_unpublished_generation_killed_or_stuck` failed seed 2 that
+way). It adds one build of `spawned-concurrency` with those features and
+about 15 s of tests. Larger sweeps (`SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_ITERATIONS`, the
 ignored `explore_budget_table`) stay manual. Same run locally:
 
 ```sh
