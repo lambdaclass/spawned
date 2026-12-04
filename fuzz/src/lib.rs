@@ -152,9 +152,15 @@ pub fn decode(bytes: &[u8]) -> Option<Scenario> {
     decode_as(bytes, Format::Base)
 }
 
-/// Decode an input the way the fuzz target does ([`Format::Faults`]).
+/// Decode an input of the fault format ([`Format::Faults`]: the fuzz
+/// target's format before the unified-start generator).
 pub fn decode_faults(bytes: &[u8]) -> Option<Scenario> {
     decode_as(bytes, Format::Faults)
+}
+
+/// Decode an input the way the fuzz target does ([`Format::Start`]).
+pub fn decode_start(bytes: &[u8]) -> Option<Scenario> {
+    decode_as(bytes, Format::Start)
 }
 
 pub fn decode_as(bytes: &[u8], format: Format) -> Option<Scenario> {
@@ -171,9 +177,14 @@ pub fn assert_passes(input: &[u8], tape: Option<&str>) {
     assert_passes_as(input, tape, Format::Base);
 }
 
-/// [`assert_passes`] for an input of the fuzz target's format.
+/// [`assert_passes`] for an input of the fault format.
 pub fn assert_passes_faults(input: &[u8], tape: Option<&str>) {
     assert_passes_as(input, tape, Format::Faults);
+}
+
+/// [`assert_passes`] for an input of the fuzz target's format.
+pub fn assert_passes_start(input: &[u8], tape: Option<&str>) {
+    assert_passes_as(input, tape, Format::Start);
 }
 
 fn assert_passes_as(input: &[u8], tape: Option<&str>, format: Format) {

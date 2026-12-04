@@ -11,7 +11,7 @@
 //! have finished. An instance that could not was stopped by its supervisor
 //! (a cohort round, a close or a failure).
 
-use crate::world::{Call, Inst, Outcome, State, SupInst, World};
+use crate::world::{Call, Inst, Outcome, StartAns, State, SupInst, World};
 use spawned_concurrency::{
     supervision::{RestartMode, SupervisorStrategy},
     ExitReason,
@@ -49,8 +49,10 @@ pub fn check(world: &World) {
         restart_justified(&s, sup, &slots, &mut found);
         required_restarts(&s, sup, &slots, &mut found);
         budget_exhaustion(&s, sup, &calls, &mut found);
+        generations_end_after_owned(&s, &slots, &mut found);
         if sup.strategy == SupervisorStrategy::OneForOne {
             backoff_delays(&s, sup, &slots, &mut found);
+            ignored_not_restarted(&s, &slots, &mut found);
         }
     }
     timers(&s, &mut found);
@@ -75,7 +77,7 @@ fn could_stop_itself(s: &State, x: &Inst) -> bool {
 /// instance's state (before its exit is published, L6/L7).
 fn ended(s: &State, c: &Call) -> Option<u64> {
     match c.outcome {
-        Outcome::Error | Outcome::Panic => Some(c.seq),
+        Outcome::Error | Outcome::Panic | Outcome::Ignore => Some(c.seq),
         Outcome::Instance(i) => s.insts[i].dropped,
         Outcome::Pending => None,
     }
@@ -83,10 +85,23 @@ fn ended(s: &State, c: &Call) -> Option<u64> {
 
 fn ended_at(s: &State, c: &Call) -> Option<Duration> {
     match c.outcome {
-        Outcome::Error | Outcome::Panic => Some(c.at),
-        Outcome::Instance(i) => s.insts[i].dropped_at,
+        Outcome::Error | Outcome::Panic | Outcome::Ignore => Some(c.at),
+        Outcome::Instance(i) => generation_end(s, i),
         Outcome::Pending => None,
     }
+}
+
+/// S8 (unified start 4.1, `GenerationEndsAfterOwned`): a generation ends
+/// when its instance and every member its scope owns (transitively) are
+/// dropped; the restart's delay runs from there.
+fn generation_end(s: &State, i: usize) -> Option<Duration> {
+    let mut end = s.insts[i].dropped_at?;
+    for (j, x) in s.insts.iter().enumerate() {
+        if x.owner == Some(i) {
+            end = end.max(generation_end(s, j)?);
+        }
+    }
+    Some(end)
 }
 
 /// Siblings whose failure or stop can make `j` collateral: every other slot
@@ -370,6 +385,61 @@ fn backoff_delays(
                 return;
             }
             (lo, hi) = (lo.saturating_add(1), hi.saturating_add(1));
+        }
+    }
+}
+
+/// S8: a slot's next attempt starts only after the previous generation
+/// ended, its owned members included.
+fn generations_end_after_owned(
+    s: &State,
+    slots: &[Vec<&Call>],
+    found: &mut Vec<(&'static str, String)>,
+) {
+    for attempts in slots {
+        for pair in attempts.windows(2) {
+            let Outcome::Instance(i) = pair[0].outcome else {
+                continue;
+            };
+            let (Some(own), Some(end)) = (s.insts[i].dropped_at, generation_end(s, i)) else {
+                continue;
+            };
+            if end > own && pair[1].at < end {
+                found.push((
+                    "S8: a generation was restarted before its owned members ended",
+                    format!(
+                        "{}: restarted at {:?}, generation ended {end:?}",
+                        pair[1].slot, pair[1].at
+                    ),
+                ));
+                return;
+            }
+        }
+    }
+}
+
+/// V1 with `ignore` (unified start 9, `IgnoredNotRestarted`), OneForOne:
+/// an attempt that ended in `ignore` (a factory `ChildStart::Ignore`, or an
+/// instance whose startup committed `Ignored`) leaves the spec with no
+/// process, so nothing restarts it: no later attempt of the slot follows.
+fn ignored_not_restarted(s: &State, slots: &[Vec<&Call>], found: &mut Vec<(&'static str, String)>) {
+    for attempts in slots {
+        for pair in attempts.windows(2) {
+            let ignored = match pair[0].outcome {
+                Outcome::Ignore => true,
+                Outcome::Instance(i) => {
+                    s.insts[i].startup == Some(StartAns::Ignored { pending: false })
+                        || s.insts[i].startup == Some(StartAns::Ignored { pending: true })
+                }
+                _ => false,
+            };
+            if ignored {
+                found.push((
+                    "V1: a OneForOne child was restarted after its start returned ignore",
+                    format!("{} ({:?})", pair[1].slot, pair[0].outcome),
+                ));
+                return;
+            }
         }
     }
 }

@@ -6,21 +6,23 @@
 use crate::fault::{Answer, Bomb, Fx};
 use crate::scenario::*;
 use crate::world::{
-    factory_call, factory_outcome, now, Act, Do, Outcome, Sites, SupInst, TimerRec, TimerTag,
-    Worker, World,
+    factory_call, factory_outcome, holder, now, reason, start_prefix, Act, Do, Outcome, Sites,
+    StartAns, StartRec, SupInst, TimerRec, TimerTag, Worker, World,
 };
 use spawned_concurrency::{
+    introspection::Placement as Placed,
     registry,
     supervision::{
-        Backoff, ChildSpec, ChildState, FactoryContext, RestartMode, SupervisedChild,
+        Backoff, ChildSpec, ChildStart, ChildState, FactoryContext, RestartMode, SupervisedChild,
         SupervisedSupervisor, Supervisor, SupervisorBuilder, SupervisorConfig, SupervisorError,
         SupervisorSpec, SupervisorStrategy,
     },
     system::{ActorSystem, ExecutionGroup, ShutdownReport},
     tasks::{
-        send_after, send_interval, Actor, ActorRef, ActorStart, Context, Handler, TimerHandle,
+        send_after, send_interval, Actor, ActorRef, ActorStart, Backend, Context, Handler, Name,
+        StartOptions, Starting, TimerHandle,
     },
-    ActorError, ActorId, ChildHandle, Down, ExitReason, PendingReply,
+    ActorError, ActorId, ChildHandle, Down, ExitReason, MonitorRef, PendingReply, StartError,
 };
 use spawned_rt::tasks::{self as rt, sim, JoinHandle};
 use std::{
@@ -45,6 +47,9 @@ const MAX_TIMERS: usize = 16;
 const MAX_MONITORS: usize = 128;
 const MAX_PENDING: usize = 16;
 const REGISTERED_PREFIX: &str = "fz-reg-";
+/// How far apart an init timeout and `started()`'s sleep must be for the
+/// plan to predict which wins.
+const TIMER_MARGIN_MS: u64 = 100;
 
 /// What one run leaves for its caller (`crate::Run`): violation details
 /// and injection-site statistics. Each `execute` owns its own (the simulator
@@ -110,7 +115,22 @@ struct LinkRec {
     trap_a: bool,
     trap_b: bool,
     unlinked: bool,
+    /// The `start_link` that made it (`a` the parent, `b` the child): its
+    /// record in [`crate::world::State::starts`].
+    start: Option<usize>,
 }
+
+/// A start's waiter task: the answer and, for `start_monitor`, its monitor.
+type Waiter = JoinHandle<()>;
+
+/// What a start verb returned in the call: the committed child and, unless
+/// the wait was abandoned or the verb never waits, the wait itself.
+type Launched = (
+    ActorRef<Worker>,
+    Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = (StartAns, Option<MonitorRef>)> + Send>>,
+    >,
+);
 
 type Reply = (u64, u64, Duration, Result<u64, ActorError>);
 
@@ -148,6 +168,13 @@ struct Driver {
     /// owner exits, so they are collected after teardown.
     fx_pending: Vec<JoinHandle<FxReply>>,
     fx_timers: Vec<TimerHandle>,
+    /// Waiting starts, collected at the next fence (their answers come at
+    /// readiness, or after the child's publication).
+    waiters: Vec<Waiter>,
+    /// Starts whose answers the fence already took into account.
+    settled_starts: usize,
+    /// Instances of refused starts (nothing of them may ever run).
+    refused: Vec<usize>,
 }
 
 /// nonce, timeout (None: unbounded), elapsed, outcome.
@@ -217,6 +244,7 @@ pub async fn run_body_reporting(
     driver.teardown().await;
     trace(|| "leak checks".into());
     drop(driver);
+    startup_checks(&world).await;
     // Published exit reasons, then release the handles before leak checks.
     {
         let mut s = world.lock();
@@ -262,11 +290,12 @@ fn trace(what: impl FnOnce() -> String) {
 /// After teardown: every worker state dropped, no registration left, and
 /// the simulator's task table back to where the run began.
 async fn leaks(world: &World, baseline: usize) {
+    let starts = start_prefix(world);
     let clean = |w: &World| {
         let live = w.lock().live_total;
         let names = registry::registered()
             .into_iter()
-            .filter(|n| n.starts_with(REGISTERED_PREFIX))
+            .filter(|n| n.starts_with(REGISTERED_PREFIX) || n.starts_with(&starts))
             .count();
         (live, names, sim::stats().tasks)
     };
@@ -364,15 +393,6 @@ async fn monitor_release_probe(world: &World) {
     let _ = rt::timeout(LONG, target.wait_exit()).await;
 }
 
-fn reason(r: Reason) -> ExitReason {
-    match r {
-        Reason::Normal => ExitReason::Normal,
-        Reason::Shutdown => ExitReason::Shutdown(None),
-        Reason::Kill => ExitReason::Kill,
-        Reason::Panic => ExitReason::Panic("fuzz: injected stop".into()),
-    }
-}
-
 fn restart_mode(v: u8) -> RestartMode {
     match v % 3 {
         0 => RestartMode::Permanent,
@@ -449,6 +469,11 @@ fn worker_spec(
                 factory_outcome(&world, call, Outcome::Panic);
                 panic!("fuzz: injected factory panic");
             }
+            // Unified start 9: a factory `Ignore` is the child's `ignore`.
+            if def.ignore_mask.0 & bit != 0 {
+                factory_outcome(&world, call, Outcome::Ignore);
+                return Ok(ChildStart::Ignore);
+            }
             let hooks = if def.hook_mask & bit != 0 {
                 def.hooks
             } else {
@@ -457,7 +482,7 @@ fn worker_spec(
             let worker = Worker::new(&world, Some(path), hooks);
             Worker::arm(&world, worker.instance());
             factory_outcome(&world, call, Outcome::Instance(worker.instance()));
-            Ok(worker)
+            Ok(ChildStart::Actor(worker))
         }
     })
     .restart(mode)
@@ -495,6 +520,9 @@ impl Driver {
             unlinks: Vec::new(),
             fx_pending: Vec::new(),
             fx_timers: Vec::new(),
+            waiters: Vec::new(),
+            settled_starts: 0,
+            refused: Vec::new(),
         };
         driver.new_system();
         driver
@@ -787,6 +815,7 @@ impl Driver {
                     b: pb,
                     at: self.op,
                     unlinked: linker_exited,
+                    start: None,
                 });
             }
             Op::Unlink { a, b } => {
@@ -866,6 +895,23 @@ impl Driver {
                 }
                 if aref.context().exit_pending() {
                     self.trap_unknown.insert(aref.id());
+                }
+                // A `started()` that sets the flag itself (`InitHooks::trap`)
+                // and has not run yet overrides this call later: the flag is
+                // then not the driver's to know.
+                let standalone = self
+                    .actors
+                    .iter()
+                    .find(|a| a.aref.id() == aref.id())
+                    .map(|a| a.instance);
+                let racing = {
+                    let s = self.world.lock();
+                    standalone
+                        .or_else(|| s.instance_of(aref.id()))
+                        .is_some_and(|i| s.insts[i].started_end.is_none() && s.insts[i].init_trap)
+                };
+                if racing {
+                    self.world.lock().uncertain.insert(aref.id());
                 }
                 aref.context().trap_exit(on);
                 self.traps.insert(aref.id(), (on, self.op));
@@ -989,85 +1035,383 @@ impl Driver {
         }
     }
 
+    /// A standalone start (unified start, design 16.4): any verb, placement,
+    /// name, init timeout and abandonment. Stage 1 runs in the call, so the
+    /// commit's checks run here; a waiting start's answer is collected by a
+    /// task of its own and checked at the next fence.
     fn spawn(&mut self, how: SpawnHow, hooks: Hooks) {
+        let SpawnHow::Start {
+            verb,
+            placement,
+            parent,
+            name,
+            init_timeout,
+            abandon,
+        } = how;
         if self.actors.len() >= MAX_ACTORS {
             return;
         }
-        let worker = Worker::new(&self.world, None, hooks);
-        let instance = worker.instance();
-        let (aref, sys) = match how {
-            SpawnHow::Unmanaged => (worker.spawn(), None),
-            SpawnHow::Managed { group } => {
+        let needs_parent =
+            matches!(verb, Verb::Link | Verb::Monitor) || placement == Placement::SameAsParent;
+        let parent = if needs_parent {
+            match parent {
+                Parent::Standalone(i) => (!self.actors.is_empty())
+                    .then(|| self.actors[i as usize % self.actors.len()].aref.clone()),
+                Parent::Any(i) => self.pick(i),
+            }
+        } else {
+            None
+        };
+        // Without a parent: a plain start (the older formats' `Linked` with
+        // no actor yet was a bare `spawn`).
+        let (verb, placement) = match &parent {
+            Some(_) => (verb, placement),
+            None => (
+                match verb {
+                    Verb::Link | Verb::Monitor => Verb::Spawn,
+                    v => v,
+                },
+                match placement {
+                    Placement::SameAsParent => Placement::Default,
+                    p => p,
+                },
+            ),
+        };
+        // The parent's placement and system, read before the start.
+        let standalone_parent = parent
+            .as_ref()
+            .and_then(|p| self.actors.iter().find(|a| a.aref.id() == p.id()));
+        let parent_inst = standalone_parent.map(|a| a.instance).or_else(|| {
+            parent
+                .as_ref()
+                .and_then(|p| self.world.lock().instance_of(p.id()))
+        });
+        let parent_placed = parent.as_ref().map(|p| p.info().placement);
+        let parent_sys = match standalone_parent {
+            Some(a) => a.sys,
+            None => parent_placed.as_ref().and_then(system_of),
+        };
+        let mut options = StartOptions::<Worker>::new();
+        let (explicit, explicit_sys) = match placement {
+            Placement::Default => (None, None),
+            Placement::Group(g) => {
                 let groups = self.all_groups();
                 if groups.is_empty() {
                     return;
                 }
-                let (sys, group) = &groups[group as usize % groups.len()];
-                match worker.with_options(group).spawn() {
-                    Ok(aref) => {
-                        if self.systems[*sys].shut {
-                            self.violate(
-                                "S1: start_on admitted an actor after system shutdown",
-                                format!("system {sys}"),
-                            );
-                        }
-                        (aref, Some(*sys))
-                    }
-                    Err(_) => return,
-                }
+                let (sys, group) = &groups[g as usize % groups.len()];
+                options = options.group(group);
+                let name = group.name().unwrap_or_default();
+                (Some(Placed::Group { name }), Some(*sys))
             }
-            SpawnHow::Linked { parent } => {
-                if self.actors.is_empty() {
-                    (worker.spawn(), None)
-                } else {
-                    let parent = &self.actors[parent as usize % self.actors.len()];
-                    // 0.9: start_link inherits the parent's placement, so a
-                    // managed parent's child joins its system (and its
-                    // shutdown is a stop cause).
-                    let parent_sys = parent.sys;
-                    let parent = parent.aref.clone();
-                    // 0.9 start_link, its wait abandoned at once: the 0.8
-                    // non-waiting start_linked. A parent whose exit began
-                    // refuses it (ParentExited): nothing is created.
-                    let aref = match worker.start_link(&parent.context()).actor_ref() {
-                        Ok(aref) => aref,
-                        Err(_) => return,
-                    };
-                    self.may_stop(parent.id());
-                    self.may_stop(aref.id());
-                    // S8: a managed parent's start_link child joins its
-                    // system's group and is owned by the parent's scope.
-                    if parent_sys.is_some() {
-                        self.owners.insert(aref.id(), parent.id());
-                    }
-                    self.links.push(LinkRec {
-                        trap_a: self.traps.get(&parent.id()).is_some_and(|t| t.0),
-                        trap_b: false,
-                        a: parent,
-                        b: aref.clone(),
-                        at: self.op,
-                        unlinked: false,
-                    });
-                    (aref, parent_sys)
-                }
+            Placement::Unmanaged => {
+                options = options.backend(Backend::Async);
+                (Some(Placed::Async), None)
+            }
+            Placement::SameAsParent => {
+                let p = parent.as_ref().expect("SameAsParent has a parent");
+                options = options.placement_of(&p.context());
+                (parent_placed.clone(), parent_sys)
+            }
+        };
+        // Design section 4: an explicit placement, else the parent's for a
+        // link or a monitor, else unmanaged `Async`. A plain start never
+        // inherits.
+        let inherits = matches!(verb, Verb::Link | Verb::Monitor);
+        let (expected, sys) = match (&explicit, inherits) {
+            (Some(p), _) => (p.clone(), explicit_sys),
+            (None, true) => (parent_placed.clone().unwrap_or(Placed::Async), parent_sys),
+            (None, false) => (Placed::Async, None),
+        };
+        // S8 (design 4.1): a managed parent's `start_link` child admitted to
+        // a group of the parent's system is owned by the parent's scope.
+        let owned = verb == Verb::Link && parent_sys.is_some() && sys == parent_sys;
+        // An owned child of a supervised generation (or of its owned
+        // members) counts under the generation's slot: V3 and V9 then see
+        // a generation end only after its owned members (S8).
+        let parent_slot = parent_inst.and_then(|i| self.world.lock().insts[i].slot.clone());
+        let slot = match (owned, parent_slot) {
+            (true, Some(slot)) => Some(format!("{slot}/o{}", self.op)),
+            _ => None,
+        };
+        let name = name.map(|v| format!("{}{}", start_prefix(&self.world), v % 3));
+        if let Some(n) = &name {
+            options = options.name(Name::from_string(n.clone()));
+        }
+        let timeout_ms = init_timeout.map(|v| 10 + 15 * v as u64);
+        if let Some(ms) = timeout_ms {
+            options = options.init_timeout(Duration::from_millis(ms));
+        }
+        let worker = Worker::new(&self.world, slot.clone(), hooks);
+        let instance = worker.instance();
+        let starter = worker.with_options(options);
+        let waits = verb != Verb::Spawn && !abandon;
+        let parent_ctx = || {
+            parent
+                .as_ref()
+                .expect("a link or monitor has a parent")
+                .context()
+        };
+        let launched: Result<Launched, StartError> = match verb {
+            Verb::Spawn => starter.spawn().map(|a| (a, None)),
+            Verb::Start => waiting(starter.start(), waits, |_| None),
+            Verb::Link => waiting(starter.start_link(&parent_ctx()), waits, |_| None),
+            Verb::Monitor => waiting(starter.start_monitor(&parent_ctx()), waits, |(_, m)| {
+                Some(*m)
+            }),
+        };
+        let (aref, wait) = match launched {
+            Ok(launched) => launched,
+            Err(error) => {
+                let owner_closable = owned && slot.is_some();
+                self.refused_start(
+                    error,
+                    instance,
+                    verb,
+                    parent.as_ref(),
+                    sys,
+                    owner_closable,
+                    name.as_deref(),
+                );
+                return;
             }
         };
         Worker::arm(&self.world, instance);
-        if hooks.started_panic() {
-            self.may_stop(aref.id());
+        let id = aref.id();
+        {
+            let mut s = self.world.lock();
+            s.insts[instance].committed = Some(id);
+            if owned {
+                // A committed member only: a refused start owns nothing.
+                s.insts[instance].owner = parent_inst;
+            }
+            s.insts[instance].name = name.clone();
+            if let Some(n) = &name {
+                s.names.insert(id, n.clone());
+            }
         }
-        self.handles.insert(aref.id(), aref.child_handle());
+        if let Some(sys) = sys {
+            if self.systems[sys].shut {
+                self.violate(
+                    "S1: start_on admitted an actor after system shutdown",
+                    format!("system {sys}"),
+                );
+            }
+        }
+        // S7 (design 4, `InheritedPlacement`): the explicit placement, else
+        // the parent's for a link or a monitor, else unmanaged `Async`.
+        let placed = aref.info().placement;
+        if placed != expected {
+            self.violate(
+                "S7: a start ran in another placement than its options and verb give",
+                format!(
+                    "w{instance} {verb:?} {placement:?}: expected {expected:?}, ran {placed:?}"
+                ),
+            );
+        }
+        // S9 (design 7, `NameUnique`, `NoOverlapOnReuse`): the name names
+        // the new holder from its commit, and no earlier holder's state is
+        // still alive (its name is released only after destruction).
+        if let Some(n) = &name {
+            let now = holder(n);
+            if now != Some(id) {
+                self.violate(
+                    "S9: a committed start-time name does not name its holder",
+                    format!("w{instance} {n}: {now:?}"),
+                );
+            }
+            let s = self.world.lock();
+            let alive: Vec<usize> = s
+                .starts
+                .iter()
+                .filter(|r| r.name.as_deref() == Some(n) && r.id.is_some())
+                .map(|r| r.instance)
+                .filter(|&i| s.insts[i].dropped.is_none())
+                .collect();
+            drop(s);
+            if !alive.is_empty() {
+                self.violate(
+                    "S9: a name was committed while an earlier holder's state was alive",
+                    format!("w{instance} {n}: earlier w{alive:?}"),
+                );
+            }
+        }
+        let index = {
+            let mut s = self.world.lock();
+            let parent_settled = parent_inst.is_some_and(|i| s.insts[i].started_end.is_some());
+            s.starts.push(StartRec {
+                op: self.op,
+                verb,
+                instance,
+                id: Some(id),
+                handle: Some(aref.child_handle()),
+                parent: parent.as_ref().map(|p| p.child_handle()),
+                name,
+                timeout_ms,
+                waited: wait.is_some(),
+                answer: None,
+                downs: Vec::new(),
+                causes: 0,
+                parent_causes: 0,
+                parent_settled,
+                hooks,
+            });
+            s.starts.len() - 1
+        };
+        // Stop causes the start itself brings.
+        if let (Verb::Link, Some(p)) = (verb, &parent) {
+            self.may_stop(p.id());
+            self.may_stop(id);
+            if owned {
+                self.owners.insert(id, p.id());
+            }
+            let trap = |d: &Self, id| d.traps.get(&id).is_some_and(|t| t.0);
+            self.links.push(LinkRec {
+                trap_a: trap(self, p.id()),
+                trap_b: hooks.init.0.trap == Some(true),
+                a: p.clone(),
+                b: aref.clone(),
+                at: self.op,
+                unlinked: false,
+                start: Some(index),
+            });
+        }
+        if !hooks.starts_ready() {
+            self.may_stop(id);
+        }
+        if timeout_ms.is_some() {
+            // The init timer may kill it (row 1).
+            self.may_stop(id);
+        }
+        if let Some(on) = hooks.init.0.trap {
+            self.traps.insert(id, (on, self.op));
+        }
+        self.handles.insert(id, aref.child_handle());
         if let Some(sys) = sys {
             if self.systems[sys].shut || self.systems[sys].system.is_none() {
-                self.may_stop(aref.id());
+                self.may_stop(id);
             }
             self.units.push((sys, Unit::Actor(self.actors.len())));
+        }
+        {
+            let mut s = self.world.lock();
+            let causes = s.causes.get(&id).copied().unwrap_or(0);
+            let parent_causes = parent
+                .as_ref()
+                .and_then(|p| s.causes.get(&p.id()).copied())
+                .unwrap_or(0);
+            s.starts[index].causes = causes;
+            s.starts[index].parent_causes = parent_causes;
+        }
+        if let Some(wait) = wait {
+            let world = self.world.clone();
+            let child = aref.clone();
+            let task = rt::spawn(async move {
+                // The caller's context, from its first poll.
+                world.add_caller(crate::fault::task());
+                let (answer, mref) = wait.await;
+                answered(&world, index, &child, answer, mref);
+            });
+            // Also before its first poll.
+            self.world.add_caller(Some(task.id()));
+            self.waiters.push(task);
         }
         self.actors.push(Standalone {
             aref,
             instance,
             sys,
         });
+    }
+
+    /// A stage-1 refusal (design section 3, `AbortInvisible`): nothing of
+    /// the start exists (its prepared state is dropped in the call, no hook
+    /// ever runs, its name is not registered), and the refusal has its
+    /// cause.
+    #[allow(clippy::too_many_arguments)]
+    fn refused_start(
+        &mut self,
+        error: StartError,
+        instance: usize,
+        verb: Verb,
+        parent: Option<&ActorRef<Worker>>,
+        sys: Option<usize>,
+        owner_closable: bool,
+        name: Option<&str>,
+    ) {
+        self.refused.push(instance);
+        if self.world.lock().insts[instance].dropped.is_none() {
+            self.violate(
+                "L8: a refused start kept its prepared state",
+                format!("w{instance} {error:?}"),
+            );
+        }
+        let committed_holder = |d: &Self, n: &str, id: ActorId| {
+            d.world
+                .lock()
+                .starts
+                .iter()
+                .any(|r| r.name.as_deref() == Some(n) && r.id == Some(id))
+        };
+        if let Some(n) = name {
+            if let Some(h) = holder(n) {
+                if !committed_holder(self, n, h) {
+                    self.violate(
+                        "L8: a refused start's name is registered",
+                        format!("w{instance} {n}"),
+                    );
+                }
+            }
+        }
+        match &error {
+            StartError::ParentExited => {
+                // Begun: published, pending, or (a stop during the parent's
+                // own `started()` cancels its token before any reason is
+                // recorded) at least a cause that could have begun it.
+                let begun = parent.is_some_and(|p| {
+                    p.child_handle().exit_reason().is_some()
+                        || p.context().exit_pending()
+                        || self.world.lock().may_stop.contains(&p.id())
+                });
+                if !matches!(verb, Verb::Link | Verb::Monitor) || !begun {
+                    self.violate(
+                        "X5: ParentExited refused a start whose parent's exit had not begun",
+                        format!("w{instance} {verb:?}"),
+                    );
+                }
+            }
+            StartError::Closed => {
+                let closed = sys
+                    .is_some_and(|i| self.systems[i].shut || self.systems[i].system.is_none())
+                    || owner_closable;
+                if !closed {
+                    self.violate(
+                        "S7: Closed refused a start into an open placement",
+                        format!("w{instance} {verb:?} system {sys:?}"),
+                    );
+                }
+            }
+            StartError::AlreadyStarted {
+                name: taken,
+                existing,
+            } => {
+                let live = existing.as_ref().is_some_and(|h| {
+                    committed_holder(self, taken, h.id()) && h.exit_reason().is_none()
+                });
+                if name != Some(taken.as_str()) || !live {
+                    self.violate(
+                        "S9: AlreadyStarted without a live holder of the name",
+                        format!(
+                            "w{instance} {taken}: {:?}",
+                            existing.as_ref().map(|h| (h.id(), h.exit_reason()))
+                        ),
+                    );
+                }
+            }
+            other => self.violate(
+                "L8: an unexpected stage-1 refusal",
+                format!("w{instance} {other:?}"),
+            ),
+        }
     }
 
     async fn supervisor(&mut self, spec: &SupSpec) {
@@ -1750,7 +2094,10 @@ impl Driver {
                     };
                     busy |= !matches!(
                         state,
-                        ChildState::Running | ChildState::Stopped | ChildState::Failed
+                        ChildState::Running
+                            | ChildState::Stopped
+                            | ChildState::Failed
+                            | ChildState::Ignored
                     );
                 }
             }
@@ -1759,7 +2106,10 @@ impl Driver {
             for c in &nested {
                 busy |= !matches!(
                     c.snapshot().state,
-                    ChildState::Running | ChildState::Stopped | ChildState::Failed
+                    ChildState::Running
+                        | ChildState::Stopped
+                        | ChildState::Failed
+                        | ChildState::Ignored
                 );
             }
             if !busy {
@@ -1784,6 +2134,7 @@ impl Driver {
             t.cancellation_token.cancel();
         }
         self.collect_pending().await;
+        self.collect_starts().await;
         for _ in 0..2 {
             for aref in self.targets() {
                 self.fence(&aref).await;
@@ -1858,15 +2209,26 @@ impl Driver {
             }
         }
 
+        // The parent's side of a `start_link` whose waiter consumed a
+        // failure is the start's notice disposition (X8, `start_checks`),
+        // not an ordinary link notice.
+        let consumed = |d: &Self, l: &LinkRec| {
+            l.start.is_some_and(|i| {
+                let s = d.world.lock();
+                let r = &s.starts[i];
+                r.waited && r.answer.as_ref().is_some_and(StartAns::not_ready)
+            })
+        };
         let links: Vec<(ActorRef<Worker>, ActorRef<Worker>, bool, u64)> = self
             .links
             .iter()
             .filter(|l| !l.unlinked)
             .flat_map(|l| {
-                [
-                    (l.a.clone(), l.b.clone(), l.trap_a, l.at),
-                    (l.b.clone(), l.a.clone(), l.trap_b, l.at),
-                ]
+                let parent_side =
+                    (!consumed(self, l)).then(|| (l.a.clone(), l.b.clone(), l.trap_a, l.at));
+                parent_side
+                    .into_iter()
+                    .chain([(l.b.clone(), l.a.clone(), l.trap_b, l.at)])
             })
             .collect();
         for (w, p, trap, at) in links {
@@ -1893,7 +2255,14 @@ impl Driver {
                 .traps
                 .get(&wid)
                 .is_some_and(|(_, changed)| *changed > at);
-            if pair_unlinked || uncertain || toggled {
+            // A link is one edge however often it was made: a failure the
+            // parent's `start_link` waiter consumed suppressed its notice
+            // (design 5.2), whatever other `link` call made it too.
+            let suppressed = self
+                .links
+                .iter()
+                .any(|l| (l.a.id(), l.b.id()) == (wid, pid) && consumed(self, l));
+            if pair_unlinked || uncertain || toggled || suppressed {
                 continue;
             }
             let Some(published) = p.child_handle().exit_reason() else {
@@ -1964,6 +2333,7 @@ impl Driver {
         }
 
         self.unlink_checks();
+        self.start_checks();
 
         let standalone: Vec<(ActorId, usize, Option<ExitReason>)> = self
             .actors
@@ -2093,7 +2463,10 @@ impl Driver {
             return;
         }
         if *peer == ExitReason::Normal && owned {
-            if exit != ExitReason::Shutdown(None) {
+            // The polite `Shutdown` at the parent's publication, or a kill
+            // at its scope deadline when the parent publishes later than
+            // that (unified start 4.1: a slow `started()` or `stopped()`).
+            if !matches!(exit, ExitReason::Shutdown(None) | ExitReason::Killed) {
                 self.violate(
                     "S8: an owned child ended a Normal parent exit with another reason than Shutdown",
                     detail,
@@ -2104,11 +2477,202 @@ impl Driver {
                 "X3: a non-trapping actor was stopped by a linked peer's Normal exit",
                 detail,
             );
+        } else if owned
+            && matches!(
+                exit,
+                ExitReason::Shutdown(None) | ExitReason::Kill | ExitReason::Killed
+            )
+        {
+            // S8 (unified start 4.1): the owner's scope sends its polite
+            // `Shutdown` ahead of the link notice, and kills a member still
+            // alive at its scope deadline (one stuck in `started()`, say).
         } else if exit != *peer {
             self.violate(
                 "X3: an actor stopped through a link published another reason than its peer",
                 detail,
             );
+        }
+    }
+
+    /// Collect the waiting starts' answers (each waiter records its own).
+    async fn collect_starts(&mut self) {
+        for task in std::mem::take(&mut self.waiters) {
+            match rt::timeout(LONG * 2, task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.violate("L8: a start's waiter task failed", format!("{e}")),
+                Err(_) => self.violate("L8: a start's wait never resolved", String::new()),
+            }
+        }
+    }
+
+    /// Unified start, once everything settled (design 16.4): each start's
+    /// answer against its plan, and its notice disposition.
+    fn start_checks(&mut self) {
+        let starts = self.world.lock().starts.clone();
+        let first = std::mem::replace(&mut self.settled_starts, starts.len());
+        for (index, r) in starts.iter().enumerate().skip(first) {
+            self.start_check(index, r);
+        }
+    }
+
+    fn start_check(&mut self, index: usize, r: &StartRec) {
+        let (Some(id), Some(handle)) = (r.id, r.handle.as_ref()) else {
+            return;
+        };
+        let (returned, causes, parent_causes, uncertain, exits, downs) = {
+            let s = self.world.lock();
+            let inst = &s.insts[r.instance];
+            let parent_inst = r.parent.as_ref().and_then(|p| s.instance_of(p.id()));
+            let causes = s.causes.get(&id).copied().unwrap_or(0);
+            let parent_causes = r
+                .parent
+                .as_ref()
+                .and_then(|p| s.causes.get(&p.id()).copied())
+                .unwrap_or(0);
+            let uncertain = s.uncertain.contains(&id)
+                || r.parent
+                    .as_ref()
+                    .is_some_and(|p| s.uncertain.contains(&p.id()));
+            let exits: Vec<ExitReason> = parent_inst.map_or(Vec::new(), |p| {
+                s.insts[p]
+                    .exits
+                    .iter()
+                    .filter(|(from, _)| *from == id)
+                    .map(|(_, reason)| reason.clone())
+                    .collect()
+            });
+            let downs = s.starts[index].downs.clone();
+            (
+                inst.returned,
+                causes,
+                parent_causes,
+                uncertain,
+                exits,
+                downs,
+            )
+        };
+        let w = r.instance;
+        // Answer only stage 2 gives (a waiter's `ParentExited` aside).
+        if let Some(answer) = &r.answer {
+            if let StartAns::Other(e) = answer {
+                self.violate(
+                    "L8: a committed start answered a stage-1 error",
+                    format!("w{w} {e}"),
+                );
+            }
+            // Readiness final (design 2.4, `ReadinessFinal`): `Started`
+            // only after `started()` returned ready.
+            if *answer == StartAns::Started && !returned.is_some_and(|o| o.ready()) {
+                self.violate(
+                    "L8: a start answered Started without started() returning ready",
+                    format!("w{w} returned {returned:?}"),
+                );
+            }
+        }
+        // The answer the plan gives, when nothing else could stop the child
+        // or (for a link) its parent while it started.
+        let parent_alive = r.parent.as_ref().is_none_or(|p| p.exit_reason().is_none());
+        let undisturbed = causes == r.causes && parent_causes == r.parent_causes && !uncertain;
+        if let (Some(answer), true) = (&r.answer, undisturbed && parent_alive) {
+            if let Some(expected) = planned(r) {
+                if !resolves_as(answer, &expected) {
+                    self.violate(
+                        "L8: a start's answer differs from its plan's (design 2.3)",
+                        format!("w{w} {:?}: {answer:?}, plan {expected:?}", r.verb),
+                    );
+                }
+            }
+        }
+        // Notice disposition (design 5.2, `NoticeDisposition`).
+        let Some(parent) = r.parent.as_ref() else {
+            return;
+        };
+        let other_edges = self.links.iter().any(|l| {
+            l.start != Some(index)
+                && ((l.a.id(), l.b.id()) == (parent.id(), id)
+                    || (l.a.id(), l.b.id()) == (id, parent.id()))
+        });
+        let toggled = self.traps.get(&parent.id()).is_some_and(|t| t.1 > r.op);
+        let unlinked = self
+            .links
+            .iter()
+            .any(|l| l.start == Some(index) && l.unlinked);
+        let consumed_failure = r.waited && r.answer.as_ref().is_some_and(StartAns::not_ready);
+        match r.verb {
+            Verb::Monitor if consumed_failure && !downs.is_empty() => self.violate(
+                "X8: a Down for a start_monitor whose waiter consumed the failure",
+                format!("w{w} {:?}: {downs:?}", r.answer),
+            ),
+            // An abandoned (or never-waited) monitor gets its `Down`, with
+            // the child's published reason (the waiter, if any, got
+            // `Started`, and the monitor is an ordinary one: X1).
+            Verb::Monitor if !r.waited => {
+                if let Some(published) = handle.exit_reason() {
+                    let ok = downs.len() == 1 && downs[0].1 == published;
+                    if !ok && parent.exit_reason().is_none() {
+                        self.violate(
+                            "X8: an abandoned start_monitor's parent got no Down with the child's reason",
+                            format!("w{w} {published:?}: {downs:?}"),
+                        );
+                    }
+                }
+            }
+            Verb::Link
+                if consumed_failure && !other_edges && !uncertain && !toggled && !unlinked =>
+            {
+                // The parent's trap flag decides between an `Exit` and an
+                // applied signal when the notice arrives: known only once
+                // the parent's own `started()` (which may set it) returned.
+                if !exits.is_empty() && r.parent_settled {
+                    self.violate(
+                        "X8: an Exit for a start_link whose waiter consumed the failure",
+                        format!("w{w} {:?}: parent got {exits:?}", r.answer),
+                    );
+                }
+                // Containment (design 5.2): a timed-out or `Normal` failure
+                // never kills its waiting non-trapping parent; it dies only
+                // of a non-`Normal` `InitExited`.
+                // The link is the parent's only stop cause, ever (a
+                // supervised parent's supervisor stops it uncounted).
+                let only_cause = r.parent_causes == 1
+                    && parent_causes == 1
+                    && self.actors.iter().any(|a| a.aref.id() == parent.id());
+                let contained = matches!(
+                    r.answer,
+                    Some(StartAns::TimedOut { .. })
+                        | Some(StartAns::Ignored { .. })
+                        | Some(StartAns::Failed { .. })
+                        | Some(StartAns::Exited {
+                            reason: ExitReason::Normal,
+                            ..
+                        })
+                );
+                if only_cause && contained {
+                    if let Some(reason) = parent.exit_reason() {
+                        self.violate(
+                            "X8: a contained start failure stopped its waiting parent",
+                            format!("w{w} {:?}: parent {reason:?}", r.answer),
+                        );
+                    }
+                }
+                // A non-`Normal` `InitExited` is applied to a waiting
+                // non-trapping parent (`FailureEndsNonTrappingParent`).
+                let trapping = self
+                    .links
+                    .iter()
+                    .any(|l| l.start == Some(index) && l.trap_a);
+                let applied = matches!(
+                    &r.answer,
+                    Some(StartAns::Exited { reason, pending: false }) if *reason != ExitReason::Normal
+                );
+                if applied && !trapping && r.parent_settled && parent.exit_reason().is_none() {
+                    self.violate(
+                        "X8: a non-Normal InitExited spared its waiting non-trapping parent",
+                        format!("w{w} {:?}", r.answer),
+                    );
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2254,8 +2818,138 @@ impl Driver {
             }
         }
         self.collect_pending().await;
+        // Answers only: the disposition checks ran in `eventual`, before
+        // teardown stopped the parents.
+        self.collect_starts().await;
+        // Design 3 (`AbortInvisible`): a refused start never ran a hook.
+        for &i in &self.refused {
+            if self.world.lock().insts[i].started_begin.is_some() {
+                self.violate("L8: a refused start ran started()", format!("w{i}"));
+            }
+        }
         self.collect_fx(true).await;
         self.world.lock().nested.clear();
+    }
+}
+
+/// The child of a waiting verb, and its wait unless it is abandoned now (a
+/// dropped `Starting` abandons the wait, design 5.4).
+fn waiting<T: Send + 'static>(
+    starting: Starting<Worker, T>,
+    waits: bool,
+    monitor: fn(&T) -> Option<MonitorRef>,
+) -> Result<Launched, StartError> {
+    let aref = starting.actor_ref().map_err(Clone::clone)?;
+    if !waits {
+        drop(starting);
+        return Ok((aref, None));
+    }
+    Ok((
+        aref,
+        Some(Box::pin(async move {
+            let result = starting.await;
+            let mref = result.as_ref().ok().and_then(monitor);
+            (StartAns::of(&result), mref)
+        })),
+    ))
+}
+
+/// The system index of a placement in one of the driver's groups
+/// (`fz-s{i}-g{j}`).
+fn system_of(placed: &Placed) -> Option<usize> {
+    match placed {
+        Placed::Group { name } => name.strip_prefix("fz-s")?.split('-').next()?.parse().ok(),
+        _ => None,
+    }
+}
+
+/// A waiter's answer, recorded in the waiter's task as soon as it arrives.
+///
+/// L8 (design 5.2, 7: `FailureAfterPublication`,
+/// `NameFreeBeforeObservation`): a failure answered without `pending` comes
+/// after the child's publication, so its state is dropped, its exit is
+/// published and its name no longer names it.
+fn answered(
+    world: &World,
+    index: usize,
+    child: &ActorRef<Worker>,
+    answer: StartAns,
+    mref: Option<MonitorRef>,
+) {
+    let (instance, name, parent) = {
+        let s = world.lock();
+        let r = &s.starts[index];
+        (r.instance, r.name.clone(), r.parent.clone())
+    };
+    if answer.not_ready() && !answer.pending() {
+        let dropped = world.lock().insts[instance].dropped.is_some();
+        let published = child.child_handle().exit_reason().is_some();
+        let named = name.as_deref().and_then(holder) == Some(child.id());
+        if !dropped || !published || named {
+            world.violate(
+                "L8: a failed start was answered before its publication",
+                format!("w{instance} {answer:?}: dropped {dropped}, published {published}, named {named}"),
+            );
+        }
+    }
+    let mut s = world.lock();
+    // A started start_monitor's monitor is an ordinary one from here (X1).
+    if let (Some(mref), Some(parent)) = (mref, parent) {
+        s.monitors.push(crate::world::MonRec {
+            watcher: parent.id(),
+            target: child.child_handle(),
+            mref,
+            demonitored: false,
+            outside: true,
+        });
+    }
+    s.starts[index].answer = Some(answer);
+}
+
+/// What a start's plan resolves to when nothing else intervenes (design
+/// 2.3): `None` when the init timer and the hook race too closely to say.
+fn planned(r: &StartRec) -> Option<StartAns> {
+    let hooks = r.hooks;
+    if let Some(t) = r.timeout_ms {
+        let sleep = hooks.started_sleep_ms();
+        if t < sleep {
+            return Some(StartAns::TimedOut { pending: false });
+        }
+        if t <= sleep + TIMER_MARGIN_MS {
+            return None;
+        }
+    }
+    if hooks.started_panic() {
+        return Some(StartAns::Exited {
+            reason: ExitReason::Panic(String::new()),
+            pending: false,
+        });
+    }
+    Some(match hooks.init.0.outcome {
+        InitOutcome::Ready | InitOutcome::Continue | InitOutcome::Panic => StartAns::Started,
+        InitOutcome::Error => StartAns::Failed { pending: false },
+        InitOutcome::Ignore => StartAns::Ignored { pending: false },
+        InitOutcome::Stop(r) => StartAns::Exited {
+            reason: reason(r),
+            pending: false,
+        },
+    })
+}
+
+/// `answer` is `expected` (a panic's message aside).
+fn resolves_as(answer: &StartAns, expected: &StartAns) -> bool {
+    match (answer, expected) {
+        (
+            StartAns::Exited {
+                reason: ExitReason::Panic(_),
+                ..
+            },
+            StartAns::Exited {
+                reason: ExitReason::Panic(_),
+                ..
+            },
+        ) => true,
+        (a, b) => a.same_kind(b),
     }
 }
 
@@ -2543,5 +3237,49 @@ fn payload_checks(world: &World) {
     }
     for (kind, detail) in found {
         s.violate(kind, detail);
+    }
+}
+
+/// After teardown, every instance's committed startup result (`ready()`):
+/// final (design 2.4, `ReadinessFinal`): `Started` only after `started()`
+/// returned ready, and the same answer its waiter got.
+async fn startup_checks(world: &World) {
+    let refs = std::mem::take(&mut world.lock().refs);
+    for (instance, aref) in refs {
+        let answer = match rt::timeout(LONG, aref.ready()).await {
+            Ok(result) => StartAns::of(&result),
+            Err(_) => {
+                world.violate("L8: ready() never answered", format!("w{instance}"));
+                continue;
+            }
+        };
+        let mut s = world.lock();
+        let returned = s.insts[instance].returned;
+        if answer == StartAns::Started && !returned.is_some_and(|o| o.ready()) {
+            s.violate(
+                "L8: ready() answered Started without started() returning ready",
+                format!("w{instance} returned {returned:?}"),
+            );
+        }
+        if let StartAns::Other(e) = &answer {
+            s.violate(
+                "L8: ready() answered a stage-1 error",
+                format!("w{instance} {e}"),
+            );
+        }
+        let waited = s
+            .starts
+            .iter()
+            .find(|r| r.instance == instance)
+            .and_then(|r| r.answer.clone());
+        if let Some(waited) = waited {
+            if waited != StartAns::ParentExited && !resolves_as(&waited, &answer) {
+                s.violate(
+                    "L8: ready() and the waiter answered differently",
+                    format!("w{instance}: waiter {waited:?}, ready() {answer:?}"),
+                );
+            }
+        }
+        s.insts[instance].startup = Some(answer);
     }
 }

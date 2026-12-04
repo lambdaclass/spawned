@@ -9,7 +9,7 @@
 //!   cargo run --release --example sites -- <corpus-dir> [max-inputs]
 //! ```
 
-use spawned_fuzz::{decode_faults, execute, site::NAMES};
+use spawned_fuzz::{decode_start, execute, site::NAMES};
 
 const N: usize = NAMES.len();
 
@@ -33,7 +33,7 @@ fn main() {
     let (mut runs_armed, mut runs_fired) = ([0u64; N], [0u64; N]);
     let (mut runs, mut failed) = (0u64, 0u64);
     for path in paths.iter().take(max) {
-        let Some(scenario) = decode_faults(&std::fs::read(path).unwrap_or_default()) else {
+        let Some(scenario) = decode_start(&std::fs::read(path).unwrap_or_default()) else {
             continue;
         };
         runs += 1;

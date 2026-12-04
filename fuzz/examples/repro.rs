@@ -6,9 +6,11 @@
 //!   cargo run --example repro -- artifacts/scenario/crash-<sha> [--emit <name>]
 //! ```
 //!
-//! Inputs are read in the fuzz target's format (base operations plus fault
-//! steps); `--base` reads one of the base format (`fuzz/seeds`, regressions
-//! emitted before fault injection). `--print` only decodes and prints the
+//! Inputs are read in the fuzz target's format (base operations, fault
+//! steps and the unified-start generator); `--base` reads one of the base
+//! format (`fuzz/seeds`, regressions emitted before fault injection) and
+//! `--faults` one of the fault format (regressions emitted before the
+//! unified-start generator). `--print` only decodes and prints the
 //! scenario. Otherwise it prints the
 //! decoded scenario and the run's outcome. On failure it shrinks
 //! the tape toward the canonical schedule (`SPAWNED_SIM_SHRINK` runs, default
@@ -23,7 +25,7 @@ use std::path::Path;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(input) = args.first() else {
-        eprintln!("usage: repro <input> [--base] [--print] [--emit <name>]");
+        eprintln!("usage: repro <input> [--base | --faults] [--print] [--emit <name>]");
         std::process::exit(2);
     };
     let emit = args
@@ -32,12 +34,14 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned();
     let bytes = std::fs::read(input).expect("read input");
-    // Fuzz-target inputs use the fault format; `--base` reads an input of
-    // the base format (older seeds and regressions).
+    // Fuzz-target inputs use the start format; `--base` and `--faults`
+    // read the older formats (older seeds and regressions).
     let format = if args.iter().any(|a| a == "--base") {
         Format::Base
-    } else {
+    } else if args.iter().any(|a| a == "--faults") {
         Format::Faults
+    } else {
+        Format::Start
     };
     let Some(scenario) = decode_as(&bytes, format) else {
         eprintln!("input does not decode to a scenario (too short)");
@@ -162,10 +166,12 @@ async fn {name}_seeds(seed: u64) {{
         assert = match format {
             Format::Base => "assert_passes",
             Format::Faults => "assert_passes_faults",
+            Format::Start => "assert_passes_start",
         },
         decode = match format {
             Format::Base => "decode",
             Format::Faults => "decode_faults",
+            Format::Start => "decode_start",
         },
         strategy = strategy(scenario.sched),
         seed = scenario.seed,
