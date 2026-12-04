@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Behaviour change:** scope ownership of linked children (unified start
+  S8, design 4.1). A `start_link` child admitted to a group of its managed
+  parent's system is owned by the parent's scope, transitively. At the
+  parent's publication every owned member not already exiting gets the
+  parent exit as `Shutdown` (E3), unless an abnormal parent reason reaches
+  it through its link, so a `Normal` parent exit no longer leaves owned
+  children running; from the parent's exit begin, at its
+  `shutdown_timeout`, every live member is killed; the parent's generation,
+  and its group slot, end only once every member's has. Ownership is
+  attached in the start's commit under the parent's exit request and its
+  ancestor's admission gate (`Closed` once that ancestor shuts down).
+  `start_monitor` children, unmanaged ones and ones in another system are
+  not owned. New `concurrency/tests/start_scope.rs`; semantics S8;
+  docs/MIGRATION.md.
+
 - Ethrex-shaped hotpath benchmarks with no chain data
   (`benchmarks/hotpath/driver.rs`): `async_ct_ethrex_fanin` (eight
   producers send mixed-size frames, 64 B to 16 KiB, to one connection

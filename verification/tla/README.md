@@ -20,7 +20,7 @@ this fits with Loom, Shuttle, Miri, ThreadSanitizer and mutation testing.
 | `Disposal.tla`, `MCDisposal{,Drop,Capped}.tla/.cfg`, `TraceDisposal.tla` | The deadline service's hand-off of user code to disposal workers (companion of `DeferredReplies.tla`, which takes the service's expiry as one step): per-entry `Expire` (transition and credit return on the service thread), payload `Release` and `Other` items, `Submit` one queue entry per item, and the pool as `disposal.rs` runs it: worker states (active, idle, holding an entry, running an item), the idle count, the start rule after `Submit` and every `Take` (one start in flight, up to the cap), `Wait`/`Woke`/`Retire`; wake-ups run by workers; payload drops in two steps (`Settle` decides under the hold lock: held until `Death`, or dropped; then the destructor until `Done`); items that never return (`Blocking`). Invariants: credit with the transition, no wake-up before the transition, no payload drop decided while held, the cap, timely expiry and timely wake-up whatever blocks (`MCDisposalCapped`, one worker: late only while every worker is stuck); liveness: every non-blocking wake-up runs, every deadline is serviced. Five named negative controls; trace-validated, including a trace recorded from code with the shared-batch bug. See [Disposal](#disposal-trace-validation). |
 | `DeferredJobs.tla`, `MCDeferredJobs*.tla/.cfg` | Rank 11 design model, part 2: pipe jobs with separate execution, cancellation and notification states; keyed replacement including notified jobs; optional job deadlines; a FIFO mailbox with emit credits and the terminal message last; `ActorId` fencing. `MCDeferredJobsEmits` is the fast configuration with emits; `MCDeferredJobsHeld` the one with delayed emits (`emit_at`) and held results (completion, held notification, scheduled emits and credit ownership as separate steps). Twelve named negative controls; `MCDeferredJobsEmitRace` checks retained emit admission at held-result release (306 states). |
 | `Lifecycle.tla`, `MCLifecycle{,Live,Fence,Deep,LiveDeep,WideDeep}.tla/.cfg` | Base actor lifecycle as proposed for v0.8 ([design](../../docs/design/otp-exit-signals.md)): links, monitors, `trap_exit`, exit signals (`Killed`, ignored `Normal`, `NoProc`, parent exits), administrative stops, requests around death, `Exit`/`Down` ordering. Nineteen negative-control faults (19 safety checks, 2 liveness checks): the v0.7 exit-signal behaviours (direct stops ignoring `trap_exit`, kills ending `Kill`, unfenced `unlink`/`demonitor`, real reasons for late registrations, `stopped()` after kills and untrapped signals, late signals ignored during exit), the PR #182/#185 bugs, early exit errors, kill and panic precedence, runtime-drop reasons, early notification, a split death point, a parent exit reaching `exit_received`, an exit signal past the sender's death point (`NoSignalFence`) and publication before the queued requests were answered (`PublishBeforeDischarge`). Death is two steps, as in `actor_cleanup.rs`: the death point (`Die`/`RuntimeDrop`: signal fence, seal, table closed) and `Discharge` (queued and exit-pending requests answered), with other actors' steps in between; `Publish` waits for `Discharge`. Per PR: `MCLifecycle` (10.0M states, fewer reasons, where the safety controls run), `MCLifecycleFence`, `MCLifecycleLive`; weekly: `MCLifecycleWideDeep` (the former 43M-state per-PR instance); manual pre-release: `MCLifecycleDeep`, `MCLifecycleLiveDeep`. |
-| `Start.tla`, `MCStart{,Names,Cap,Timeout,Continue,Scope,Live,Deep}.tla/.cfg` | Unified start API, 0.9 design (approved after three review rounds) ([design](../../docs/design/unified-start.md), not implemented; TLC-only in `model-map.toml` until trace validation lands with the implementation): `spawn`, `start`, `start_link`, `start_monitor`; placement inheritance; an atomic stage-1 commit with the owner gate; an immutable startup commitment and a waiter; death as D, release, then publication, for the child and the parent; the final reason fixed at D; fallible init with held-signal precedence; the continuation; S8 scope ownership with the polite Shutdown and the scope deadline. 40 negative controls (37 safety, 3 liveness); see [Unified start](#unified-start-09-design). Per PR: `MCStart`, `MCStartNames`, `MCStartCap`, `MCStartTimeout`, `MCStartContinue`, `MCStartScope`, `MCStartLive` (CI leg `start`); weekly: `MCStartDeep`. |
+| `Start.tla`, `MCStart{,Names,Cap,Timeout,Continue,Scope,Live,Deep}.tla/.cfg` | Unified start API, 0.9 design (approved after three review rounds) ([design](../../docs/design/unified-start.md); implemented and trace-validated by `TraceStart.tla`, S8 included): `spawn`, `start`, `start_link`, `start_monitor`; placement inheritance; an atomic stage-1 commit with the owner gate; an immutable startup commitment and a waiter; death as D, release, then publication, for the child and the parent; the final reason fixed at D; fallible init with held-signal precedence; the continuation; S8 scope ownership with the polite Shutdown and the scope deadline. 40 negative controls (37 safety, 3 liveness); see [Unified start](#unified-start-09-design). Per PR: `MCStart`, `MCStartNames`, `MCStartCap`, `MCStartTimeout`, `MCStartContinue`, `MCStartScope`, `MCStartLive` (CI leg `start`); weekly: `MCStartDeep`. |
 | `TraceCohorts.tla`, `TraceNested.tla` | Policy and ownership projections of real cohort/nested Rust executions. |
 | `trace_check.py`, `negative_checks.py` | Replay recorded traces; deliberately wrong selections, premature resume/join and broken propagation must be rejected or produce counterexamples. |
 | `SupervisionInd.tla`, `CohortsInd.tla`, `NestedSupervisionInd.tla`, `CoordinatorInd.tla`, `MC*Ind.tla`, `apalache.sh` | Inductive invariants (`IndInv`) checked with Apalache; see [Inductive invariants](#inductive-invariants-apalache). |
@@ -872,16 +872,23 @@ locks, `SResolve` under the exit-request and cell locks, `SPublish` with the
 notice's disposition under the cell lock, `SAnswer`/`SReady`/`SAbandon`,
 `STimer`, `SDeadline`, `SExit`/`SDie`, `SReleaseName` under the registry
 lock, `SWorkDone`/`SReleaseSlot` at the scope's completion, `PExitBegin`,
-`PDie`, `PPublish` and `PNotice` for the parent. `concurrency/tests/start_trace.rs`
-records 16 scenarios (link, monitor, failed and ignored starts, names,
+`PDie`, `PPublish` (with S8's polite `Shutdown` to owned members),
+`PScopeDeadline` (S8's scope deadline, one step whose member kills are not
+`SKill`s) and `PNotice` for the parent. `concurrency/tests/start_trace.rs`
+records 23 scenarios (link, monitor, failed and ignored starts, names,
 continuations, the init timer, kills and stops during `started()`, the
 parent's exit during a child's `started()`, abandonment, unlink, an
-inherited thread group's capacity, threads mode); each waits for the events
-it needs before taking the trace. `negative_checks.py`
-(`start_trace_controls`) requires 15 edits of recorded traces to be rejected
-(design 16.2's list). Coverage: all 28 arms (`coverage-baseline.json`, floor
-28 in `model-map.toml`). Not mapped: scope ownership (S8: `OwnerClose`,
-`ScopeDeadline`, `GenDone`), group closure, a second group `G2`.
+inherited thread group's capacity, threads mode, S8's polite stop and scope
+deadline; two need `failpoints`); each waits for the events it needs before
+taking the trace. `negative_checks.py` (`start_trace_controls`) requires 24
+edits of recorded traces to be rejected (design 16.2's list, plus S8's: the
+owned child's `Shutdown` before the parent's publication, the scope
+deadline before the parent's exit, and a deadline that spares an exiting
+member). Coverage: all 29 arms (`coverage-baseline.json`, floor 29 in
+`model-map.toml`). The trace configuration enables the scope
+(`ScopeEnabled`); `GenDone` and `WorkDoneP` are silent steps. Not mapped:
+an ancestor's `OwnerClose` (a recorded parent is a standalone actor), group
+closure, a second group `G2`.
 
 | Configuration | Run | Instance |
 |---|---|---|

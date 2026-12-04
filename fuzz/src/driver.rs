@@ -128,6 +128,9 @@ struct Driver {
     timers: Vec<(TimerHandle, usize)>,
     pending: Vec<JoinHandle<Reply>>,
     links: Vec<LinkRec>,
+    /// S8: start_link children of managed parents, owned by the parent's
+    /// scope (child -> parent).
+    owners: HashMap<ActorId, ActorId>,
     /// Trap flag set by the driver and the op index of its last change.
     traps: HashMap<ActorId, (bool, u64)>,
     /// Actors whose trap flag the driver changed after their exit began:
@@ -482,6 +485,7 @@ impl Driver {
             timers: Vec::new(),
             pending: Vec::new(),
             links: Vec::new(),
+            owners: HashMap::new(),
             traps: HashMap::new(),
             trap_unknown: std::collections::HashSet::new(),
             handles: HashMap::new(),
@@ -1031,6 +1035,11 @@ impl Driver {
                     };
                     self.may_stop(parent.id());
                     self.may_stop(aref.id());
+                    // S8: a managed parent's start_link child joins its
+                    // system's group and is owned by the parent's scope.
+                    if parent_sys.is_some() {
+                        self.owners.insert(aref.id(), parent.id());
+                    }
                     self.links.push(LinkRec {
                         trap_a: self.traps.get(&parent.id()).is_some_and(|t| t.0),
                         trap_b: false,
@@ -1921,9 +1930,10 @@ impl Driver {
                 }
                 rt::sleep(Duration::from_millis(10)).await;
             }
+            let owned = self.owners.get(&wid) == Some(&pid);
             if !alive {
                 if !trap {
-                    self.linked_reason(wid, &published);
+                    self.linked_reason(wid, &published, owned);
                 }
                 continue;
             }
@@ -1944,6 +1954,11 @@ impl Driver {
                 self.violate(
                     "X3: a non-trapping linked actor survived its peer's abnormal exit",
                     format!("peer {published:?}"),
+                );
+            } else if owned {
+                self.violate(
+                    "S8: an owned child survived its parent's Normal exit",
+                    String::new(),
                 );
             }
         }
@@ -2054,8 +2069,10 @@ impl Driver {
     /// A standalone, non-trapping actor whose only possible stop cause was
     /// its link to a peer: a `Normal` peer exit must not have stopped it, and
     /// any other publishes the peer's reason (X3: "exits with the same reason
-    /// ... propagates further").
-    fn linked_reason(&self, id: ActorId, peer: &ExitReason) {
+    /// ... propagates further"). An actor `owned` by that peer (S8: the
+    /// peer is its managed `start_link` parent) is stopped by a `Normal`
+    /// exit too, as `Shutdown`.
+    fn linked_reason(&self, id: ActorId, peer: &ExitReason, owned: bool) {
         let Some(a) = self.actors.iter().find(|a| a.aref.id() == id) else {
             return;
         };
@@ -2075,7 +2092,14 @@ impl Driver {
         if exit == ExitReason::NoProc {
             return;
         }
-        if *peer == ExitReason::Normal {
+        if *peer == ExitReason::Normal && owned {
+            if exit != ExitReason::Shutdown(None) {
+                self.violate(
+                    "S8: an owned child ended a Normal parent exit with another reason than Shutdown",
+                    detail,
+                );
+            }
+        } else if *peer == ExitReason::Normal {
             self.violate(
                 "X3: a non-trapping actor was stopped by a linked peer's Normal exit",
                 detail,

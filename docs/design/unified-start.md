@@ -14,16 +14,13 @@ API-review cleanups (`send_request`, `#[non_exhaustive]` builders).
 with `pending`), 6 (the init timer and stuck policy), 7 (start-time names), 8
 (continuations), 9 partly (supervised `ignore`: `ChildStart::Ignore`,
 `ChildState::Ignored`, the cohort rule, the models and traces), 10 (`Mock::spawn`/`spawn_with`, `on_started`, `start_delay`, `drop_flag`,
-`TestSystem::spawn`/`start`/`spawn_mock`/`options`), 12 (migration), 16.2 (trace validation:
-`TraceStart.tla`, all 28 event kinds, 16 recorded scenarios, 15
-recorded-trace controls).
+`TestSystem::spawn`/`start`/`spawn_mock`/`options`), 12 (migration), 4.1 (S8, scope ownership: tasks mode; see the deviations
+below), 16.2 (trace validation:
+`TraceStart.tla`, all 29 event kinds, 23 recorded scenarios, 24
+recorded-trace controls; S8's polite stop and scope deadline included).
 
 **Not yet implemented** (follow-up PRs):
 
-- 4.1, S8: scope ownership of linked children (the owner gate, the polite
-  `Shutdown` at the parent's publication, the scope deadline, the
-  generation's end). A linked child of a managed parent is admitted to the
-  parent's group but is not owned by its scope.
 - 9: `ChildStartError`, `ChildSpec::options` and the absolute attempt
   deadline. Supervised `ignore` (`ChildStart::Ignore`,
   `ChildState::Ignored`, the `Supervision.tla`/`Cohorts.tla` changes) is
@@ -36,6 +33,18 @@ recorded-trace controls).
   name); introspection's `set_label` (#256) does not exist yet.
 
 **Deviations, each forced by the code or by Rust:**
+
+- **S8's polite `Shutdown`** is delivered in the owner's publication
+  before its link notices, not after them: a trapping member then
+  dispatches `Shutdown` before the parent's `Normal` link notice, which
+  `PPublish` treats as one step. A member linked to an
+  abnormally exiting parent gets only the notice (the model's
+  `rr(c) = pn[c]`). The scope deadline is armed on the owner's stop token,
+  which every exit cancels (a signal at once, the run loop's own exits
+  before `stopped()`), and holds no lease. A member's membership is a lease
+  on the owner's scope, so the owner's group slot is released only after
+  every member's scope completed: later than the model's `ReleaseSlot`
+  after `WorkDoneP`, which `ParentSlotHeld` allows.
 
 - **Slot release** (5.2 step 4, `SReleaseSlot`). A group slot is released at
   the instance's scope completion, after publication and the owned-work join,

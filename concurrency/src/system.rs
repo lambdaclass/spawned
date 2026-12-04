@@ -14,7 +14,7 @@ use std::{
     future::Future,
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
     time::Duration,
 };
@@ -945,6 +945,10 @@ impl ExecutionGroup {
     pub fn snapshot(&self) -> Option<crate::introspection::GroupSnapshot> {
         self.inner.upgrade().map(|group| group.snapshot())
     }
+    /// The system this group belongs to (`None` once it is gone).
+    pub(crate) fn system_id(&self) -> Option<crate::introspection::SystemId> {
+        self.inner.upgrade().map(|g| g.system)
+    }
     /// Whether `other` places actors exactly as this group does (the same
     /// group and shard selection).
     pub(crate) fn same_as(&self, other: &ExecutionGroup) -> bool {
@@ -955,22 +959,32 @@ impl ExecutionGroup {
     /// `commit` (the start's edge and name, under their own locks); only if
     /// it succeeds is the scope created with the instance's prepared stop
     /// token and exit request. A refusal applies nothing.
+    ///
+    /// `gate` is an owned child's owner gate (S8, rank 1 of the global lock
+    /// order: taken before the group's lock): closed by an ancestor
+    /// supervisor's shutdown, it refuses the start (`Closed`), and the new
+    /// scope shares it.
     pub(crate) fn reserve_with<R>(
         &self,
         token: StopToken,
         cause: crate::link::LinkedExitReason,
+        gate: Option<Arc<Admission>>,
         commit: impl FnOnce() -> Result<R, crate::start::StartError>,
     ) -> Result<(Arc<Scope>, Lease, R), crate::start::StartError> {
         use crate::start::StartError;
         fail_point!("system.reserve" => return Err(StartError::Capacity));
-        let group = self.inner.upgrade().ok_or(StartError::Closed)?;
-        let mut state = lock(&group.state);
-        // A refusal here is decided under the group lock (also its trace
-        // event: ordered with `SReleaseSlot`).
+        // A refusal here is decided under the locks (also its trace event:
+        // ordered with `SReleaseSlot`).
         let refuse = |error: StartError| {
             crate::lifecycle_trace::commit_point(Some(error.trace_refusal()));
             Err(error)
         };
+        let gate_open = gate.as_ref().map(|g| lock(&g.0));
+        if gate_open.as_deref() == Some(&false) {
+            return refuse(StartError::Closed);
+        }
+        let group = self.inner.upgrade().ok_or(StartError::Closed)?;
+        let mut state = lock(&group.state);
         if state.closing {
             return refuse(StartError::Closed);
         }
@@ -995,8 +1009,10 @@ impl ExecutionGroup {
                 return Err(error);
             }
         };
-        let scope = self.new_scope(&group, id, target, None, token, cause);
+        let scope = self.new_scope(&group, id, target, gate.clone(), token, cause);
         state.scopes.insert(id, scope.clone());
+        drop(state);
+        drop(gate_open);
         Ok((scope.clone(), Lease { scope, root: true }, committed))
     }
     fn new_scope(
@@ -1040,6 +1056,9 @@ impl ExecutionGroup {
             bounds: Mutex::new(Default::default()),
             #[cfg(feature = "lifecycle-trace")]
             start_trace: std::sync::atomic::AtomicU64::new(0),
+            members: Mutex::new(Vec::new()),
+            owner: Mutex::new(None),
+            deadline: OnceLock::new(),
         })
     }
     pub(crate) fn reserve(
@@ -1114,8 +1133,106 @@ pub(crate) struct Scope {
     /// The start-trace child this scope admitted (0: not recorded).
     #[cfg(feature = "lifecycle-trace")]
     start_trace: std::sync::atomic::AtomicU64,
+    /// S8 (unified start 4.1): the linked children this scope owns, in
+    /// admission order. A leaf lock, taken under the owner's exit request.
+    members: Mutex<Vec<ChildHandle>>,
+    /// S8: this scope's membership lease on its owner's scope, released at
+    /// this scope's completion, so the owner's generation ends only after
+    /// every owned member's (`GenDoneMeansOwnedDone`).
+    owner: Mutex<Option<Lease>>,
+    /// S8: the scope deadline's timer was armed.
+    deadline: OnceLock<()>,
 }
 impl Scope {
+    /// The admission gate of this scope's ancestor supervisor (`None`: the
+    /// scope answers only to its system). An owned child's scope shares it,
+    /// so an ancestor's shutdown closes the whole owned subtree (S1).
+    pub(crate) fn owner_gate(&self) -> Option<Arc<Admission>> {
+        self.parent.clone()
+    }
+    /// S8: own `child`, a linked child admitted to a group of this scope's
+    /// system. Called in the start's commit under this scope's actor's exit
+    /// request, after the check that its exit has not begun: so its root
+    /// lease is still held and the scope is not finished. The returned
+    /// lease is the child scope's membership; the first member arms the
+    /// scope deadline.
+    pub(crate) fn adopt_member(self: &Arc<Self>, child: ChildHandle) -> Lease {
+        {
+            let mut members = lock(&self.members);
+            members.retain(|m| m.exit_reason().is_none());
+            members.push(child);
+        }
+        lock(&self.state).leases += 1;
+        Lease {
+            scope: self.clone(),
+            root: false,
+        }
+    }
+    /// S8: keep the owner's membership lease until this scope completes.
+    pub(crate) fn set_owner(&self, lease: Lease) {
+        *lock(&self.owner) = Some(lease);
+    }
+    fn live_members(&self) -> Vec<ChildHandle> {
+        let mut members = lock(&self.members);
+        members.retain(|m| m.exit_reason().is_none());
+        members.clone()
+    }
+    /// S8, at the owner's publication (`PPublish`): every live member gets
+    /// the parent's exit as `Shutdown` (E3) unless that exit is abnormal
+    /// and still reaches it through its link (its notice carries the
+    /// reason), or it is already exiting (it keeps its own reason). So a
+    /// `Normal` parent exit, which alone would leave a linked member running
+    /// or end a trapping one `Normal`, ends every member `Shutdown`, and
+    /// unlinked members are stopped too. Called in the owner's publication
+    /// (also after a runtime drop), after its destruction and the trace's
+    /// `PPublish`, before its link notices are delivered, so a trapping
+    /// member dispatches this exit first. Delivered directly, not through
+    /// the member's scope, so a member still in `started()` finishes its
+    /// init (its admission stays open).
+    pub(crate) fn stop_members(&self, owner: crate::ActorId, reason: &ExitReason) {
+        for member in self.live_members() {
+            let notified = !matches!(reason, ExitReason::Normal) && member.links().contains(&owner);
+            if notified || link::lock_request(&member.signal_target().request).exit_pending() {
+                continue;
+            }
+            member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Shutdown(None), true);
+        }
+    }
+    /// S8, the scope deadline: kill every live member, exiting ones
+    /// included, and their owned members in turn (ownership is transitive).
+    fn kill_members(&self) {
+        for member in self.live_members() {
+            member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Kill, true);
+            if let Some(scope) = member.signal_target().meta.scope() {
+                scope.kill_members();
+            }
+        }
+    }
+    /// S8: from this scope's actor's exit begin (its stop token: every exit
+    /// cancels it, a signal at once, the run loop's own exits before
+    /// `stopped()`), wait the actor's `shutdown_timeout`, then kill every
+    /// live member. Anchored at the exit begin, so an owner stuck in
+    /// `stopped()` delays nothing. Holds no lease: the owner's generation
+    /// does not wait for the timer.
+    /// Armed once, after the commit that adopted the first member (outside
+    /// the commit's locks).
+    pub(crate) fn arm_scope_deadline(self: &Arc<Self>) {
+        if self.deadline.set(()).is_err() {
+            return;
+        }
+        let token = self.token.clone();
+        let scope = Arc::downgrade(self);
+        drop(self.handle.spawn(async move {
+            token.cancelled().await;
+            let Some(timeout) = scope.upgrade().map(|s| s.cleanup_timeout()) else {
+                return;
+            };
+            rt::sleep(timeout).await;
+            if let Some(scope) = scope.upgrade() {
+                crate::lifecycle_trace::start_scope_deadline(&scope.cause, || scope.kill_members());
+            }
+        }));
+    }
     pub(crate) fn set_bounds(&self, bounds: crate::reply::jobs::Bounds) {
         *lock(&self.bounds) = bounds;
     }
@@ -1606,6 +1723,10 @@ impl Drop for Lease {
                 g.remove_scope(self.scope.id, c);
             }
             self.scope.done.send_replace(true);
+            // S8: this generation is done, so its owner's may end too. Taken
+            // out of the lock before the lease drops (it locks the owner).
+            let owner = lock(&self.scope.owner).take();
+            drop(owner);
         }
     }
 }

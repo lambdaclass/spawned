@@ -807,6 +807,9 @@ mod imp {
     thread_local! {
         /// A child's notice is being applied to P (the model's Deliver).
         static IN_NOTICE: Cell<bool> = const { Cell::new(false) };
+        /// The recorded parent's scope deadline is killing its members (the
+        /// model's one `ScopeDeadline` step): their kills are not `SKill`s.
+        static IN_SCOPE_KILL: Cell<bool> = const { Cell::new(false) };
     }
 
     /// Start recording the unified-start events of every start made from
@@ -941,8 +944,30 @@ mod imp {
 
     pub(crate) fn start_kill(role: super::StartRole, _starting: bool) {
         if let super::StartRole::Child(c) = role {
-            start_emit(c, || super::StartEvent::new("SKill", c));
+            if !IN_SCOPE_KILL.with(Cell::get) {
+                start_emit(c, || super::StartEvent::new("SKill", c));
+            }
         }
+    }
+
+    /// S8: the scope deadline of the instance whose exit request is
+    /// `owner` kills its members in `f`. For the recorded parent this is one
+    /// step, `PScopeDeadline` (`Start.tla` `ScopeDeadline`), and the member
+    /// kills inside it are part of it.
+    pub(crate) fn start_scope_deadline<R>(
+        owner: &crate::link::LinkedExitReason,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        if !start_on() || crate::link::lock_request(owner).trace != super::StartRole::Parent {
+            return f();
+        }
+        atomic(|| {
+            start_emit_env(|| super::StartEvent::new("PScopeDeadline", 0));
+            let previous = IN_SCOPE_KILL.with(|k| k.replace(true));
+            let result = f();
+            IN_SCOPE_KILL.with(|k| k.set(previous));
+            result
+        })
     }
 
     pub(crate) fn start_exit(role: super::StartRole, reason: &crate::ExitReason) {
@@ -1622,6 +1647,14 @@ mod imp {
     #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn start_section<R>(f: impl FnOnce() -> R) -> R {
+        f()
+    }
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn start_scope_deadline<R>(
+        _: &crate::link::LinkedExitReason,
+        f: impl FnOnce() -> R,
+    ) -> R {
         f()
     }
     #[allow(dead_code)]

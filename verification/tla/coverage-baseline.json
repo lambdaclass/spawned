@@ -158,6 +158,7 @@
   "A|PExitBegin",
   "A|PNotice",
   "A|PPublish",
+  "A|PScopeDeadline",
   "A|SAbandon",
   "A|SAdminStop",
   "A|SAnswer",

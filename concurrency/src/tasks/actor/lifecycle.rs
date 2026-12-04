@@ -14,11 +14,16 @@ pub(super) struct ParentParts {
     pub(super) monitors: MonitorTable,
     pub(super) token: StopToken,
     pub(super) placement: start::Placement,
+    /// The parent's managed scope, which owns its linked children admitted
+    /// to a group of its system (S8).
+    pub(super) scope: Option<Arc<crate::system::Scope>>,
 }
 
 /// What the commit applied (stage 1, design section 3).
 struct Committed {
     managed: Option<(Arc<crate::system::Scope>, crate::system::Lease)>,
+    /// S8: the membership lease on the owner's scope.
+    owner: Option<crate::system::Lease>,
     name: Option<crate::registry::RegistrationGuard>,
     monitor: Option<(MonitorRef, spawned_rt::tasks::CancellationToken)>,
 }
@@ -235,15 +240,27 @@ impl<A: Actor> ActorRef<A> {
                 }),
             }
         };
+        // S8 (design 4.1): a `start_link` child admitted to a group of its
+        // managed parent's system is owned by the parent's scope.
+        let owner = match (&verb, &group) {
+            (start::Verb::Link(p), Some(group)) => p.scope.as_ref().filter(|scope| {
+                scope
+                    .system_id()
+                    .is_some_and(|system| group.system_id() == Some(system))
+            }),
+            _ => None,
+        };
         let edge_commit = || -> Result<Committed, StartError> {
             let mut committed = Committed {
                 managed: None,
+                owner: None,
                 name: None,
                 monitor: None,
             };
             match &verb {
                 start::Verb::Link(p) => {
                     let mut inner = Ok(None);
+                    let mut adopted = None;
                     let installed = link::install_start_edge(
                         &p.signal,
                         &p.links,
@@ -259,6 +276,9 @@ impl<A: Actor> ActorRef<A> {
                             inner = register();
                             if inner.is_ok() {
                                 trace::commit_point(None);
+                                // Under the parent's exit request: its exit
+                                // has not begun, so its scope is not done.
+                                adopted = owner.map(|o| o.adopt_member(child_handle.clone()));
                             }
                             inner.is_ok()
                         },
@@ -266,7 +286,10 @@ impl<A: Actor> ActorRef<A> {
                     match (installed, inner) {
                         (_, Err(error)) => return Err(error),
                         (false, Ok(_)) => return Err(StartError::ParentExited),
-                        (true, Ok(name)) => committed.name = name,
+                        (true, Ok(name)) => {
+                            committed.name = name;
+                            committed.owner = adopted;
+                        }
                     }
                 }
                 start::Verb::Monitor(p) => {
@@ -317,9 +340,12 @@ impl<A: Actor> ActorRef<A> {
             trace::commit_begin(c, placement.trace_name());
             let result = match &group {
                 Some(group) => group
-                    .reserve_with(cancellation_token.clone(), linked_reason.clone(), || {
-                        edge_commit()
-                    })
+                    .reserve_with(
+                        cancellation_token.clone(),
+                        linked_reason.clone(),
+                        owner.and_then(|o| o.owner_gate()),
+                        edge_commit,
+                    )
                     .map(|(scope, lease, mut committed)| {
                         committed.managed = Some((scope, lease));
                         committed
@@ -339,6 +365,13 @@ impl<A: Actor> ActorRef<A> {
             (Some((scope, lease)), _) | (None, Some((scope, lease))) => (Some(scope), Some(lease)),
             (None, None) => (None, None),
         };
+        if let (Some(scope), Some(lease)) = (&managed, committed.owner.take()) {
+            // S8: owned by the parent's scope until this scope completes.
+            scope.set_owner(lease);
+            if let Some(owner) = owner {
+                owner.arm_scope_deadline();
+            }
+        }
         if let Some(scope) = &managed {
             // Admitted by the commit: the instance adopts the scope.
             let _ = actor_ref.shared.managed.set(scope.clone());
@@ -384,7 +417,8 @@ impl<A: Actor> ActorRef<A> {
         .with_startup(cell, link_parent)
         .with_name(committed.name.take())
         .with_report(actor_ref.shared.signal.clone())
-        .with_listing(&child_handle);
+        .with_listing(&child_handle)
+        .with_owner(managed.clone());
         let startup = crate::actor_cleanup::ActorStartup::new(
             (actor, ctx, rx, cancellation_token),
             cleanup,

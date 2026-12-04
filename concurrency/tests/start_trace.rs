@@ -1213,3 +1213,112 @@ async fn failed_start_answers_after_a_slow_drop() {
     p.request(Stop).await.unwrap();
     p.wait_exit().await;
 }
+
+/// S8: a linked child admitted to its managed parent's group is owned by
+/// the parent's scope. The parent's `Normal` exit, which alone leaves a
+/// non-trapping linked child running, ends it `Shutdown`: the scope's
+/// polite stop, part of the parent's publication (`PPublish`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owned_child_shutdown_on_normal_parent_exit() {
+    let _serial = SERIAL.lock().await;
+    let system = spawned_concurrency::system::ActorSystem::new().unwrap();
+    let group = system.async_group("start-trace-owned", 2).unwrap();
+    let p = Parent {
+        trap: false,
+        seen: Seen::default(),
+    }
+    .with_options(&group)
+    .start()
+    .await
+    .unwrap();
+    lifecycle_trace::record_start_parent(&p.child_handle());
+    let child = Child::new(Outcome::Ready)
+        .start_link(&p.context())
+        .await
+        .unwrap();
+    p.request(Stop).await.unwrap();
+    assert_eq!(p.wait_exit().await, ExitReason::Normal);
+    assert_eq!(child.wait_exit().await, ExitReason::Shutdown(None));
+    children_done(1).await;
+    let events = write(
+        "owned_child_shutdown_on_normal_parent_exit",
+        "G",
+        false,
+        1000,
+    );
+    has(
+        &events,
+        &[
+            "SBegin:link",
+            "SCommit:G",
+            "SAnswer:ok",
+            "PExitBegin:Normal",
+            "PDie",
+            "PPublish",
+            "SExit:Shutdown",
+            "SDie:Shutdown",
+            "SWorkDone",
+        ],
+    );
+    assert!(system.shutdown(LIMIT).await.complete);
+}
+
+/// A child that traps exits and whose `stopped()` outlasts its parent's
+/// scope deadline.
+struct Lingers;
+impl Actor for Lingers {
+    async fn started(&mut self, ctx: &Context<Self>) {
+        ctx.trap_exit(true);
+    }
+    async fn stopped(&mut self, _: &Context<Self>) {
+        tokio::time::sleep(Duration::from_secs(7)).await;
+    }
+}
+
+/// S8 deadlines: the trapping owned child dispatches the polite `Shutdown`
+/// and lingers in `stopped()`; at the parent's `shutdown_timeout` (5 s,
+/// from its exit begin) the scope deadline kills it (`PScopeDeadline`, the
+/// model's one `ScopeDeadline` step): the hook finishes and the final
+/// reason is `Killed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scope_deadline_kills_an_exiting_owned_child() {
+    let _serial = SERIAL.lock().await;
+    let system = spawned_concurrency::system::ActorSystem::new().unwrap();
+    let group = system.async_group("start-trace-deadline", 2).unwrap();
+    let p = Parent {
+        trap: false,
+        seen: Seen::default(),
+    }
+    .with_options(&group)
+    .start()
+    .await
+    .unwrap();
+    lifecycle_trace::record_start_parent(&p.child_handle());
+    let child = Lingers.start_link(&p.context()).await.unwrap();
+    p.request(Stop).await.unwrap();
+    p.wait_exit().await;
+    let reason = tokio::time::timeout(Duration::from_secs(20), child.wait_exit())
+        .await
+        .expect("the owned child never exited");
+    assert_eq!(reason, ExitReason::Killed);
+    children_done(1).await;
+    let events = write(
+        "scope_deadline_kills_an_exiting_owned_child",
+        "G",
+        false,
+        1000,
+    );
+    has(
+        &events,
+        &[
+            "SCommit:G",
+            "PExitBegin:Normal",
+            "PPublish",
+            "SExit:Shutdown",
+            "PScopeDeadline",
+            "SDie:Killed",
+            "SWorkDone",
+        ],
+    );
+    assert!(system.shutdown(LIMIT).await.complete);
+}

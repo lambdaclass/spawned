@@ -435,7 +435,7 @@ def generate_start(trace, workdir):
                   "    AdminStopEnabled = TRUE\n    ParentCanExit = TRUE\n    ParentKillEnabled = TRUE\n"
                   "    CloseEnabled = FALSE\n    OwnerCloseEnabled = FALSE\n"
                   f"    MaxMsgs = {sends}\n    ChildCanTrap = TRUE\n"
-                  "    UnlinkEnabled = TRUE\n    ScopeEnabled = FALSE\n"
+                  "    UnlinkEnabled = TRUE\n    ScopeEnabled = TRUE\n"
                   "    Fault = \"None\"\n    Trace <- TraceLog\n"
                   f"    TracePlace = {tla_string(place)}\n"
                   f"    TraceTrap = {'TRUE' if trace.get('ptrap') else 'FALSE'}\n"

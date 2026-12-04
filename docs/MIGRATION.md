@@ -115,9 +115,17 @@ Behaviour changes to check at call sites:
   exhaustively already needed a wildcard (`#[non_exhaustive]`); code that
   waited on an ignoring child (`wait_ready`) now gets
   `ChildUnavailable(ChildState::Ignored)` at once.
-- **Not in this release** (still 0.8 behaviour): scope ownership of linked
-  children (S8: a linked child of a managed parent is admitted to the
-  parent's group but not owned by its scope), `ChildSpec::options`,
+- **Behaviour change, linked children of managed actors (S8):** a
+  `start_link` child placed in a group of its parent's `ActorSystem`
+  (inherited or explicit) is owned by the parent's scope. When the parent
+  exits `Normal`, which in 0.8 (and OTP) left a non-trapping linked child
+  running, the child now gets `Shutdown`; a trapping child ends `Shutdown`
+  through `stopped()` instead of `Normal`. A child still running at the
+  parent's `shutdown_timeout` (5 s for a parent outside a supervisor) is
+  killed, and the parent's supervisor restarts the parent only once its
+  owned children finished. To keep a child past its parent, start it with
+  `start_monitor`, `spawn`/`start`, or in another system's group.
+- **Not in this release** (still 0.8 behaviour): `ChildSpec::options`,
   `ChildStartError`.
 
 - `ExitReason::Shutdown` carries an optional payload, OTP's
