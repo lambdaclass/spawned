@@ -15,7 +15,9 @@ Usage (docs/TESTING.md, "Simulated suites in CI"):
 
 `-p NAME` runs the integration tests of package NAME; `-p NAME:lib` runs its
 library unit tests too. `--test NAME` (repeatable) limits the run to those
-integration test targets.
+integration test targets. `--features LIST` builds with those features, and
+`--trace-dir DIR` sets `LIFECYCLE_TRACE_DIR` for every test. `--skip TARGET::TEST` (repeatable)
+leaves one test out.
 """
 import argparse
 import json
@@ -27,10 +29,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 
-def build(packages, tests, locked):
+def build(packages, tests, locked, features=None):
     cmd = ["cargo", "test", "--no-run", "--message-format=json"]
     if locked:
         cmd.append("--locked")
+    if features:
+        cmd += ["--features", features]
     for name, lib in packages:
         cmd += ["-p", name]
     if tests:
@@ -81,13 +85,13 @@ def list_tests(exe, cwd):
     return [t for t in names([]) if t not in ignored]
 
 
-def run_one(job, timeout):
+def run_one(job, timeout, env=None):
     target, exe, cwd, test = job
     start = time.monotonic()
     proc = subprocess.Popen(
         [exe, "--exact", test, "--test-threads", "1"],
         cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-        start_new_session=True,
+        start_new_session=True, env=env,
     )
     try:
         out, _ = proc.communicate(timeout=timeout)
@@ -106,19 +110,27 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=120)
     ap.add_argument("--no-locked", action="store_true")
+    ap.add_argument("--features")
+    ap.add_argument("--trace-dir")
+    ap.add_argument("--skip", action="append", default=[])
     args = ap.parse_args()
     packages = [(p.split(":")[0], p.endswith(":lib")) for p in args.package]
+    env = None
+    if args.trace_dir:
+        os.makedirs(args.trace_dir, exist_ok=True)
+        env = dict(os.environ, LIFECYCLE_TRACE_DIR=os.path.abspath(args.trace_dir))
 
     jobs = []
-    for target, exe, cwd in build(packages, args.test, not args.no_locked):
-        jobs += [(target, exe, cwd, t) for t in list_tests(exe, cwd)]
+    for target, exe, cwd in build(packages, args.test, not args.no_locked, args.features):
+        jobs += [(target, exe, cwd, t) for t in list_tests(exe, cwd)
+                 if f"{target}::{t}" not in args.skip]
     print(f"{len(jobs)} tests, {args.jobs} at a time, {args.timeout:.0f}s each", flush=True)
 
     failed = []
     times = []
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for target, test, status, secs, out in pool.map(
-            lambda j: run_one(j, args.timeout), jobs
+            lambda j: run_one(j, args.timeout, env), jobs
         ):
             times.append((secs, f"{target}::{test}"))
             if status != "ok":

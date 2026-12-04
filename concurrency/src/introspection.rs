@@ -96,7 +96,7 @@ impl SystemId {
     #[cfg_attr(not(feature = "async"), allow(dead_code))]
     pub(crate) fn next() -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        Self(spawned_rt::ids::next(&NEXT))
     }
 }
 

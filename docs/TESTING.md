@@ -742,19 +742,27 @@ these limits:
   `recv_timeout`) computes its kernel deadline from virtual time: it can
   return at once or stall until the poll watchdog fires. Blocking the
   simulated thread is outside the model either way.
-- Remaining nondeterminism between runs in one process: actor, monitor and
-  registration ids come from process-global counters (their order within a
-  run is fixed, their values depend on earlier tests), and the name
-  registry, failpoint configuration and their counters are process-global
-  state shared by every world. `spawned_rt::time::Instant` read on a thread
+- Remaining nondeterminism between runs in one process: ids (actor, monitor,
+  link edge, registration, admission, system, reply registry, trace, job and
+  disposal numbers) come from the world's own counters, starting at 1, only
+  while the world is the only one alive in the process (D5; one test per
+  process, `--test-threads 1`, or a `sim_test` seed sweep). A world created
+  while another is alive (libtest's parallel test threads) and a thread with
+  no world draw from the process-global counters, offset by
+  `sim::SHARED_IDS` (2^32) so they never collide with a world's ids:
+  their order within a run is fixed, their values depend on what else runs.
+  `sim::ids_are_per_world()` says which applies. The name registry,
+  failpoint configuration and their counters are process-global state
+  shared by every world. `spawned_rt::time::Instant` read on a thread
   with no live simulation falls back to wall-clock time. The poll watchdog is
   wall-clock based: a debugger pause or an overloaded machine can trip it
   (it only ever aborts, never changes a schedule); `SPAWNED_SIM_POLL_TIMEOUT=0`
   disables it. The actor turn budget is wall-clock based too and can fail a
   run on such a machine; `SPAWNED_SIM_TURN_BUDGET=0` disables it. `registry::registered()` returns names sorted, so its order
-  does not depend on the hash map's random state. Also wall-clock based:
-  `FailScenario::setup()` without
-  `SPAWNED_FAILPOINTS_SEED` (seeded from `SystemTime`; use `with_seed`).
+  does not depend on the hash map's random state, and `PendingReplies::drain`
+  follows insertion order (#261). `FailScenario::setup()` without
+  `SPAWNED_FAILPOINTS_SEED` seeds from the world's entropy stream under the
+  cfg (D5), so a same-seed rerun arms the same failpoint sequence.
   The harness's panic-output filter installs one process-wide panic hook.
 
 Excluded under the cfg (compiled out with `#[cfg(not(spawned_sim))]`, so not
@@ -828,14 +836,12 @@ instead of hanging the binary. Failing seeds leave their decision tapes in the
 `sim-tapes` artifact. The run takes under a minute after the build; the
 seed counts are the defaults (8 per `sim_test`, 200 for the `sim.rs`
 sweeps, 64 for the `supervision_races` sweep, which also asserts that some
-seed reached its window). A further step runs the simulated trace suites
-(`supervision_trace`, `cohort_trace`, `tree_trace`, `coordinator_trace`,
-`nested_supervision`) built with `lifecycle-trace,failpoints`, each binary in
-one process with `--test-threads 1` (recordings are process-wide): the step
-above compiles recording out, and a test can wrongly assume what its trace
-shows (`trace_unpublished_generation_killed_or_stuck` failed seed 2 that
-way). It adds one build of `spawned-concurrency` with those features and
-about 15 s of tests. Larger sweeps (`SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_ITERATIONS`, the
+seed reached its window). This run compiles lifecycle recording out; the
+simulated trace suites built with `lifecycle-trace,failpoints` run in the
+`sim-rerun` job ([Same-seed reruns (S2)](#same-seed-reruns-s2)), whose first
+run is each of those binaries in one process over seeds 0-7: a test can
+wrongly assume what its trace shows (`trace_unpublished_generation_killed_or_stuck`
+failed seed 2 that way, #342). Larger sweeps (`SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_ITERATIONS`, the
 ignored `explore_budget_table`) stay manual. Same run locally:
 
 ```sh
@@ -855,6 +861,45 @@ A unit test that must wait on actors from a runtime it entered drives that
 runtime (`rt.block_on(test_wait::wait_for_async(..))`), never a blocking
 `test_wait::wait_for`: under the cfg that thread's clock is virtual and
 frozen, so a blocking poll never sees the effect or its deadline.
+
+### Same-seed reruns (S2)
+
+The `sim-rerun` job in `.github/workflows/ci.yml` checks that a simulated
+world depends only on its seed (determinism D5). `scripts/check-sim-rerun.py`
+builds the simulated lifecycle-trace suites (`supervision_trace`,
+`cohort_trace`, `tree_trace`, `coordinator_trace`, `nested_supervision`) with
+the cfg and `--features lifecycle-trace,failpoints`, and runs them twice:
+
+1. each binary in one process, its tests one after another (`--test-threads
+   1`), every `sim_test` over its default seeds 0-7, so the trace a test
+   writes comes from seed 7's world, run after every earlier test and seed of
+   the binary;
+2. each test in a process of its own with `SPAWNED_SIM_SEED=7`: the same
+   world, run first in a fresh process.
+
+The two trace directories must be byte-identical (51 traces). Before D5 they
+were not: the tree traces carry supervisor trace ids, which came from a
+process-global counter (`root: 86` in the first run, `root: 2` in the
+second). The supervision, cohort and coordinator traces carry no ids; they
+check that nothing else (clock, entropy, an unordered walk) leaks into a
+run. Planting a process-global counter back (`TraceId::next` as a plain
+`fetch_add`) fails the check on both tree traces. Both runs take about 10 s
+after the build (four processes at a time, as in CI).
+The first run is also the simulated trace suites' only run with
+lifecycle-trace (the `sim` job compiles recording out). The `#[tokio::test]` trace binaries (`lifecycle_trace`,
+`reply_trace`, `job_trace`, `coverage_trace`, `disposal_trace`) are not
+simulated suites and hang or fail under the cfg; `start_trace` and
+`introspection_trace` are compiled out there. Same run locally:
+
+```sh
+RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim-rerun \
+  python3 scripts/check-sim-rerun.py --jobs 4 --timeout 120 \
+    --test supervision_trace --test cohort_trace --test tree_trace \
+    --test coordinator_trace --test nested_supervision
+```
+
+`--out DIR` keeps both runs' traces; on a difference the script prints the
+first lines of each differing file's diff.
 
 ### Exploration strategies (`sim::explore`)
 
