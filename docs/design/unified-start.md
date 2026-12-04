@@ -13,8 +13,8 @@ API-review cleanups (`send_request`, `#[non_exhaustive]` builders).
 5.1-5.5 (the startup cell, disposition at publication, abandonment, answering
 with `pending`), 6 (the init timer and stuck policy), 7 (start-time names), 8
 (continuations), 9 partly (supervised `ignore`: `ChildStart::Ignore`,
-`ChildState::Ignored`, the cohort rule, the models and traces), 10 partly (`Mock::spawn`/`spawn_with`, `TestSystem::spawn`/
-`start`/`spawn_mock`/`options`), 12 (migration), 16.2 (trace validation:
+`ChildState::Ignored`, the cohort rule, the models and traces), 10 (`Mock::spawn`/`spawn_with`, `on_started`, `start_delay`, `drop_flag`,
+`TestSystem::spawn`/`start`/`spawn_mock`/`options`), 12 (migration), 16.2 (trace validation:
 `TraceStart.tla`, all 28 event kinds, 16 recorded scenarios, 15
 recorded-trace controls).
 
@@ -29,7 +29,6 @@ recorded-trace controls).
   `ChildState::Ignored`, the `Supervision.tla`/`Cohorts.tla` changes) is
   implemented, except the `ChildInfo`/`ChildCounts` rows, which come with
   introspection's `which_children`/`count_children`.
-- 10: `Mock::on_started`, `start_delay`, `drop_flag`.
 - 16.3-16.5: the simulator races, the fuzzer's start generator and oracles,
   the planted-bug patches of 16.5. The Loom row has one of five tests
   (`start_edge_commit_races_parent_exit_begin`).

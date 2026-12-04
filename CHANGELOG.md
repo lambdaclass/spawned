@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- Ethrex-shaped hotpath benchmarks with no chain data
+  (`benchmarks/hotpath/driver.rs`): `async_ct_ethrex_fanin` (eight
+  producers send mixed-size frames, 64 B to 16 KiB, to one connection
+  actor), `async_ct_ethrex_lease` (16 callers churn peer leases on one
+  PeerTable actor, retrying on `None`) and `async_ct_ethrex_reads` (writes
+  interleaved with request-reply reads) join the perf gate, so every PR is
+  held to the shapes of Ethrex's RLPx and PeerTable actors without a node or
+  a database; `async_ethrex_fanin` is the timed, non-gated variant.
+  benchmarks/README.md, docs/TESTING.md.
+- The introspection JSON encoder names a supervised `ignore`
+  (`ChildState::Ignored` encodes as `"ignored"`).
+- CI: bump `pin-project-lite` to 0.2.19 (0.2.16 was yanked, failing
+  `supply-chain`); stop tracking `examples/thread_only/target` (1,388 build
+  files); fix three flaky tests. Two introspection tests now wait until the
+  coarse clock has started (a stamp taken before it reads
+  `ClockNotStarted`) and until the ranked actor is idle;
+  `metrics_retained` churns up to five rounds until every exercised gauge
+  has risen, instead of trusting one sample.
+
 - A skipped `stopped()` is a `warn` once per actor type when the actor
   overrides it (`#[stopped]` in `#[actor]`, or `const HAS_STOPPED: bool =
   true` on a hand-written impl): a kill or an untrapped exit signal, such as
