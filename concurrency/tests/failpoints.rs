@@ -2125,3 +2125,125 @@ mod native {
         );
     }
 }
+
+/// Counts its `started()` calls.
+struct CountsStart(Arc<AtomicUsize>);
+impl Actor for CountsStart {
+    async fn started(&mut self, _: &Context<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Codex review of 0.9, item 9: the supervisor's admission closes (its
+/// start is cancelled) between a generation's admission check and its
+/// commit (`start.before_reserved_commit`). The commit holds the gate and
+/// refuses: the name never appears (`system.dispatch_actor` would keep a
+/// wrongful one visible) and `started()` never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_after_admission_closed_registers_nothing() {
+    use spawned_concurrency::tasks::{Name, StartOptions};
+    static NAME: Name<CountsStart> = Name::new("failpoints-closed-commit");
+    let _scenario = FailScenario::setup();
+    failpoints::configure(
+        "start.before_reserved_commit",
+        FailPoint::new(Action::Delay(Duration::from_millis(300))).times(1),
+    )
+    .unwrap();
+    failpoints::configure(
+        "system.dispatch_actor",
+        FailPoint::new(Action::Delay(Duration::from_millis(400))).times(1),
+    )
+    .unwrap();
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("failpoints-closed-commit", 1).unwrap();
+    let started = Arc::new(AtomicUsize::new(0));
+    let counter = started.clone();
+    let mut tree = system.supervisor(config(0)).unwrap();
+    tree.add(
+        ChildSpec::new("late", &group, move |_| {
+            let counter = counter.clone();
+            async move { Ok::<_, String>(CountsStart(counter)) }
+        })
+        .options(StartOptions::new().name(NAME.clone())),
+    )
+    .unwrap();
+    // Cancelling the start closes admission and rolls the tree back while
+    // the generation waits in the failpoint.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), tree.start())
+            .await
+            .is_err()
+    );
+    let until = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < until {
+        assert!(
+            NAME.whereis().is_none(),
+            "registered after admission closed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 0, "started() ran");
+    assert!(failpoints::stats("start.before_reserved_commit").fired >= 1);
+    assert!(system.shutdown(LIMIT).await.complete);
+}
+
+/// Starts a linked child from a turn.
+struct OwnerNode;
+impl Actor for OwnerNode {}
+struct LinkChild;
+impl Message for LinkChild {
+    type Result = ActorRef<OwnerNode>;
+}
+impl Handler<LinkChild> for OwnerNode {
+    async fn handle(
+        &mut self,
+        _: LinkChild,
+        reply: spawned_concurrency::PendingReply<'_, ActorRef<OwnerNode>>,
+        ctx: &Context<Self>,
+    ) {
+        reply.reply(OwnerNode.start_link(ctx).await.unwrap());
+    }
+}
+
+/// Codex review of 0.9, item 6: an abnormal parent exit skips the S8 polite
+/// stop of a linked member, whose link notice carries the reason. If the
+/// member unlinks between that decision and the fenced delivery
+/// (`scope.before_owner_notices`), the notice is dropped; the member must
+/// still be stopped (`Shutdown`), not left running until the scope
+/// deadline's kill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_unlinking_from_an_abnormal_exit_is_still_stopped() {
+    let _scenario = FailScenario::setup();
+    failpoints::configure(
+        "scope.before_owner_notices",
+        FailPoint::new(Action::Delay(Duration::from_millis(500))).times(1),
+    )
+    .unwrap();
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("failpoints-unlink-race", 2).unwrap();
+    let parent = OwnerNode.with_options(&group).start().await.unwrap();
+    let child = parent.request(LinkChild).await.unwrap();
+
+    let began = Instant::now();
+    parent
+        .child_handle()
+        .stop_with_reason(ExitReason::shutdown_with("drained"));
+    while failpoints::stats("scope.before_owner_notices").fired < 1 {
+        assert!(
+            began.elapsed() < LIMIT,
+            "the publication never reached the window"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    child.context().unlink(&parent.child_handle());
+    let reason = tokio::time::timeout(LIMIT, child.child_handle().wait_exit_async())
+        .await
+        .expect("the member was not stopped");
+    assert_eq!(reason, ExitReason::Shutdown(None));
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "stopped only by the deadline: {:?}",
+        began.elapsed()
+    );
+    assert!(system.shutdown(LIMIT).await.complete);
+}

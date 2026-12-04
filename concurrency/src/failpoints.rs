@@ -204,6 +204,14 @@ pub const SITES: &[Site] = &[
                       decision is still the timer's.",
     },
     Site {
+        name: "scope.before_owner_notices",
+        has_error: false,
+        description: "An S8 owner's publication, after its polite Shutdown pass and \
+                      before its link notices are delivered, when an abnormal exit \
+                      skipped a linked member. Delay lets the member unlink: it must \
+                      still be stopped, not left to the deadline kill.",
+    },
+    Site {
         name: "start.before_reserved_commit",
         has_error: false,
         description: "A supervised generation passed its scope's admission check and is \

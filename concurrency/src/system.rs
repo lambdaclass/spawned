@@ -1192,13 +1192,42 @@ impl Scope {
     /// member dispatches this exit first. Delivered directly, not through
     /// the member's scope, so a member still in `started()` finishes its
     /// init (its admission stays open).
-    pub(crate) fn stop_members(&self, owner: crate::ActorId, reason: &ExitReason) {
+    ///
+    /// Returns the members skipped because the parent's notice is expected
+    /// to carry its reason; [`Scope::stop_unnotified`] rechecks them once the
+    /// notices are delivered.
+    pub(crate) fn stop_members(
+        &self,
+        owner: crate::ActorId,
+        reason: &ExitReason,
+    ) -> Vec<ChildHandle> {
+        let mut expecting = Vec::new();
         for member in self.pending_members() {
             if member.exit_reason().is_some() {
                 continue;
             }
-            let notified = !matches!(reason, ExitReason::Normal) && member.links().contains(&owner);
-            if notified || link::lock_request(&member.signal_target().request).exit_pending() {
+            if link::lock_request(&member.signal_target().request).exit_pending() {
+                continue;
+            }
+            if !matches!(reason, ExitReason::Normal) && member.links().contains(&owner) {
+                expecting.push(member);
+                continue;
+            }
+            member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Shutdown(None), true);
+        }
+        expecting
+    }
+    /// After the owner's link notices are delivered: a member that expected
+    /// one but has no exit pending did not get it (it unlinked between
+    /// [`Scope::stop_members`] and the fenced delivery), so it gets the
+    /// polite `Shutdown` rather than waiting for the deadline kill (Codex
+    /// review of 0.9, item 6). A delivered notice always leaves an exit
+    /// pending: a requested reason, or a trapping member's queued parent exit.
+    pub(crate) fn stop_unnotified(&self, expecting: Vec<ChildHandle>) {
+        for member in expecting {
+            if member.exit_reason().is_some()
+                || link::lock_request(&member.signal_target().request).exit_pending()
+            {
                 continue;
             }
             member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Shutdown(None), true);
@@ -1787,6 +1816,17 @@ impl<F: Future> Future for Tracked<F> {
     }
 }
 
+/// S8: a member is pending until its own scope completes (it may have
+/// exited while members it owns still run).
+fn member_pending(member: &ChildHandle) -> bool {
+    member.exit_reason().is_none()
+        || member
+            .signal_target()
+            .meta
+            .scope()
+            .is_some_and(|scope| !*scope.done.borrow())
+}
+
 #[cfg(test)]
 mod coordinator_tests {
     use super::*;
@@ -1919,15 +1959,4 @@ mod coordinator_tests {
         )
         .await;
     }
-}
-
-/// S8: a member is pending until its own scope completes (it may have
-/// exited while members it owns still run).
-fn member_pending(member: &ChildHandle) -> bool {
-    member.exit_reason().is_none()
-        || member
-            .signal_target()
-            .meta
-            .scope()
-            .is_some_and(|scope| !*scope.done.borrow())
 }
