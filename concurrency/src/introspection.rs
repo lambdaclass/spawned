@@ -117,7 +117,8 @@ pub struct ActorInfo {
     pub system: Option<SystemId>,
     /// `std::any::type_name` of the actor (OTP `initial_call`).
     pub actor_type: &'static str,
-    /// Set with `Context::set_label` (OTP 27 `proc_lib:set_label`).
+    /// The start's `StartOptions::label`, replaced by `Context::set_label`
+    /// (OTP 27 `proc_lib:set_label`).
     pub label: Option<Arc<str>>,
     /// The first name the actor holds in the [`registry`](crate::registry)
     /// (OTP `registered_name`): names registered through the actor's own

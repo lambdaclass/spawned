@@ -260,20 +260,29 @@ impl Handler<Ping> for TakesExactly {
     }
 }
 
-/// Planted bug 25 (simulator race): `started()` returns at the init
-/// timer's own instant, so the schedule explorer orders the ready commit
-/// and the timer's expiry both ways. Whichever wins, a child answered
-/// `Started` is never killed by the timer (`TimeoutNeverKillsReady`).
+/// Planted bug 25 (simulator race): `started()` returns shortly before the
+/// init timer's instant (at the instant itself the decision is now always
+/// the timer's), and the timer then runs. A child answered `Started` is
+/// never killed by the timer (`TimeoutNeverKillsReady`). Under the
+/// simulator the start is always ready; on a loaded real runtime it may
+/// time out, which is also correct.
 #[spawned_macros::sim_test]
 async fn the_init_timer_never_kills_a_ready_child() {
     let after = Duration::from_millis(50);
-    let result = TakesExactly(after)
+    let result = TakesExactly(after / 2)
         .with_options(StartOptions::new().init_timeout(after))
         .start()
         .await;
+    #[cfg(spawned_sim)]
+    assert!(
+        result.is_ok(),
+        "ready before the expiry: {:?}",
+        result.as_ref().err()
+    );
     match result {
         Ok(actor) => {
-            spawned_rt::tasks::sleep(Duration::from_millis(20)).await;
+            // Past the expiry: the timer has run and lost.
+            spawned_rt::tasks::sleep(after).await;
             assert!(
                 actor.request(Ping).await.is_ok(),
                 "a child answered Started was killed by the init timer"
@@ -286,12 +295,15 @@ async fn the_init_timer_never_kills_a_ready_child() {
     }
 }
 
-/// Planted bug 25 (failpoint): the timer fires before the ready commit but
-/// reaches the cell after it (`start.init_timer_fire` delays it). The ready
-/// commitment stands; the timer loses and kills nothing.
+/// Planted bug 25 (failpoint), revised for the absolute deadline (Codex
+/// review of 0.9, item 7): the timer task is delayed past the moment
+/// `started()` returns (`start.init_timer_fire`), as a blocked runtime
+/// would delay it. The expiry is an instant, not the task's arrival: the
+/// decision after it is the timer's (`InitTimeout`), and the late task then
+/// finds the cell committed and does nothing.
 #[cfg(all(feature = "failpoints", not(spawned_sim)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_timer_reaching_the_cell_after_ready_loses() {
+async fn a_delayed_timer_task_does_not_extend_the_deadline() {
     use spawned_concurrency::failpoints::{self, Action, FailPoint, FailScenario};
     let _scenario = FailScenario::setup();
     failpoints::configure(
@@ -299,21 +311,19 @@ async fn a_timer_reaching_the_cell_after_ready_loses() {
         FailPoint::new(Action::Delay(Duration::from_millis(400))).times(1),
     )
     .unwrap();
-    let actor = TakesExactly(Duration::from_millis(100))
+    let started = TakesExactly(Duration::from_millis(100))
         .with_options(StartOptions::new().init_timeout(Duration::from_millis(20)))
         .start()
-        .await
-        .unwrap();
-    // Until the delayed timer has reached the cell.
-    let deadline = std::time::Instant::now() + LIMIT;
-    while failpoints::stats("start.init_timer_fire").fired < 1 {
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(600)).await;
+        .await;
     assert!(
-        actor.request(Ping).await.is_ok(),
-        "the late timer killed a ready child"
+        matches!(started, Err(StartError::InitTimeout { .. })),
+        "a start that returned after its deadline became ready: {:?}",
+        started.map(|a| a.id())
+    );
+    assert_eq!(
+        failpoints::stats("start.init_timer_fire").fired,
+        1,
+        "the timer task was not delayed"
     );
 }
 
@@ -405,4 +415,18 @@ async fn a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline() {
     release.send(()).unwrap();
     parent.wait_exit().await;
     assert!(system.shutdown(LIMIT).await.complete);
+}
+
+/// Codex review of #335, blocker 2: an `init_timeout` whose expiry is not
+/// representable is no timeout; the start must not panic after its commit.
+#[spawned_macros::sim_test]
+async fn a_huge_init_timeout_is_no_timeout() {
+    let actor = TakesExactly(Duration::ZERO)
+        .with_options(StartOptions::new().init_timeout(Duration::MAX))
+        .start()
+        .await
+        .expect("started");
+    actor.request(Ping).await.unwrap();
+    actor.child_handle().stop();
+    actor.join().await;
 }

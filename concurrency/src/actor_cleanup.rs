@@ -441,8 +441,14 @@ impl<C: Fn()> Drop for ActorCleanup<C> {
             // the parent's `PPublish` step and ahead of the link notices (a
             // trapping member dispatches it before a `Normal` notice).
             #[cfg(feature = "async")]
-            if let Some(owner) = &self.owner {
-                owner.stop_members(self.id, &reason);
+            let expecting = self
+                .owner
+                .as_ref()
+                .map(|owner| owner.stop_members(self.id, &reason));
+            // Between the polite stop and the link notices' delivery.
+            #[cfg(feature = "async")]
+            if expecting.as_ref().is_some_and(|e| !e.is_empty()) {
+                fail_point!("scope.before_owner_notices");
             }
             // The start edge's notice is disposed of by the commitment and
             // the waiter; the others are ordinary.
@@ -454,12 +460,19 @@ impl<C: Fn()> Drop for ActorCleanup<C> {
                 }
                 None => None,
             };
-            if let Some(notices) = notices.take() {
-                notices.deliver();
-            }
+            let fenced = notices
+                .take()
+                .map(|notices| notices.deliver_reporting_fenced())
+                .unwrap_or_default();
             if let Some(edge) = edge {
                 edge.deliver();
             }
+            #[cfg(feature = "async")]
+            if let (Some(owner), Some(expecting)) = (&self.owner, expecting) {
+                owner.stop_unnotified(expecting, &fenced);
+            }
+            #[cfg(not(feature = "async"))]
+            drop(fenced);
         });
         // Unlisted just before publication: once `wait_exit()` is ready,
         // `introspection::info(id)` is `None` (OTP: `undefined`).

@@ -2125,3 +2125,176 @@ mod native {
         );
     }
 }
+
+/// Counts its `started()` calls.
+struct CountsStart(Arc<AtomicUsize>);
+impl Actor for CountsStart {
+    async fn started(&mut self, _: &Context<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Codex review of 0.9, item 9: the supervisor's admission closes (its
+/// start is cancelled) between a generation's admission check and its
+/// commit (`start.before_reserved_commit`). The commit holds the gate and
+/// refuses: the name never appears (`system.dispatch_actor` would keep a
+/// wrongful one visible) and `started()` never runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_after_admission_closed_registers_nothing() {
+    use spawned_concurrency::tasks::{Name, StartOptions};
+    static NAME: Name<CountsStart> = Name::new("failpoints-closed-commit");
+    let _scenario = FailScenario::setup();
+    failpoints::configure(
+        "start.before_reserved_commit",
+        FailPoint::new(Action::Delay(Duration::from_millis(1000))).times(1),
+    )
+    .unwrap();
+    failpoints::configure(
+        "system.dispatch_actor",
+        FailPoint::new(Action::Delay(Duration::from_millis(1500))).times(1),
+    )
+    .unwrap();
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("failpoints-closed-commit", 1).unwrap();
+    let started = Arc::new(AtomicUsize::new(0));
+    let counter = started.clone();
+    let mut tree = system.supervisor(config(0)).unwrap();
+    tree.add(
+        ChildSpec::new("late", &group, move |_| {
+            let counter = counter.clone();
+            async move { Ok::<_, String>(CountsStart(counter)) }
+        })
+        .options(StartOptions::new().name(NAME.clone())),
+    )
+    .unwrap();
+    // Cancelling the start, once the generation waits in the failpoint,
+    // closes admission and rolls the tree back.
+    let reached = async {
+        while failpoints::stats("start.before_reserved_commit").fired < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        _ = tree.start() => panic!("the start finished inside the failpoint"),
+        _ = tokio::time::timeout(LIMIT, reached) => {}
+    }
+    assert_eq!(failpoints::stats("start.before_reserved_commit").fired, 1);
+    let until = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < until {
+        assert!(
+            NAME.whereis().is_none(),
+            "registered after admission closed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(started.load(Ordering::SeqCst), 0, "started() ran");
+    assert!(failpoints::stats("start.before_reserved_commit").fired >= 1);
+    assert!(system.shutdown(LIMIT).await.complete);
+}
+
+/// Starts a linked child from a turn.
+struct OwnerNode;
+impl Actor for OwnerNode {}
+struct LinkChild;
+impl Message for LinkChild {
+    type Result = ActorRef<OwnerNode>;
+}
+impl Handler<LinkChild> for OwnerNode {
+    async fn handle(
+        &mut self,
+        _: LinkChild,
+        reply: spawned_concurrency::PendingReply<'_, ActorRef<OwnerNode>>,
+        ctx: &Context<Self>,
+    ) {
+        reply.reply(OwnerNode.start_link(ctx).await.unwrap());
+    }
+}
+
+/// Codex review of 0.9, item 6: an abnormal parent exit skips the S8 polite
+/// stop of a linked member, whose link notice carries the reason. If the
+/// member unlinks between that decision and the fenced delivery
+/// (`scope.before_owner_notices`), the notice is dropped; the member must
+/// still be stopped (`Shutdown`), not left running until the scope
+/// deadline's kill.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_unlinking_from_an_abnormal_exit_is_still_stopped() {
+    let _scenario = FailScenario::setup();
+    failpoints::configure(
+        "scope.before_owner_notices",
+        FailPoint::new(Action::Delay(Duration::from_millis(1500))).times(1),
+    )
+    .unwrap();
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("failpoints-unlink-race", 2).unwrap();
+    let parent = OwnerNode.with_options(&group).start().await.unwrap();
+    let child = parent.request(LinkChild).await.unwrap();
+
+    let began = Instant::now();
+    parent
+        .child_handle()
+        .stop_with_reason(ExitReason::shutdown_with("drained"));
+    while failpoints::stats("scope.before_owner_notices").fired < 1 {
+        assert!(
+            began.elapsed() < LIMIT,
+            "the publication never reached the window"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    child.context().unlink(&parent.child_handle());
+    let reason = tokio::time::timeout(LIMIT, child.child_handle().wait_exit_async())
+        .await
+        .expect("the member was not stopped");
+    assert_eq!(reason, ExitReason::Shutdown(None));
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "stopped only by the deadline: {:?}",
+        began.elapsed()
+    );
+    assert!(system.shutdown(LIMIT).await.complete);
+}
+
+/// Codex review of #335, blocker 1: the init expiry has passed when the
+/// instance first runs (`system.dispatch_actor` delays it), while the timer
+/// task is delayed further (`start.init_timer_fire`). The instance takes the
+/// timer's commitment itself: `started()` is never begun and the start
+/// answers `InitTimeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_start_never_begins_started() {
+    let _scenario = FailScenario::setup();
+    failpoints::configure(
+        "system.dispatch_actor",
+        FailPoint::new(Action::Delay(Duration::from_millis(400))).times(1),
+    )
+    .unwrap();
+    failpoints::configure(
+        "start.init_timer_fire",
+        FailPoint::new(Action::Delay(Duration::from_millis(2000))).times(1),
+    )
+    .unwrap();
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("failpoints-expired", 1).unwrap();
+    let began = Arc::new(AtomicUsize::new(0));
+    let started = CountsStart(began.clone())
+        .with_options(
+            spawned_concurrency::tasks::StartOptions::new()
+                .group(&group)
+                .init_timeout(Duration::from_millis(50)),
+        )
+        .start()
+        .await;
+    assert!(
+        matches!(
+            started,
+            Err(spawned_concurrency::StartError::InitTimeout { .. })
+        ),
+        "{:?}",
+        started.map(|a| a.id())
+    );
+    assert_eq!(
+        began.load(Ordering::SeqCst),
+        0,
+        "started() ran after expiry"
+    );
+    assert_eq!(failpoints::stats("system.dispatch_actor").fired, 1);
+    assert!(system.shutdown(LIMIT).await.complete);
+}

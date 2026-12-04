@@ -233,3 +233,83 @@ async fn scope_deadline_kills_a_lingering_member() {
     );
     assert!(system.shutdown(LIMIT).await.complete);
 }
+
+/// Start a linked child with this configuration from inside a turn.
+struct SpawnNode(Node);
+impl Message for SpawnNode {
+    type Result = Result<ActorRef<Node>, StartError>;
+}
+impl Handler<SpawnNode> for Node {
+    async fn handle(
+        &mut self,
+        msg: SpawnNode,
+        reply: PendingReply<'_, Result<ActorRef<Node>, StartError>>,
+        ctx: &Context<Self>,
+    ) {
+        reply.reply(msg.0.start_link(ctx).await);
+    }
+}
+
+/// Keep the actor in one turn for this long.
+struct Busy(Duration);
+impl Message for Busy {
+    type Result = ();
+}
+impl Handler<Busy> for Node {
+    async fn handle(&mut self, msg: Busy, reply: PendingReply<'_, ()>, _: &Context<Self>) {
+        reply.reply(());
+        tokio::time::sleep(msg.0).await;
+    }
+}
+
+/// S8 transitivity through a published intermediate (Codex review of 0.9,
+/// item 11). The middle actor traps exits and is busy when the root exits,
+/// so its exit, and its own scope deadline, begin about 3 s after the
+/// root's; it then publishes at once. The grandchild traps exits, is busy
+/// in a turn until about 6 s, and would then run a 30 s `stopped()`. The
+/// root's deadline (5 s) must reach it through the middle's scope although
+/// the middle has exited: the kill then ends it when its turn returns,
+/// skipping `stopped()`. Reached only through the middle's own deadline
+/// (8 s), the kill would come after `stopped()` began, which it cannot
+/// preempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn root_deadline_reaches_through_a_published_middle() {
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("scope-transitive", 4).unwrap();
+    let root = Node::default().with_options(&group).start().await.unwrap();
+    let middle = root
+        .request(SpawnNode(Node {
+            trap: true,
+            ..Node::default()
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    let released = Arc::new(AtomicBool::new(false));
+    let grandchild = middle
+        .request(SpawnNode(Node {
+            trap: true,
+            linger: Some(Duration::from_secs(30)),
+            released: released.clone(),
+        }))
+        .await
+        .unwrap()
+        .unwrap();
+    grandchild
+        .request(Busy(Duration::from_secs(6)))
+        .await
+        .unwrap();
+    middle.request(Busy(Duration::from_secs(3))).await.unwrap();
+
+    let began = std::time::Instant::now();
+    root.child_handle().stop();
+    assert_eq!(exit_of(&middle).await, ExitReason::Shutdown(None));
+    assert_eq!(exit_of(&grandchild).await, ExitReason::Killed);
+    let elapsed = began.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "the root's deadline did not reach the grandchild: {elapsed:?}"
+    );
+    assert!(!released.load(Ordering::SeqCst), "stopped() ran");
+    assert!(system.shutdown(LIMIT).await.complete);
+}

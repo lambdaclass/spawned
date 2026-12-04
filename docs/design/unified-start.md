@@ -35,7 +35,14 @@ recorded-trace controls; S8's polite stop and scope deadline included).
   exceed Clippy's large-error bound. A generation is not a `start_link` from
   an actor (the supervisor is a task, not an actor): it is a `spawn` into the
   scope the supervisor reserved, with the spec's options, the attempt's
-  deadline rechecked in the commit and armed as the init timer. The
+  deadline rechecked in the commit (under the registry lock when a name is
+  inserted) and armed as the init timer. The commit runs under the
+  supervisor's admission gate and the group's lock (`Scope::admit_commit`),
+  so a supervisor that closes admission between the generation's check and
+  its commit refuses it: no name or instance appears. Observable
+  difference from a `start_link`: the generation has no link to the
+  supervisor (`links()`), and `ActorInfo::parent` is the system, with the
+  supervisor in `ActorInfo::supervisor`. The
   supervisor reads the init timer's `TimedOut` commitment directly and fails
   the attempt at once, as `Start(InitTimeout)`; the instance, killed when its
   `started()` returns, ends `Killed`. An invalid option is refused by `add()`
@@ -315,7 +322,7 @@ did not return `{ok, ..}`, and cleanup before readiness belongs in
 
 **One rule for kills and the startup decision** (round 3: Codex 1, agy F1).
 A non-ready resolution and D happen in **one critical section**. Under the
-child's exit-request lock (rank 3 of the lock order), the resolution:
+child's exit-request lock (rank 4 of the lock order), the resolution:
 
 1. reads the held signals and the returned outcome;
 2. commits the decision;
@@ -546,19 +553,23 @@ order (Codex R1, agy F4).
 |---|---|---|
 | 1 | owner scope admission gate (`Admission`), then the system's | commit; the readiness commit (5.1); scope or system shutdown closing admission |
 | 2 | one group's admission state, and never two group locks at once | commit (the target group); release at publication |
-| 3 | an actor's exit-request lock | commit (the parent); exit begin; D |
-| 4 | link and monitor tables: one, or two in `Arc::as_ptr` order (`link.rs` `with_pair`) | commit (the parent's table only, since the child's is private); ordinary `link`, `unlink`, `monitor`; D |
-| 5 | the registry | commit; release at publication; `whereis` |
+| 3 | link and monitor tables: one, or two in `Arc::as_ptr` order (`link.rs` `with_pair`) | commit (the parent's table only, since the child's is private); ordinary `link`, `unlink`, `monitor`; D |
+| 4 | an actor's exit-request lock | commit (the parent, inside its table); exit begin; D |
+| 5 | the registry | commit; release at publication; `whereis` (which clones the stored `Arc` under it and runs the value's own `Clone` after releasing it, so user code never runs under rank 5) |
 | 6 | a startup cell | the readiness commit; the timer; publication's disposition; the waiter; abandonment |
 
 Rules:
 
-- **Scope state.** A `Scope`'s own state lock is never held while a group,
-  exit-request, table or registry lock is taken (0.8's `Scope` methods take
-  the group first; they stay leaves).
+- **Scope state.** A `Scope`'s own state lock is taken after its gate and
+  group (ranks 1 and 2) and is otherwise a leaf, with one exception: a
+  managed registration (`Scope::register`) and a supervised generation's
+  commit (`Scope::admit_commit`) hold it while taking the registry (rank 5),
+  so neither the supervisor's, the group's nor the generation's own closure
+  can let a name appear after it. Nothing holding the registry takes a scope
+  lock.
 - **Delivery outside the locks.** A notice, a signal or a kill decided under a
   lock is delivered after the lock is released. Delivery takes the target's
-  mailbox and exit-request locks, which are rank 3. Nothing decides under
+  mailbox and exit-request locks, which are rank 4. Nothing decides under
   rank 3 or 4 and then takes rank 1 or 2.
 - **Cross-group starts.** An actor in `G_p` starting a child in `G_c`, while
   an actor in `G_c` starts one in `G_p`, holds its owner gate and then one
@@ -628,7 +639,7 @@ admitted to a group of the parent's `ActorSystem`.
 **When the parent exits** (Codex R2, agy F3):
 
 1. **At P's exit begin:** new starts through P are refused as
-   `ParentExited`. The check is under P's exit-request lock (rank 3), not P's
+   `ParentExited`. The check is under P's exit-request lock (rank 4), not P's
    scope gate. The scope deadline is armed (below). P's scope admission gate
    stays open (round 3, agy F2). A child already inside `started()` finishes
    init as OTP's does, and may commit ready; it then gets P's exit at P's
@@ -670,7 +681,12 @@ two deadlines takes the earlier. Anchors:
 No later transition extends a deadline: a deadline only moves earlier. The
 reason stays final after D, and a kill after D does nothing. P stuck before
 its D does not delay anything, since the scope deadline is anchored at P's
-exit begin. A member that is never told to stop (P stuck in `stopped()`, so
+exit begin. **Deviation (0.9):** the implementation measures the scope
+deadline from when its timer task observes the exit begin (P's stop token),
+which is at once unless P's runtime is starved; a starved runtime delays it
+by that much. Stamping the exit begin itself was tried and reverted: a stop
+from a foreign thread could stamp an instant on a different clock than the
+timer's runtime (the simulator's virtual time, paused Tokio time). A member that is never told to stop (P stuck in `stopped()`, so
 no publication) is still killed at the scope deadline. System grace expiry
 kills every remaining actor of every scope directly (S2, S3).
 
@@ -905,6 +921,16 @@ At expiry, under the cell lock:
   diverted while waiting (consumed by `InitTimeout`, handed on if the wait is
   later abandoned), dropped once consumed, ordinary if abandoned first (5.2).
 - **Already committed:** nothing happens (`TimeoutNeverKillsReady`).
+
+Expiry is an instant, computed once at the start (`init_timeout` from the
+commit, or a supervised attempt's absolute deadline if earlier) and recorded
+in the cell; both timer backends sleep until that instant, not for a
+duration measured when their task first runs. The instance takes the
+timer's step itself when the expiry has passed: before `started()` (which is
+then not begun) and at its decision (the timer's step first, then the
+decision), even if a busy or blocked runtime has not yet run the timer
+(Codex review of 0.9). The late task then finds the cell committed. An
+`init_timeout` whose instant is not representable is no timeout.
 
 **Stuck policy (explicit, agy P1-5).** The kill is applied cooperatively,
 like every kill (L3). It does not interrupt a running `started()`:

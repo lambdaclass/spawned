@@ -123,8 +123,10 @@ Behaviour changes to check at call sites:
   through `stopped()` instead of `Normal`. A child still running at the
   parent's `shutdown_timeout` (5 s for a parent outside a supervisor) is
   killed, and the parent's supervisor restarts the parent only once its
-  owned children finished. To keep a child past its parent, start it with
-  `start_monitor`, `spawn`/`start`, or in another system's group.
+  owned children finished. `unlink` does not end ownership: an unlinked
+  owned child is still stopped with its parent (the link only carries exit
+  signals; ownership is a lifetime). To keep a child past its parent, start
+  it with `start_monitor`, `spawn`/`start`, or in another system's group.
 - **Supervised start errors are typed.** `SupervisorError::FailedToStartChild`'s
   `cause` is a `Box<ChildStartError>` rather than a `String`: `Factory(msg)`
   (the factory's error or panic), `Start(StartError)` (a stage-1 refusal,
