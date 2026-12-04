@@ -78,6 +78,19 @@ error type, e.g. a `#[error("failed to start: {0}")] Start(#[from]
 StartError)` variant with `thiserror`. A child the calling actor should own
 (stopped with it, its exits linked) uses `start_link(&ctx).await?`.
 
+**Tests that relied on messages queuing behind startup.** Under 0.8 a
+`start()` returned before the actor loop ran, so requests sent right after it
+usually queued together. No version guarantees that: once the actor is
+idle (after `start().await` returns it ready, or a moment after `spawn()`),
+it can run the first request on another worker before the caller sends the
+second. A test that needs several messages pending in the mailbox at once,
+such as a keyed job replaced while its older emit is still queued, must set
+that up inside one turn (`spawned_test::tasks::in_actor`). For example, start
+the first job, wait in the turn for its emit, then start the replacement.
+Two back-to-back `in_actor` calls joined with `tokio::join!` race. The
+fencing guarantee (semantics R7) covers only messages still queued when the
+job is replaced; an emit already handled is not fenced.
+
 **Where `StartError` lives.** `spawned_concurrency::StartError` (also
 re-exported as `spawned_concurrency::tasks::StartError` and
 `spawned_concurrency::threads::StartError`; one type). `StartOutcome` and
