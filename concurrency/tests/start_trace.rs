@@ -815,6 +815,53 @@ async fn abandon_after_publication_hands_on_exit() {
     p.wait_exit().await;
 }
 
+/// A failed start_monitor whose wait is abandoned after publication and
+/// after the parent's monitor waiter parked the diverted `Down`: the `Down`
+/// is handed on, exactly once (planted bug 45 drops it). The trace is
+/// written before the `Down` is checked, so a lost `Down` reaches the model
+/// as an abandonment that hands on nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn abandon_after_publication_hands_on_parked_down() {
+    let _serial = SERIAL.lock().await;
+    let (p, seen) = parent(true).await;
+    lifecycle_trace::record_start_parent(&p.child_handle());
+    let starting = Child::new(Outcome::Error).start_monitor(&p.context());
+    let child = starting.actor_ref().unwrap();
+    assert_eq!(child.wait_exit().await, ExitReason::Normal);
+    until("the diversion", || count("SPublish") >= 1).await;
+    // The monitor waiter parks the Down when it runs after publication; no
+    // event marks it, so give it time (a late park only weakens the check).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(starting);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while seen.downs.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    children_done(1).await;
+    let events = write(
+        "abandon_after_publication_hands_on_parked_down",
+        "U",
+        true,
+        1000,
+    );
+    assert_eq!(
+        seen.downs.lock().unwrap().len(),
+        1,
+        "the parked Down was lost"
+    );
+    has(
+        &events,
+        &[
+            "SResolve:error",
+            "SPublish:divert",
+            "SAbandon",
+            "PNotice:monitor",
+        ],
+    );
+    p.request(Stop).await.unwrap();
+    p.wait_exit().await;
+}
+
 /// The ignoring child's destructor hangs: the waiter answers `Ignored`
 /// with `pending` at the cleanup deadline (5 s), before publication.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

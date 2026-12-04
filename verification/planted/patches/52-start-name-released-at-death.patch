@@ -1,0 +1,13 @@
+diff --git a/concurrency/src/actor_cleanup.rs b/concurrency/src/actor_cleanup.rs
+index bb6f3585..f3d1bcdc 100644
+--- a/concurrency/src/actor_cleanup.rs
++++ b/concurrency/src/actor_cleanup.rs
+@@ -288,6 +288,8 @@ impl<C: Fn()> ActorCleanup<C> {
+         if let Some((cell, _)) = &self.startup {
+             cell.fail_at_death(&reason);
+         }
++        // The name is free from the death point.
++        drop(self.name.take());
+         self.own_reason = own_reason;
+         fail_point!("actor.at_death");
+         // Every open deferred reply (and every exit-pending one) is answered

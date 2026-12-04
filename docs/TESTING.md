@@ -344,7 +344,7 @@ giving collateral children their own backoff fails
 | L5 | `foreign_panics` (strict); `tasks_contract::panics_in_hooks_*` | A B T N G TG | covered (B, T unchecked) → covered | |
 | L6 | `mailbox_drop_panic` (5 placements x 1/2/256), `native_mailbox_drop`, lifecycle traces | A B T N G TG | covered | not simulated (subprocesses) |
 | L7 | `shutdown_publication`; `*_contract::stop_window_*`; `sim_ordering::stop_discards_*`; `src/tasks/actor/monitor_cleanup_regressions.rs::observer_cancels_its_monitors_before_publishing_its_exit` (wake order on a current-thread runtime) | A B T N G TG, Sim | partial → covered | monitor ordering only on A (the cleanup is shared with threads mode) |
-| L8 (v0.9) | `Start.tla` (8 configurations, 40 controls); start traces (23 scenarios, 24 recorded-trace controls); `start_contract::*::{init_outcomes_*, names_*}`, `tasks_mode::{start_link_through_dead_context_is_refused, stuck_started_reports_pending_*}`; `link_fence_loom::start_edge_commit_races_parent_exit_begin`; `start_commit_loom::{two_commits_one_name, ready_commit_races_timer, ready_commit_races_scope_close, cross_group_commits}` (the lock order) | A T N G TG, Model, Loom | new: covered | the sim and fuzz layers of design 16.3-16.4 |
+| L8 (v0.9) | `Start.tla` (8 configurations, 40 controls); start traces (24 scenarios, 24 recorded-trace controls); `start_contract::*::{init_outcomes_*, names_*}`, `tasks_mode::{start_link_through_dead_context_is_refused, stuck_started_reports_pending_*}`; `link_fence_loom::start_edge_commit_races_parent_exit_begin`; `start_commit_loom::{two_commits_one_name, ready_commit_races_timer, ready_commit_races_scope_close, cross_group_commits}` (the lock order); `start_sim` (PCT and DFS) | A T N G TG, Sim, Model, Loom | new: covered | the fuzz layer of design 16.4 (the simulator races of 16.3 are `start_sim`) |
 | L9 (v0.9) | `Start!KillBeforeDIsKilled`, `Start!IgnoredExitsNormal`, `Start!ReadyReturnCommitsReady` (control `AdminStopFailsInit`: a held administrative stop waits for the start); traces `kill_and_admin_stop_during_started`, `parent_exit_during_child_started`; `start_contract::*::init_outcomes_*` (every row but 1-3 per mode), `trapping_child_with_parent_exit_*` | A N, Model | new: covered | rows 2-3 not in threads mode tests |
 | L10 (v0.9) | `Start!ContinueFirst`; trace `continuation_precedes_queued_messages` and its control; `start_contract::*::continuation_*` | A N, Model | new: covered | |
 | X1 | `actor_scenarios` monitor races; `exit_signal_matrix`; Fz | A B T N, Sim | covered | owned by #240 |
@@ -766,7 +766,7 @@ and monitor workloads), `dedicated_runtime`, `delivery_simulation`,
 `mailbox_drop_panic`, `nested_supervision`, `otp_exit_signals` (whole file;
 `exit_signals_sim` explores its orderings), `panic_safety`,
 `process_failures`, `protocol_compile`, `request_histories`,
-`resource_cleanup`, `semantics_gaps` (its `tasks` and `tasks_contract` modules), `shutdown_publication`, `stack_budget`, `startup_admission`,
+`resource_cleanup`, `semantics_gaps` (its `tasks` and `tasks_contract` modules), `shutdown_publication`, `stack_budget`, `start_races` (all but `a_huge_init_timeout_is_no_timeout`), `startup_admission`,
 `supervision_strategies` and `supervision`. `leaks` replaces its excluded
 async checks with a `sim_leaks` module (actor, cycle, timer, monitor-waiter,
 system-actor and helper releases, counted from the simulator's task table over
@@ -814,6 +814,47 @@ that ignores the death point) are found in the first run.
 
 ```sh
 cargo sim-test -p spawned-concurrency --test exit_signals_sim -- --nocapture
+```
+
+`start_sim` has the unified start's races (design 16.3): the 14 races of the
+16.1 matrix's Sim column that the simulator can interleave. Each runs under
+PCT at depths 1, 2 and 3 (150 runs each) and under bounded DFS (`bound=2`,
+300 runs), and asserts the guarantee its row names against the `Start.tla`
+properties:
+
+- the commit against `whereis` and competing admissions;
+- a ready commit against a post-ready death;
+- group shutdown during a start;
+- held signals against the decision precedence;
+- a trapping child's parent exiting during `started()`;
+- the continuation against a peer's send;
+- a child dying in `started()` against the commit;
+- the parent stopping during the child's `started()`;
+- a failure against the answer;
+- an abandoned wait against publication;
+- a stuck parent against the scope deadline;
+- the init timer against a ready commit;
+- the parent's shutdown against the child's start;
+- concurrent named starts;
+- the cancelled init timer's task running late, after a busy task made the
+  clock creep past the instant (`late_timer_task_after_a_ready_commit`,
+  100 PCT and 40 DFS runs, as each run spins 12,000 polls).
+
+Each fails under the planted patch its doc comment names ("Planted-bug
+sensitivity" below).
+
+Two 16.1 races are not here, because the simulator cannot split them.
+`retry_never_overlaps_old_drop` and `kill_races_d_after_failed_init` fall
+inside one poll of the child's task. That poll holds the death point D, the
+state's destruction, the release of the name and slot, publication, and a
+non-ready decision. `start_races` covers them on real threads, with a
+barrier, a slow destructor or a hung one. It also covers the registry's
+check-and-insert, which is one call. The unit test
+`link::tests::reason_precedence_until_death` checks that the reason is
+frozen at the decision.
+
+```sh
+cargo sim-test -p spawned-concurrency --test start_sim
 ```
 
 ### Simulated suites in CI
@@ -1864,7 +1905,8 @@ held signals, the stage-1 parent check, the decision precedence and row 9)
 by hand (`verification/planted/patches/`, one patch each, listed in
 `INDEX.tsv`) and each was run, alone, against six layers. Later bugs are
 added with the fix they guard, numbered by PR (25-34 #293, 35 #310, 36 #311,
-37-39 #308, 40 #315, 41-42 #321), and run on the layers that target them
+37-39 #308, 40 #315, 41-42 #321, 43-55 for the unified start's 16.5 rows,
+"Unified start patches" below), and run on the layers that target them
 (their rows say which):
 
 | Layer | What runs | Budget |
@@ -1975,6 +2017,55 @@ kill and wrote no trace. Row 36: 2026-11-21 at `4efd08ab`.
 Row 40 (2026-11-23, on a laptop) ran only the targeted tests in each layer:
 `collateral_kill`'s two unpublished tests for T and S, and the unpublished
 trace scenario and its check for V; it is not in the totals either.
+
+**Unified start patches** (25-34, 43-55; 2026-12-04, on a laptop, through
+`run.sh`). The T, S and V layers ran on 25-34 on this branch before its
+rebase onto #337, and on 43 the T and S layers only. After the rebase onto
+#337, T ran again on 44-50, 52, 54 and 55. Every patch was also checked
+by its targeted tests: `start_sim` on the simulator, `start_races`,
+`start_trace` (with its trace check for 45), the unit test, and
+`start_commit_loom` for 25, 51 and 55. After the review of #344 the
+targeted runs were repeated against the revised tests.
+The runner logged no times (`bc` is not in the dev shell). The unpatched
+control missed in T, S and V (97 traces accepted).
+
+| # | T (failing tests) | S (failing sim tests) | V | Loom |
+|---|---|---|---|---|
+| 25 | unit `a_timer_firing_after_a_ready_commit_loses` | runner: - (before `late_timer_task_after_a_ready_commit`); targeted: `start_sim::late_timer_task_after_a_ready_commit` (PCT d=1, d=2, DFS) | - | `ready_commit_races_timer` |
+| 26 | `start_sim::{abandon_races_publication, child_dies_in_started_racing_commit, failure_races_ack}`, `start_contract::*::failed_start_notices_follow_the_disposition_table` | the same | 6 of 97 rejected | n/r |
+| 27 | `start_sim::{child_dies_in_started_racing_commit, failure_races_ack}`, `start_contract::*::failed_start_notices_follow_the_disposition_table` | the same | 2 of 97 rejected | n/r |
+| 28 | `start_races::a_failed_start_answers_after_the_state_drop`, `start_contract::*::init_outcomes_answer_after_publication_without_stopped`, 4 more | `start_contract::threads_mode::init_outcomes_answer_after_publication_without_stopped` (native threads) | 9 of 96 rejected | n/r |
+| 29 | 10 tests (`startup_admission`, `semantics_gaps`, `cancellation_safety`, ...) | 5 (`exit_signals_sim`, `startup_admission`, ...) | - | n/r |
+| 30 | `start_sim::held_signals_resolve_by_precedence`, 8 more | `start_sim::held_signals_resolve_by_precedence`, `sim_ordering`, `exit_signals_sim` | - | n/r |
+| 31 | `start_sim::{held_signals_resolve_by_precedence, trapping_child_parent_exit_during_started, parent_shutdown_racing_child_start}`, 4 more | the same three, `linked_exit_macro` | - | n/r |
+| 32 | `start_sim::parent_stops_during_child_started` | the same | - | n/r |
+| 33 | `start_sim::held_signals_resolve_by_precedence`, `collateral_kill` (2) | the same | - | n/r |
+| 34 | `start_sim::group_shutdown_during_start` | the same | - | n/r |
+| 43 | `start_contract::tasks_mode::link_and_monitor_inherit_the_parents_group`, `start_scope` (6), `start_sim` (2), 2 more | `start_sim::{parent_shutdown_racing_child_start, parent_stuck_before_d_does_not_delay_member_kill}` | n/r | n/r |
+| 44 | `start_sim` (6 races), `link_regression_tests::start_linked_registers_before_async_started`, 2 more | `start_sim` (5 races, targeted); `child_dies_in_started_racing_commit` checks the edge directly when `started()` begins | n/r | n/r |
+| 45 | `start_sim::abandon_races_publication`; `start_trace::abandon_after_publication_hands_on_parked_down` | the same race (targeted) | the parked-`Down` trace rejected (targeted) | n/r |
+| 46 | `start_sim` (2), `start_races` (2), `start_contract::tasks_mode::names_*` (2) | `start_sim` (2, targeted) | n/r | n/r |
+| 47 | `start_sim` (2), `start_contract::tasks_mode` (2) | `start_sim` (2, targeted) | n/r | n/r |
+| 48 | `start_sim::parent_stuck_before_d_does_not_delay_member_kill`, `start_scope` (2) | the same race (targeted) | n/r | n/r |
+| 49 | `start_sim::ready_commit_races_post_ready_death`, `start_contract::tasks_mode::ready_then_immediate_crash_*` | the same race (targeted) | n/r | n/r |
+| 50 | `start_sim::abandon_races_publication`; `start_races::abandoned_timed_out_start_link_kills_a_nontrapping_parent` (targeted) | the same two (targeted) | n/r | n/r |
+| 51 | `start_races::concurrent_named_starts_admit_one_holder` (targeted) | invisible (one registry call) | n/r | `two_commits_one_name` |
+| 52 | `start_races::{name_reuse_waits_for_the_old_state_drop, name_lookup_finds_the_holder_while_its_state_drops}` (gated destructor) | invisible (one poll) | n/r | n/r |
+| 53 | unit `link::tests::reason_precedence_until_death`; `start_races::a_kill_between_the_decision_and_death_keeps_the_decided_reason` (targeted) | invisible (one poll) | n/r | n/r |
+| 54 | `start_races::parent_hung_in_drop_*` (an unowned observer: no notice before publication, exactly one after), `start_scope` (2), 3 more | invisible (one poll) | n/r | n/r |
+| 55 | `failpoints::a_delayed_timer_task_does_not_extend_the_deadline`, unit `a_decision_after_the_expiry_is_the_timers`, 2 more | `start_sim::timeout_races_ready_commit` (targeted) | n/r | `ready_commit_races_timer` |
+
+After the review of #344 every new patch is caught by at least two
+tests. 45 is caught by `start_sim::abandon_races_publication` and the trace
+`start_abandon_after_publication_hands_on_parked_down`; under the patch the
+trace is rejected by `TraceStart`. 50 is caught by that race and the pinned
+`start_races::abandoned_timed_out_start_link_kills_a_nontrapping_parent`.
+52 is caught by two gated-destructor tests: a refused reuse and a lookup
+that still finds the holder. 53 is caught by its unit test and a real-thread
+kill between the decision and D. 25 is caught by
+`start_sim::late_timer_task_after_a_ready_commit`, where a busy task makes the
+clock creep past the instant before the cancelled timer task runs; PCT
+depth 3 did not reach that schedule in 100 runs.
 
 Before the follow-ups (2026-11-11, `cc60801d`, five layers, no K): caught
 T 22, S 15, C 6, F 9, V 4; bugs 08 and 20 hung T; F missed every

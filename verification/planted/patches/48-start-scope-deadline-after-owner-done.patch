@@ -1,0 +1,18 @@
+diff --git a/concurrency/src/system.rs b/concurrency/src/system.rs
+index ead75090..b6402fe5 100644
+--- a/concurrency/src/system.rs
++++ b/concurrency/src/system.rs
+@@ -1264,10 +1264,11 @@ impl Scope {
+         if self.deadline.set(()).is_err() {
+             return;
+         }
+-        let token = self.token.clone();
++        let done = self.done.subscribe();
+         let scope = Arc::downgrade(self);
+         drop(self.handle.spawn(async move {
+-            token.cancelled().await;
++            // From the owner's scope completion.
++            let _ = wait_true(done).await;
+             let Some(timeout) = scope.upgrade().map(|s| s.cleanup_timeout()) else {
+                 return;
+             };

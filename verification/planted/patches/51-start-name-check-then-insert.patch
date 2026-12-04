@@ -1,0 +1,38 @@
+diff --git a/concurrency/src/registry/name_commit.rs b/concurrency/src/registry/name_commit.rs
+index cb1234ca..f56f1224 100644
+--- a/concurrency/src/registry/name_commit.rs
++++ b/concurrency/src/registry/name_commit.rs
+@@ -10,7 +10,7 @@
+ //! after releasing it).
+ 
+ use super::sync::RwLock;
+-use std::collections::hash_map::{Entry, HashMap};
++use std::collections::hash_map::HashMap;
+ 
+ /// Under the registry's write lock: a taken name answers `taken` with its
+ /// holder; a free one runs `admit` (the commit's last check, still under
+@@ -24,14 +24,15 @@ pub(crate) fn commit_name<V, X, T, E>(
+     admit: impl FnOnce() -> Result<(), E>,
+     insert: impl FnOnce() -> (V, X),
+ ) -> Result<Result<X, T>, E> {
+-    let mut store = store.write().unwrap_or_else(|p| p.into_inner());
+-    match store.entry(name.to_string()) {
+-        Entry::Occupied(holder) => Ok(Err(taken(holder.get()))),
+-        Entry::Vacant(slot) => {
+-            admit()?;
+-            let (value, receipt) = insert();
+-            slot.insert(value);
+-            Ok(Ok(receipt))
+-        }
++    // Checked under the read lock, so concurrent lookups are not blocked.
++    if let Some(holder) = store.read().unwrap_or_else(|p| p.into_inner()).get(name) {
++        return Ok(Err(taken(holder)));
+     }
++    admit()?;
++    let (value, receipt) = insert();
++    store
++        .write()
++        .unwrap_or_else(|p| p.into_inner())
++        .insert(name.to_string(), value);
++    Ok(Ok(receipt))
+ }

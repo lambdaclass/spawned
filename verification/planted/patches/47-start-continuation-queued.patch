@@ -1,0 +1,15 @@
+diff --git a/concurrency/src/tasks/actor/lifecycle.rs b/concurrency/src/tasks/actor/lifecycle.rs
+index d79b5283..dea0d5b9 100644
+--- a/concurrency/src/tasks/actor/lifecycle.rs
++++ b/concurrency/src/tasks/actor/lifecycle.rs
+@@ -1105,7 +1105,9 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
+             crate::lifecycle_trace::start_emit(c, || {
+                 crate::lifecycle_trace::StartEvent::new("SContinue", c)
+             });
+-            Some(continuation)
++            // Queued like any message sent to the actor.
++            let _ = ctx.shared.sender.send(continuation);
++            None
+         }
+         None => None,
+     };

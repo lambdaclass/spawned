@@ -889,7 +889,7 @@ Checked by: `Start!OwnedOnlyWhileOwnerOpen`, `Start!OwnerRefusalOnlyOnShutdown`,
 `Start!ParentSlotHeld`, liveness `Start!OwnedScopeFinishes` (TLC,
 `MCStartScope`); start traces `owned_child_shutdown_on_normal_parent_exit`
 and `scope_deadline_kills_an_exiting_owned_child` with three
-recorded-trace controls; simulator races [`start_races`][start_races]`::{an_owned_child_in_started_gets_shutdown_after_init, a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline}`; [`start_scope`][start_scope]`::{normal_parent_exit_shuts_owned_children_down, abnormal_parent_reason_is_not_replaced, unowned_children_survive_a_normal_parent_exit, ownership_is_transitive, generation_waits_for_owned_members, scope_deadline_kills_a_lingering_member, root_deadline_reaches_through_a_published_middle}`;
+recorded-trace controls; simulator races [`start_sim`][start_sim]`::{parent_shutdown_racing_child_start, parent_stuck_before_d_does_not_delay_member_kill}` (PCT and DFS); [`start_scope`][start_scope]`::{normal_parent_exit_shuts_owned_children_down, abnormal_parent_reason_is_not_replaced, unowned_children_survive_a_normal_parent_exit, ownership_is_transitive, generation_waits_for_owned_members, scope_deadline_kills_a_lingering_member, root_deadline_reaches_through_a_published_middle}`;
 `failpoints::a_member_unlinking_from_an_abnormal_exit_is_still_stopped`.
 The scope deadline reaches a member's own members after the member has
 exited (ownership is transitive through a published intermediate), and
@@ -973,8 +973,9 @@ start traces `init_timeout_waiting`, `abandoned_timeout_delivers_killed` and
 the control "init timer wins after a ready commitment";
 [`start_contract`][start_contract]`::tasks_mode::{init_timeout_never_reaches_the_parent, stuck_started_reports_pending_after_the_timeout}`;
 `supervised_start::{a_started_blocking_past_init_timeout_times_out, a_supervised_started_blocking_past_the_deadline_times_out}`;
-`failpoints::an_expired_start_never_begins_started`;
-`start_races::{a_delayed_timer_task_does_not_extend_the_deadline, a_huge_init_timeout_is_no_timeout}`;
+`failpoints::{an_expired_start_never_begins_started, a_delayed_timer_task_does_not_extend_the_deadline}`;
+`start_races::a_huge_init_timeout_is_no_timeout`;
+`start_sim::{timeout_races_ready_commit, late_timer_task_after_a_ready_commit}` (PCT and DFS);
 the startup cell's unit tests `a_timer_firing_after_a_ready_commit_loses` and
 `a_decision_after_the_expiry_is_the_timers`.
 
@@ -1328,7 +1329,7 @@ gate's driver built with `--features introspection`; numbers in the design).
 
 [start_contract]: ../../concurrency/tests/start_contract.rs
 [start_scope]: ../../concurrency/tests/start_scope.rs
-[start_races]: ../../concurrency/tests/start_races.rs
+[start_sim]: ../../concurrency/tests/start_sim.rs
 [start_trace]: ../../concurrency/tests/start_trace.rs
 [deferred_replies]: ../../concurrency/tests/deferred_replies.rs
 [deadline_service]: ../../concurrency/tests/deadline_service.rs

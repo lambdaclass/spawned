@@ -875,7 +875,7 @@ lock, `SWorkDone`/`SReleaseSlot` at the scope's completion, `PExitBegin`,
 `PDie`, `PPublish` (with S8's polite `Shutdown` to owned members),
 `PScopeDeadline` (S8's scope deadline, one step whose member kills are not
 `SKill`s) and `PNotice` for the parent. `concurrency/tests/start_trace.rs`
-records 23 scenarios (link, monitor, failed and ignored starts, names,
+records 24 scenarios (link, monitor, failed and ignored starts, names,
 continuations, the init timer, kills and stops during `started()`, the
 parent's exit during a child's `started()`, abandonment, unlink, an
 inherited thread group's capacity, threads mode, S8's polite stop and scope

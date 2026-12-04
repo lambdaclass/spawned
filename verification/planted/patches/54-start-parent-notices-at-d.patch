@@ -1,0 +1,18 @@
+diff --git a/concurrency/src/actor_cleanup.rs b/concurrency/src/actor_cleanup.rs
+index bb6f3585..33d13f08 100644
+--- a/concurrency/src/actor_cleanup.rs
++++ b/concurrency/src/actor_cleanup.rs
+@@ -288,6 +288,13 @@ impl<C: Fn()> ActorCleanup<C> {
+         if let Some((cell, _)) = &self.startup {
+             cell.fail_at_death(&reason);
+         }
++        // Ordinary link notices go out at D; only a start edge's notice
++        // waits for publication, where the startup cell disposes of it.
++        if self.startup.as_ref().is_none_or(|(_, peer)| peer.is_none()) {
++            if let Some(notices) = self.notices.take() {
++                notices.deliver_reporting_fenced();
++            }
++        }
+         self.own_reason = own_reason;
+         fail_point!("actor.at_death");
+         // Every open deferred reply (and every exit-pending one) is answered

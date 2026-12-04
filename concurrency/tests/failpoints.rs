@@ -2298,3 +2298,48 @@ async fn an_expired_start_never_begins_started() {
     assert_eq!(failpoints::stats("system.dispatch_actor").fired, 1);
     assert!(system.shutdown(LIMIT).await.complete);
 }
+
+/// A child whose `started()` takes exactly its duration.
+struct TakesExactly(Duration);
+impl Actor for TakesExactly {
+    async fn started(&mut self, _: &Context<Self>) {
+        tokio::time::sleep(self.0).await;
+    }
+}
+
+/// Planted bug 55 (the decision ignores a passed expiry); Codex review of
+/// 0.9, item 7 (absolute deadline). The timer task is delayed past the
+/// moment `started()` returns (`start.init_timer_fire`), as a blocked
+/// runtime would delay it. The expiry is an instant, not the task's
+/// arrival: the decision after it is the timer's (`InitTimeout`), and the
+/// late task then finds the cell committed and does nothing. (Moved from
+/// `start_races.rs`: the site is process-global, and other tests there arm
+/// init timers.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delayed_timer_task_does_not_extend_the_deadline() {
+    let _scenario = FailScenario::setup();
+    failpoints::configure(
+        "start.init_timer_fire",
+        FailPoint::new(Action::Delay(Duration::from_millis(400))).times(1),
+    )
+    .unwrap();
+    let started = TakesExactly(Duration::from_millis(100))
+        .with_options(
+            spawned_concurrency::tasks::StartOptions::new().init_timeout(Duration::from_millis(20)),
+        )
+        .start()
+        .await;
+    assert!(
+        matches!(
+            started,
+            Err(spawned_concurrency::StartError::InitTimeout { .. })
+        ),
+        "a start that returned after its deadline became ready: {:?}",
+        started.map(|a| a.id())
+    );
+    assert_eq!(
+        failpoints::stats("start.init_timer_fire").fired,
+        1,
+        "the timer task was not delayed"
+    );
+}
