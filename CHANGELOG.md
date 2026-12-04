@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 — unreleased (date set at tagging)
 
 - Test fix: `supervision_trace::trace_unpublished_generation_killed_or_stuck`
   waited for `generation == 2` before shutting the supervisor down, but the
