@@ -906,6 +906,12 @@ At expiry, under the cell lock:
   later abandoned), dropped once consumed, ordinary if abandoned first (5.2).
 - **Already committed:** nothing happens (`TimeoutNeverKillsReady`).
 
+Expiry is an instant, recorded in the cell when the timer is armed, not the
+moment the timer's task runs: a `started()` whose decision comes at or after
+it gets the timer's commitment (`TimedOut`) even if a blocked runtime has
+not yet run the timer (the timer's step is taken first, then the decision;
+Codex review of 0.9). The late task then finds the cell committed.
+
 **Stuck policy (explicit, agy P1-5).** The kill is applied cooperatively,
 like every kill (L3). It does not interrupt a running `started()`:
 

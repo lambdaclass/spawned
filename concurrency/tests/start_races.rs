@@ -286,12 +286,15 @@ async fn the_init_timer_never_kills_a_ready_child() {
     }
 }
 
-/// Planted bug 25 (failpoint): the timer fires before the ready commit but
-/// reaches the cell after it (`start.init_timer_fire` delays it). The ready
-/// commitment stands; the timer loses and kills nothing.
+/// Planted bug 25 (failpoint), revised for the absolute deadline (Codex
+/// review of 0.9, item 7): the timer task is delayed past the moment
+/// `started()` returns (`start.init_timer_fire`), as a blocked runtime
+/// would delay it. The expiry is an instant, not the task's arrival: the
+/// decision after it is the timer's (`InitTimeout`), and the late task then
+/// finds the cell committed and does nothing.
 #[cfg(all(feature = "failpoints", not(spawned_sim)))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_timer_reaching_the_cell_after_ready_loses() {
+async fn a_delayed_timer_task_does_not_extend_the_deadline() {
     use spawned_concurrency::failpoints::{self, Action, FailPoint, FailScenario};
     let _scenario = FailScenario::setup();
     failpoints::configure(
@@ -299,21 +302,14 @@ async fn a_timer_reaching_the_cell_after_ready_loses() {
         FailPoint::new(Action::Delay(Duration::from_millis(400))).times(1),
     )
     .unwrap();
-    let actor = TakesExactly(Duration::from_millis(100))
+    let started = TakesExactly(Duration::from_millis(100))
         .with_options(StartOptions::new().init_timeout(Duration::from_millis(20)))
         .start()
-        .await
-        .unwrap();
-    // Until the delayed timer has reached the cell.
-    let deadline = std::time::Instant::now() + LIMIT;
-    while failpoints::stats("start.init_timer_fire").fired < 1 {
-        assert!(std::time::Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(600)).await;
+        .await;
     assert!(
-        actor.request(Ping).await.is_ok(),
-        "the late timer killed a ready child"
+        matches!(started, Err(StartError::InitTimeout { .. })),
+        "a start that returned after its deadline became ready: {:?}",
+        started.map(|a| a.id())
     );
 }
 
