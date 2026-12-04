@@ -276,7 +276,9 @@ async fn parent_hung_in_drop_keeps_children_unnotified_and_slot_held() {
     assert_eq!(parent.wait_exit().await, ExitReason::Normal);
     // Published: the owned child is shut down (S8) and, trapping, gets
     // the parent's notice first or not at all, never before publication.
-    tokio::time::timeout(LIMIT, child.wait_exit()).await.unwrap();
+    tokio::time::timeout(LIMIT, child.wait_exit())
+        .await
+        .unwrap();
     let exits = exits.lock().unwrap_or_else(|p| p.into_inner()).clone();
     assert!(exits.iter().all(|r| *r == ExitReason::Normal), "{exits:?}");
     assert!(system.shutdown(LIMIT).await.complete);

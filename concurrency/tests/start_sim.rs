@@ -1018,11 +1018,14 @@ impl Handler<StopThenLink> for StopsThenLinks {
     }
 }
 
+/// What a `Launcher` saw: whether it was signalled, and its child.
+type Launched = Arc<Mutex<Option<(bool, Option<ChildHandle>)>>>;
+
 /// A parent that starts a linked child from a turn, after yielding.
 struct Launcher {
     log: Log,
     signalled: Arc<AtomicBool>,
-    launched: Arc<Mutex<Option<(bool, Option<ChildHandle>)>>>,
+    launched: Launched,
     result: Arc<Mutex<Option<Result<(), StartError>>>>,
 }
 impl Actor for Launcher {}
