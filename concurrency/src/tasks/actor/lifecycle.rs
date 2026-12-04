@@ -240,7 +240,15 @@ impl<A: Actor> ActorRef<A> {
                 actor_ref.clone(),
                 child_handle.clone(),
                 c,
-                || Ok::<(), StartError>(()),
+                // Under the registry lock: a supervised attempt's deadline
+                // is checked where the name would be inserted.
+                || {
+                    if deadline.is_some_and(|d| spawned_rt::time::Instant::now() >= d) {
+                        Err(StartError::InitTimeout { pending: None })
+                    } else {
+                        Ok(())
+                    }
+                },
             )? {
                 Ok(guard) => Ok(Some(guard)),
                 Err(existing) => Err(StartError::AlreadyStarted {

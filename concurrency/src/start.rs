@@ -405,6 +405,10 @@ struct CellInner {
     parent_exited: bool,
     /// The init timer is armed and has not fired.
     timer: Option<Arc<TimerCancel>>,
+    /// The init timer's absolute expiry: a decision at or after it is the
+    /// timer's, whether or not its task has run (a blocked runtime may
+    /// delay it).
+    expires: Option<Instant>,
     /// Trace id of the instance (0 when not recorded).
     trace: u64,
     /// Bumped at every change (blocking observers wait on it).
@@ -503,6 +507,7 @@ impl StartupCell {
                 trace: 0,
                 version: 0,
                 deadline_seen: false,
+                expires: None,
             }),
             changed: Condvar::new(),
             version: std::sync::OnceLock::new(),
@@ -576,6 +581,17 @@ impl StartupCell {
         decide: impl FnOnce(bool) -> (Row, Option<ExitReason>, Option<String>),
     ) -> Row {
         let mut inner = self.lock();
+        // The deadline passed before this decision: the timer's commitment
+        // wins, as if it had fired first (design 6, 9).
+        if self.commit() == Commit::Pending && inner.expires.is_some_and(|at| Instant::now() >= at)
+        {
+            if let Some(timer) = inner.timer.take() {
+                timer.cancel();
+            }
+            drop(inner);
+            self.time_out();
+            inner = self.lock();
+        }
         let current = self.commit();
         let (row, reason, cause) = decide(current == Commit::TimedOut);
         if current == Commit::Pending {
@@ -629,14 +645,16 @@ impl StartupCell {
         self.notify();
     }
 
-    /// Arm the init timer (stage 1, after the commit).
-    pub(crate) fn arm_timer(&self) -> Option<Arc<TimerCancel>> {
+    /// Arm the init timer (stage 1, after the commit), expiring `after`
+    /// from now.
+    pub(crate) fn arm_timer(&self, after: Duration) -> Option<Arc<TimerCancel>> {
         let mut inner = self.lock();
         if self.commit() != Commit::Pending {
             return None;
         }
         let timer = Arc::new(TimerCancel::default());
         inner.timer = Some(timer.clone());
+        inner.expires = Some(Instant::now() + after);
         Some(timer)
     }
 
@@ -1118,7 +1136,7 @@ pub(crate) fn spawn_init_timer_async(
     let Ok(runtime) = spawned_rt::tasks::Handle::try_current() else {
         return spawn_init_timer(cell, handle, after);
     };
-    let Some(cancel) = cell.arm_timer() else {
+    let Some(cancel) = cell.arm_timer(after) else {
         return;
     };
     let token = spawned_rt::tasks::CancellationToken::new();
@@ -1139,7 +1157,7 @@ pub(crate) fn spawn_init_timer_async(
 /// shared timer thread, removed when the child commits. Only a start with
 /// `init_timeout` pays for it.
 pub(crate) fn spawn_init_timer(cell: &Arc<StartupCell>, handle: ChildHandle, after: Duration) {
-    let Some(cancel) = cell.arm_timer() else {
+    let Some(cancel) = cell.arm_timer(after) else {
         return;
     };
     let Some(timers) = shared_timers() else {
