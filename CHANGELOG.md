@@ -24,7 +24,7 @@
   the trace suites twice with the same seeds and compares the trace bytes;
   `scripts/run-sim-tests.py` gains `--features` and `--trace-dir`.
   `PendingReplies::drain` already drains in insertion order (0.8, #261).
-  Production builds are unchanged (the id seam is the same `fetch_add`).
+  Production builds are unchanged (the id seam is the same `fetch_add`). (#340)
 
 - **Behaviour change:** scope ownership of linked children (unified start
   S8, design 4.1). A `start_link` child admitted to a group of its managed
