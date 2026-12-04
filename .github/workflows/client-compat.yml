@@ -1,7 +1,9 @@
 # Build and test the two production clients against this spawned checkout.
 #
-# ethrex and ethlambda keep a `spawned-v0.9` port branch for this release (the
-# unified start API). Until 0.9.0 is on crates.io those branches pin spawned by
+# ethrex keeps a `spawned-v0.9-full` port branch for this release (its full
+# Spawned adoption: actor system, supervised discovery, deferred replies,
+# spawned-test mocks) and ethlambda a `spawned-v0.9` one, both on the unified
+# start API. Until 0.9.0 is on crates.io those branches pin spawned by
 # git rev; once it is published they move to the crates.io release. This
 # workflow checks that branch out, points it at the spawned commit under test
 # with a generated `[patch]` section (the client's manifests are not edited;
@@ -24,7 +26,7 @@ on:
       ethrex_ref:
         description: "ethrex branch, tag or SHA"
         required: false
-        default: "spawned-v0.9"
+        default: "spawned-v0.9-full"
       ethlambda_ref:
         description: "ethlambda branch, tag or SHA"
         required: false
@@ -68,7 +70,7 @@ jobs:
         include:
           - client: ethrex
             repo: lambdaclass/ethrex
-            ref: ${{ inputs.ethrex_ref || 'spawned-v0.9' }}
+            ref: ${{ inputs.ethrex_ref || 'spawned-v0.9-full' }}
           - client: ethlambda
             repo: lambdaclass/ethlambda
             ref: ${{ inputs.ethlambda_ref || 'spawned-v0.9' }}
