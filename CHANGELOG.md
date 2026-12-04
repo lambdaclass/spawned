@@ -32,7 +32,10 @@
   kill. Also: `whereis` runs a registered value's `Clone` after releasing
   the registry lock; an `init_timeout` too large to represent is no timeout
   (it could panic); the scope deadline's kill walks the ownership tree
-  iteratively.
+  iteratively and is anchored at the owner's exit begin even when its task
+  runs late; S8's polite stop never replaces a reason that arrived after
+  it was decided; adopting a member no longer takes the owner's scope
+  state, removing a lock-order inversion with the owner's readiness.
 
 - Supervised starts (unified start, section 9). `ChildSpec::options(StartOptions)`
   gives every generation a name (registered with each start, released at

@@ -408,7 +408,7 @@ struct CellInner {
     /// The init timer's absolute expiry: a decision at or after it is the
     /// timer's, whether or not its task has run (a blocked runtime may
     /// delay it).
-    expires: Option<Instant>,
+    expires: Option<Expiry>,
     /// Trace id of the instance (0 when not recorded).
     trace: u64,
     /// Bumped at every change (blocking observers wait on it).
@@ -581,9 +581,17 @@ impl StartupCell {
         decide: impl FnOnce(bool) -> (Row, Option<ExitReason>, Option<String>),
     ) -> Row {
         // The deadline passed before this decision: the timer's commitment
-        // wins, as if it had fired first (design 6, 9).
-        self.expire_if_due();
-        let mut inner = self.lock();
+        // wins, as if it had fired first (design 6, 9). The expiry is
+        // checked again under the lock that commits, so a decision that
+        // stalls past it between the two cannot commit ready.
+        let mut inner = loop {
+            self.expire_if_due();
+            let inner = self.lock();
+            if self.commit() == Commit::Pending && inner.expires.is_some_and(Expiry::passed) {
+                continue;
+            }
+            break inner;
+        };
         let current = self.commit();
         let (row, reason, cause) = decide(current == Commit::TimedOut);
         if current == Commit::Pending {
@@ -643,8 +651,7 @@ impl StartupCell {
     /// never extends the deadline (design 6). Returns whether it committed.
     pub(crate) fn expire_if_due(&self) -> bool {
         let mut inner = self.lock();
-        if self.commit() != Commit::Pending || !inner.expires.is_some_and(|at| Instant::now() >= at)
-        {
+        if self.commit() != Commit::Pending || !inner.expires.is_some_and(Expiry::passed) {
             return false;
         }
         if let Some(timer) = inner.timer.take() {
@@ -656,7 +663,7 @@ impl StartupCell {
 
     /// Arm the init timer (stage 1, after the commit), expiring at
     /// `expires`, an instant computed once by the start.
-    pub(crate) fn arm_timer(&self, expires: Instant) -> Option<Arc<TimerCancel>> {
+    pub(crate) fn arm_timer(&self, expires: Expiry) -> Option<Arc<TimerCancel>> {
         let mut inner = self.lock();
         if self.commit() != Commit::Pending {
             return None;
@@ -1143,9 +1150,14 @@ pub(crate) fn spawn_init_timer_async(
     expires: Instant,
 ) {
     let Ok(runtime) = spawned_rt::tasks::Handle::try_current() else {
-        return spawn_init_timer(cell, handle, expires);
+        // The shared timer thread runs on the OS clock.
+        let left = expires.saturating_duration_since(Instant::now());
+        let Some(at) = std::time::Instant::now().checked_add(left) else {
+            return;
+        };
+        return spawn_init_timer(cell, handle, at);
     };
-    let Some(cancel) = cell.arm_timer(expires) else {
+    let Some(cancel) = cell.arm_timer(Expiry::Runtime(expires)) else {
         return;
     };
     let token = spawned_rt::tasks::CancellationToken::new();
@@ -1153,8 +1165,7 @@ pub(crate) fn spawn_init_timer_async(
     let theirs = token.clone();
     drop(runtime.spawn(async move {
         // Until the instant, however late this task first runs.
-        let left = expires.saturating_duration_since(Instant::now());
-        let sleep = std::pin::pin!(spawned_rt::tasks::sleep(left));
+        let sleep = std::pin::pin!(spawned_rt::tasks::sleep_until(expires));
         let cancelled = std::pin::pin!(theirs.cancelled());
         if let futures::future::Either::Left(_) = futures::future::select(sleep, cancelled).await {
             fail_point!("start.init_timer_fire", async);
@@ -1167,21 +1178,22 @@ pub(crate) fn spawn_init_timer_async(
 /// The init timer of a threads-mode start (design 6): an entry on the one
 /// shared timer thread, removed when the child commits. Only a start with
 /// `init_timeout` pays for it.
-pub(crate) fn spawn_init_timer(cell: &Arc<StartupCell>, handle: ChildHandle, expires: Instant) {
-    let Some(cancel) = cell.arm_timer(expires) else {
+/// `expires` is on the OS clock, as the queue and a native start are, also
+/// in a simulator build.
+pub(crate) fn spawn_init_timer(
+    cell: &Arc<StartupCell>,
+    handle: ChildHandle,
+    expires: std::time::Instant,
+) {
+    let Some(cancel) = cell.arm_timer(Expiry::Os(expires)) else {
         return;
     };
-    // The queue runs on the OS clock.
-    let left = expires.saturating_duration_since(Instant::now());
     let Some(timers) = shared_timers() else {
         tracing::warn!("init timer thread could not be spawned; the start has no init timeout");
         return;
     };
     let cell = Arc::downgrade(cell);
-    let Some(at) = std::time::Instant::now().checked_add(left) else {
-        return;
-    };
-    let key = (at, TIMER_SEQ.fetch_add(1, Ordering::Relaxed));
+    let key = (expires, TIMER_SEQ.fetch_add(1, Ordering::Relaxed));
     timers
         .queue
         .lock()
@@ -1260,6 +1272,33 @@ fn run_timers(timers: &'static Timers) {
 /// The init timer's expiry: `init_timeout` from now, or a supervised
 /// attempt's absolute `deadline` if that is earlier; `None` without either,
 /// or when the instant is not representable (a huge timeout is no timeout).
+/// An init timer's expiry: on the runtime's clock (virtual under the
+/// simulator) for a task start, on the OS clock for a native one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Expiry {
+    #[cfg_attr(not(feature = "async"), allow(dead_code))]
+    Runtime(Instant),
+    Os(std::time::Instant),
+}
+impl Expiry {
+    fn passed(self) -> bool {
+        match self {
+            Expiry::Runtime(at) => Instant::now() >= at,
+            Expiry::Os(at) => std::time::Instant::now() >= at,
+        }
+    }
+}
+
+/// A native (threads-mode) start's init expiry, on the OS clock; `None`
+/// without one or when it is not representable.
+pub(crate) fn native_init_expiry(init_timeout: Timeout) -> Option<std::time::Instant> {
+    match init_timeout {
+        Timeout::After(after) => std::time::Instant::now().checked_add(after),
+        Timeout::Infinity => None,
+    }
+}
+
+#[cfg(feature = "async")]
 pub(crate) fn init_expiry(init_timeout: Timeout, deadline: Option<Instant>) -> Option<Instant> {
     let own = match init_timeout {
         Timeout::After(after) => Instant::now().checked_add(after),
@@ -1300,6 +1339,47 @@ mod parent_exit_tests {
                 pending: None
             }))
         ));
+    }
+
+    /// `TimeoutNeverKillsReady`, deterministically (Codex review of #335):
+    /// the timer's callback, run after a ready commit made before its
+    /// expiry, loses and changes nothing.
+    #[test]
+    fn a_timer_firing_after_a_ready_commit_loses() {
+        let cell = StartupCell::new();
+        cell.prepare(true, None, Duration::from_secs(5), 0);
+        let expiry = std::time::Instant::now() + Duration::from_secs(3600);
+        assert!(cell.arm_timer(Expiry::Os(expiry)).is_some());
+        let row = cell.decide(&Returned::Ready, false, false, |timed_out| {
+            assert!(!timed_out);
+            (Row::Ready, None, None)
+        });
+        assert_eq!(row, Row::Ready);
+        assert!(!cell.time_out(), "the late timer won");
+        assert!(!cell.expire_if_due());
+        assert_eq!(cell.commit(), Commit::Ready);
+    }
+
+    /// An expiry already passed at the decision: the timer's step is taken
+    /// first and the decision sees it (row 1), with no timer task run.
+    #[test]
+    fn a_decision_after_the_expiry_is_the_timers() {
+        let cell = StartupCell::new();
+        cell.prepare(true, None, Duration::from_secs(5), 0);
+        assert!(cell
+            .arm_timer(Expiry::Os(std::time::Instant::now()))
+            .is_some());
+        let mut saw = None;
+        cell.decide(&Returned::Ready, false, false, |timed_out| {
+            saw = Some(timed_out);
+            if timed_out {
+                (Row::Timer, Some(ExitReason::Killed), None)
+            } else {
+                (Row::Ready, None, None)
+            }
+        });
+        assert_eq!(saw, Some(true));
+        assert_eq!(cell.commit(), Commit::TimedOut);
     }
 
     #[test]

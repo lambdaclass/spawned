@@ -260,20 +260,29 @@ impl Handler<Ping> for TakesExactly {
     }
 }
 
-/// Planted bug 25 (simulator race): `started()` returns at the init
-/// timer's own instant, so the schedule explorer orders the ready commit
-/// and the timer's expiry both ways. Whichever wins, a child answered
-/// `Started` is never killed by the timer (`TimeoutNeverKillsReady`).
+/// Planted bug 25 (simulator race): `started()` returns shortly before the
+/// init timer's instant (at the instant itself the decision is now always
+/// the timer's), and the timer then runs. A child answered `Started` is
+/// never killed by the timer (`TimeoutNeverKillsReady`). Under the
+/// simulator the start is always ready; on a loaded real runtime it may
+/// time out, which is also correct.
 #[spawned_macros::sim_test]
 async fn the_init_timer_never_kills_a_ready_child() {
     let after = Duration::from_millis(50);
-    let result = TakesExactly(after)
+    let result = TakesExactly(after / 2)
         .with_options(StartOptions::new().init_timeout(after))
         .start()
         .await;
+    #[cfg(spawned_sim)]
+    assert!(
+        result.is_ok(),
+        "ready before the expiry: {:?}",
+        result.as_ref().err()
+    );
     match result {
         Ok(actor) => {
-            spawned_rt::tasks::sleep(Duration::from_millis(20)).await;
+            // Past the expiry: the timer has run and lost.
+            spawned_rt::tasks::sleep(after).await;
             assert!(
                 actor.request(Ping).await.is_ok(),
                 "a child answered Started was killed by the init timer"

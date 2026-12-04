@@ -226,7 +226,7 @@ impl<A: Actor> ActorRef<A> {
 
         // Recorded from here: the start_link link is the model's initial one.
         crate::lifecycle_trace::life_spawn(id.raw(), link_parent.map_or(0, |p| p.raw()));
-        if let Some(expires) = crate::start::init_expiry(options.init_timeout, None) {
+        if let Some(expires) = crate::start::native_init_expiry(options.init_timeout) {
             crate::start::spawn_init_timer(&cell, child_handle.clone(), expires);
         }
 

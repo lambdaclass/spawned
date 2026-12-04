@@ -14,6 +14,9 @@ pub(crate) struct StopToken(Arc<State>);
 struct State {
     flag: StopFlag,
     waiter: spawned_rt::tasks::CancellationToken,
+    /// When the first cancellation came: the exit begin that anchors S8's
+    /// scope deadline, however late the deadline's task observes it.
+    cancelled_at: std::sync::OnceLock<spawned_rt::time::Instant>,
 }
 impl StopToken {
     pub(crate) fn new() -> Self {
@@ -32,7 +35,14 @@ impl StopToken {
         self.0.flag.after_receive(received, hold)
     }
     pub(crate) fn cancel(&self) {
+        if self.0.cancelled_at.get().is_none() {
+            let _ = self.0.cancelled_at.set(spawned_rt::time::Instant::now());
+        }
         self.0.flag.cancel(|| self.0.waiter.cancel());
+    }
+    /// When the token was first cancelled, if it was.
+    pub(crate) fn cancelled_at(&self) -> Option<spawned_rt::time::Instant> {
+        self.0.cancelled_at.get().copied()
     }
     pub(crate) async fn cancelled(&self) {
         if !self.is_cancelled() {

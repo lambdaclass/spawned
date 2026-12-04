@@ -1037,7 +1037,6 @@ impl ExecutionGroup {
             cause,
             state: Mutex::new(ScopeState {
                 open: true,
-                leases: 1,
                 roots: 1,
                 actor: None,
                 name: None,
@@ -1047,6 +1046,7 @@ impl ExecutionGroup {
                 ended_at: None,
                 position: None,
             }),
+            leases: std::sync::atomic::AtomicUsize::new(1),
             ready,
             done,
             cleanup_timeout: std::sync::atomic::AtomicU64::new(
@@ -1098,7 +1098,6 @@ pub(crate) enum StartupState {
 }
 struct ScopeState {
     open: bool,
-    leases: usize,
     roots: usize,
     actor: Option<ChildHandle>,
     name: Option<String>,
@@ -1120,6 +1119,12 @@ pub(crate) struct Scope {
     pub(crate) token: StopToken,
     pub(crate) cause: crate::link::LinkedExitReason,
     state: Mutex<ScopeState>,
+    /// Outstanding leases: this scope's own and its members'. Outside the
+    /// state lock, so S8's adoption, which runs under the parent's
+    /// exit-request lock, never takes the scope state that readiness holds
+    /// while it takes that exit request (Codex review of #335). A decrement
+    /// to zero is decided under the state lock (`Lease::drop`).
+    leases: std::sync::atomic::AtomicUsize,
     ready: watch::Sender<StartupState>,
     done: watch::Sender<bool>,
     /// The actor's cleanup deadline (deferred-replies §5): the supervisor's
@@ -1162,7 +1167,9 @@ impl Scope {
             members.retain(member_pending);
             members.push(child);
         }
-        lock(&self.state).leases += 1;
+        // A live owner holds its own lease, so the count is not zero here.
+        self.leases
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Lease {
             scope: self.clone(),
             root: false,
@@ -1213,7 +1220,9 @@ impl Scope {
                 expecting.push(member);
                 continue;
             }
-            member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Shutdown(None), true);
+            // Checked again under the member's exit-request lock: a reason
+            // that arrived since is kept, not replaced.
+            link::polite_stop_if_unsignalled(member.signal_target());
         }
         expecting
     }
@@ -1262,7 +1271,12 @@ impl Scope {
             let Some(timeout) = scope.upgrade().map(|s| s.cleanup_timeout()) else {
                 return;
             };
-            rt::sleep(timeout).await;
+            // From the exit begin itself, not from when this task ran.
+            let began = token.cancelled_at().unwrap_or_else(Instant::now);
+            match began.checked_add(timeout) {
+                Some(at) => rt::sleep_until(at).await,
+                None => rt::sleep(timeout).await,
+            }
             if let Some(scope) = scope.upgrade() {
                 crate::lifecycle_trace::start_scope_deadline(&scope.cause, || scope.kill_members());
             }
@@ -1586,7 +1600,8 @@ impl Scope {
         if group.closing || !state.open || self.token.is_cancelled() {
             return Err(SystemError::Closed);
         }
-        state.leases = state.leases.checked_add(1).ok_or(SystemError::Closed)?;
+        self.leases
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         if root {
             state.roots += 1;
         }
@@ -1737,7 +1752,11 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let (last, roots_done, registrations) = {
             let mut state = lock(&self.scope.state);
-            state.leases -= 1;
+            let last = self
+                .scope
+                .leases
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                == 1;
             if self.root {
                 state.roots -= 1;
             }
@@ -1745,12 +1764,12 @@ impl Drop for Lease {
             if roots_done {
                 state.open = false;
             }
-            let registrations = if state.leases == 0 {
+            let registrations = if last {
                 std::mem::take(&mut state.registrations)
             } else {
                 Vec::new()
             };
-            (state.leases == 0, roots_done, registrations)
+            (last, roots_done, registrations)
         };
         if roots_done {
             self.scope.token.cancel();
@@ -1831,6 +1850,33 @@ fn member_pending(member: &ChildHandle) -> bool {
 #[cfg(test)]
 mod coordinator_tests {
     use super::*;
+
+    /// Codex review of #335, item 3: a supervised generation's commit runs
+    /// under its own scope's state lock (so a recovery round's close waits
+    /// for it), and once only that scope is closed (its gate and group
+    /// still open) a later commit refuses without running.
+    #[tokio::test]
+    async fn a_reserved_commit_holds_its_scope_and_refuses_once_closed() {
+        let system = ActorSystem::new().unwrap();
+        let group = system.async_group("admit-commit", 2).unwrap();
+        let (scope, lease) = group.reserve(None).unwrap();
+        let ran = scope.admit_commit(|| {
+            assert!(
+                matches!(
+                    scope.state.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ),
+                "the commit ran without the scope's state lock"
+            );
+            Ok(())
+        });
+        assert!(ran.is_ok());
+        scope.close_admission();
+        let refused: Result<(), _> = scope.admit_commit(|| panic!("committed after the close"));
+        assert!(matches!(refused, Err(crate::start::StartError::Closed)));
+        drop(lease);
+        assert!(system.shutdown(LIMIT).await.complete);
+    }
     use crate::tasks::Actor;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     const LIMIT: Duration = Duration::from_secs(10);
