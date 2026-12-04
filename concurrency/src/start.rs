@@ -1307,11 +1307,12 @@ pub(crate) fn native_init_expiry(init_timeout: Timeout) -> Option<std::time::Ins
 /// in a simulator build, also when sampled inside a simulated poll, where
 /// `std::time::Instant::now` reads virtual time.
 fn os_now() -> std::time::Instant {
-    #[cfg(spawned_sim)]
+    // Without `async` there is no simulated poll to read virtual time in.
+    #[cfg(all(spawned_sim, feature = "async"))]
     {
         spawned_rt::tasks::sim::wall_now()
     }
-    #[cfg(not(spawned_sim))]
+    #[cfg(not(all(spawned_sim, feature = "async")))]
     {
         std::time::Instant::now()
     }

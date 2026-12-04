@@ -681,7 +681,12 @@ two deadlines takes the earlier. Anchors:
 No later transition extends a deadline: a deadline only moves earlier. The
 reason stays final after D, and a kill after D does nothing. P stuck before
 its D does not delay anything, since the scope deadline is anchored at P's
-exit begin. A member that is never told to stop (P stuck in `stopped()`, so
+exit begin. **Deviation (0.9):** the implementation measures the scope
+deadline from when its timer task observes the exit begin (P's stop token),
+which is at once unless P's runtime is starved; a starved runtime delays it
+by that much. Stamping the exit begin itself was tried and reverted: a stop
+from a foreign thread could stamp an instant on a different clock than the
+timer's runtime (the simulator's virtual time, paused Tokio time). A member that is never told to stop (P stuck in `stopped()`, so
 no publication) is still killed at the scope deadline. System grace expiry
 kills every remaining actor of every scope directly (S2, S3).
 
