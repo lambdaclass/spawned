@@ -483,7 +483,32 @@ pub(crate) fn deliver_signal(
                     .o(if from_parent { "sup" } else { "" })
             });
         }
-        apply_signal(target, from, reason, origin, from_parent)
+        apply_signal(target, from, reason, origin, from_parent, |_| true)
+    })
+}
+
+/// S8's fallback polite stop (Codex review of 0.9, item 6): a parent
+/// `Shutdown`, applied only if, under the same exit-request lock, the member
+/// has no exit begun or queued and holds no signal; so it never replaces a
+/// reason that arrived after the caller decided.
+#[cfg(feature = "async")]
+pub(crate) fn polite_stop_if_unsignalled(target: &SignalTarget) {
+    let reason = ExitReason::Shutdown(None);
+    trace::life_section(target.id.raw(), || {
+        trace::life_emit(target.id.raw(), || {
+            trace::LifeEvent::new("Signal", target.id.raw())
+                .s(ActorId::EXTERNAL.raw())
+                .x(trace::life_reason(&reason))
+                .o("sup")
+        });
+        apply_signal(
+            target,
+            ActorId::EXTERNAL,
+            reason,
+            Origin::Direct,
+            true,
+            |request| !request.exit_pending() && request.held.is_empty(),
+        )
     })
 }
 
@@ -493,6 +518,7 @@ fn apply_signal(
     reason: ExitReason,
     origin: Origin,
     from_parent: bool,
+    still_wanted: impl FnOnce(&ExitRequest) -> bool,
 ) {
     if origin == Origin::Direct && reason == ExitReason::Kill {
         let mut request = lock_request(&target.request);
@@ -507,7 +533,7 @@ fn apply_signal(
     }
     let from_parent = from_parent || target.parent == Some(from);
     let mut request = lock_request(&target.request);
-    if request.dead {
+    if request.dead || !still_wanted(&request) {
         return;
     }
     let exit = Exit { from, reason };
@@ -682,17 +708,20 @@ pub(crate) fn unregister_link(
 /// Receiver-side delivery: under the receiver's table lock, apply the notice
 /// only if the record with that peer and generation is still present, and
 /// remove it. `unlink` removes records under the same lock (the fence).
+/// Returns whether the receiver still held the record (the notice applied).
 fn deliver_notice(
     receiver_links: &LinkTable,
     receiver: &SignalTarget,
     from: ActorId,
     gen: u64,
     reason: ExitReason,
-) {
+) -> bool {
     let cleanup = trace::life_section(receiver.id.raw(), || {
         deliver_notice_in_section(receiver_links, receiver, from, gen, reason)
     });
+    let applied = cleanup.record.is_some();
     cleanup.dispose();
+    applied
 }
 
 /// Effects of a fenced delivery that may run foreign code when destroyed.
@@ -746,8 +775,22 @@ fn deliver_notice_in_section(
 impl LinkNotices {
     /// Deliver every notice (publication). Each is applied only if the
     /// receiver still holds the record (E6 fence).
+    #[cfg(test)]
     pub(crate) fn deliver(self) {
-        self.deliver_with(deliver_notice);
+        self.deliver_with(|links, receiver, from, gen, reason| {
+            deliver_notice(links, receiver, from, gen, reason);
+        });
+    }
+    /// [`Self::deliver`], answering the receivers whose notice was fenced
+    /// off (they no longer held the record: an unlink raced the death).
+    pub(crate) fn deliver_reporting_fenced(self) -> Vec<ActorId> {
+        let mut fenced = Vec::new();
+        self.deliver_with(|links, receiver, from, gen, reason| {
+            if !deliver_notice(links, receiver, from, gen, reason) {
+                fenced.push(receiver.id);
+            }
+        });
+        fenced
     }
     /// Take the notice to `peer` (a unified start's parent edge) out of the
     /// set, for its startup cell to dispose of.

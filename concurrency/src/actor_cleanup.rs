@@ -460,16 +460,19 @@ impl<C: Fn()> Drop for ActorCleanup<C> {
                 }
                 None => None,
             };
-            if let Some(notices) = notices.take() {
-                notices.deliver();
-            }
+            let fenced = notices
+                .take()
+                .map(|notices| notices.deliver_reporting_fenced())
+                .unwrap_or_default();
             if let Some(edge) = edge {
                 edge.deliver();
             }
             #[cfg(feature = "async")]
             if let (Some(owner), Some(expecting)) = (&self.owner, expecting) {
-                owner.stop_unnotified(expecting);
+                owner.stop_unnotified(expecting, &fenced);
             }
+            #[cfg(not(feature = "async"))]
+            drop(fenced);
         });
         // Unlisted just before publication: once `wait_exit()` is ready,
         // `introspection::info(id)` is `None` (OTP: `undefined`).

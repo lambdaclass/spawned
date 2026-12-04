@@ -311,6 +311,11 @@ async fn a_delayed_timer_task_does_not_extend_the_deadline() {
         "a start that returned after its deadline became ready: {:?}",
         started.map(|a| a.id())
     );
+    assert_eq!(
+        failpoints::stats("start.init_timer_fire").fired,
+        1,
+        "the timer task was not delayed"
+    );
 }
 
 /// S8 (`OwnerRefusalOnlyOnShutdown`, `PPublish`): a managed parent that
@@ -401,4 +406,18 @@ async fn a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline() {
     release.send(()).unwrap();
     parent.wait_exit().await;
     assert!(system.shutdown(LIMIT).await.complete);
+}
+
+/// Codex review of #335, blocker 2: an `init_timeout` whose expiry is not
+/// representable is no timeout; the start must not panic after its commit.
+#[spawned_macros::sim_test]
+async fn a_huge_init_timeout_is_no_timeout() {
+    let actor = TakesExactly(Duration::ZERO)
+        .with_options(StartOptions::new().init_timeout(Duration::MAX))
+        .start()
+        .await
+        .expect("started");
+    actor.request(Ping).await.unwrap();
+    actor.child_handle().stop();
+    actor.join().await;
 }

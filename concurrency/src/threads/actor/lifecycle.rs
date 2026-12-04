@@ -226,8 +226,8 @@ impl<A: Actor> ActorRef<A> {
 
         // Recorded from here: the start_link link is the model's initial one.
         crate::lifecycle_trace::life_spawn(id.raw(), link_parent.map_or(0, |p| p.raw()));
-        if let crate::start::Timeout::After(after) = options.init_timeout {
-            crate::start::spawn_init_timer(&cell, child_handle.clone(), after);
+        if let Some(expires) = crate::start::init_expiry(options.init_timeout, None) {
+            crate::start::spawn_init_timer(&cell, child_handle.clone(), expires);
         }
 
         let cleanup_token = cancellation_token.clone();
@@ -355,6 +355,8 @@ pub(super) fn run_actor_receiving<A: Actor>(
     let cell = ctx.shared.signal.startup.clone();
     // A kill or the init timer before started() began: it is not run.
     let early = crate::lifecycle_trace::start_section(|| {
+        // An expiry already passed is the timer's (design 6).
+        cell.expire_if_due();
         let killed = link::lock_request(&request).killed_early()
             || cell.commit() == crate::start::Commit::TimedOut;
         if !killed {

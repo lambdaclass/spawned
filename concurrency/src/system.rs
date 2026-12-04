@@ -1217,31 +1217,29 @@ impl Scope {
         }
         expecting
     }
-    /// After the owner's link notices are delivered: a member that expected
-    /// one but has no exit pending did not get it (it unlinked between
-    /// [`Scope::stop_members`] and the fenced delivery), so it gets the
-    /// polite `Shutdown` rather than waiting for the deadline kill (Codex
-    /// review of 0.9, item 6). A delivered notice always leaves an exit
-    /// pending: a requested reason, or a trapping member's queued parent exit.
-    pub(crate) fn stop_unnotified(&self, expecting: Vec<ChildHandle>) {
+    /// S8: the members [`Scope::stop_members`] left to their link notice
+    /// whose notice was fenced off (`fenced`: they unlinked between that
+    /// decision and the delivery) get the polite `Shutdown` instead of
+    /// waiting for the deadline kill (Codex review of 0.9, item 6). Applied
+    /// atomically, only if no exit began or was queued meanwhile.
+    pub(crate) fn stop_unnotified(&self, expecting: Vec<ChildHandle>, fenced: &[crate::ActorId]) {
         for member in expecting {
-            if member.exit_reason().is_some()
-                || link::lock_request(&member.signal_target().request).exit_pending()
-            {
-                continue;
+            if fenced.contains(&member.id()) {
+                link::polite_stop_if_unsignalled(member.signal_target());
             }
-            member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Shutdown(None), true);
         }
     }
     /// S8, the scope deadline: kill every live member, exiting ones
     /// included, and their owned members in turn (ownership is transitive).
     fn kill_members(&self) {
-        for member in self.pending_members() {
+        // An explicit worklist: a deep tree must not grow the stack.
+        let mut pending = self.pending_members();
+        while let Some(member) = pending.pop() {
             if member.exit_reason().is_none() {
                 member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Kill, true);
             }
             if let Some(scope) = member.signal_target().meta.scope() {
-                scope.kill_members();
+                pending.extend(scope.pending_members());
             }
         }
     }
@@ -1495,10 +1493,12 @@ impl Scope {
         !group.closing && scope.open
     }
     /// A reserved (supervised) start's commit (design 3): `commit` runs
-    /// under the owner's admission gate and the group's lock, so a gate or
-    /// group that closes cannot let a name or edge appear after it (Codex
-    /// review of 0.9, item 9). The scope's own state, a leaf lock, is only
-    /// checked: `commit` takes the registry lock.
+    /// under the owner's admission gate, the group's lock and this scope's
+    /// state, so neither the supervisor's closure, the group's, nor the
+    /// generation's own (a recovery round's `stop`) can let a name appear
+    /// after it (Codex review of 0.9, item 9). `commit` takes the registry
+    /// lock inside the scope state, the order `Scope::register` already
+    /// uses (gate, group, scope state, registry).
     pub(crate) fn admit_commit<R>(
         &self,
         commit: impl FnOnce() -> Result<R, crate::start::StartError>,
@@ -1515,11 +1515,8 @@ impl Scope {
             return refuse();
         };
         let group_state = lock(&group.state);
-        let open = {
-            let scope = lock(&self.state);
-            !group_state.closing && scope.open && !self.token.is_cancelled()
-        };
-        if !open {
+        let scope = lock(&self.state);
+        if group_state.closing || !scope.open || self.token.is_cancelled() {
             return refuse();
         }
         commit()
@@ -1790,6 +1787,10 @@ impl Drop for Lease {
                 g.remove_scope(self.scope.id, c);
             }
             self.scope.done.send_replace(true);
+            // Every member finished: drop their handles, which an `ActorRef`
+            // keeping this scope alive would otherwise retain.
+            let members = std::mem::take(&mut *lock(&self.scope.members));
+            drop(members);
             // S8: this generation is done, so its owner's may end too. Taken
             // out of the lock before the lease drops (it locks the owner).
             let owner = lock(&self.scope.owner).take();

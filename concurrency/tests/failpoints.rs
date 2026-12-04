@@ -2146,12 +2146,12 @@ async fn a_commit_after_admission_closed_registers_nothing() {
     let _scenario = FailScenario::setup();
     failpoints::configure(
         "start.before_reserved_commit",
-        FailPoint::new(Action::Delay(Duration::from_millis(300))).times(1),
+        FailPoint::new(Action::Delay(Duration::from_millis(1000))).times(1),
     )
     .unwrap();
     failpoints::configure(
         "system.dispatch_actor",
-        FailPoint::new(Action::Delay(Duration::from_millis(400))).times(1),
+        FailPoint::new(Action::Delay(Duration::from_millis(1500))).times(1),
     )
     .unwrap();
     let system = ActorSystem::new().unwrap();
@@ -2167,14 +2167,19 @@ async fn a_commit_after_admission_closed_registers_nothing() {
         .options(StartOptions::new().name(NAME.clone())),
     )
     .unwrap();
-    // Cancelling the start closes admission and rolls the tree back while
-    // the generation waits in the failpoint.
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), tree.start())
-            .await
-            .is_err()
-    );
-    let until = Instant::now() + Duration::from_millis(800);
+    // Cancelling the start, once the generation waits in the failpoint,
+    // closes admission and rolls the tree back.
+    let reached = async {
+        while failpoints::stats("start.before_reserved_commit").fired < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::select! {
+        _ = tree.start() => panic!("the start finished inside the failpoint"),
+        _ = tokio::time::timeout(LIMIT, reached) => {}
+    }
+    assert_eq!(failpoints::stats("start.before_reserved_commit").fired, 1);
+    let until = Instant::now() + Duration::from_millis(2500);
     while Instant::now() < until {
         assert!(
             NAME.whereis().is_none(),
@@ -2216,7 +2221,7 @@ async fn a_member_unlinking_from_an_abnormal_exit_is_still_stopped() {
     let _scenario = FailScenario::setup();
     failpoints::configure(
         "scope.before_owner_notices",
-        FailPoint::new(Action::Delay(Duration::from_millis(500))).times(1),
+        FailPoint::new(Action::Delay(Duration::from_millis(1500))).times(1),
     )
     .unwrap();
     let system = ActorSystem::new().unwrap();
@@ -2241,9 +2246,55 @@ async fn a_member_unlinking_from_an_abnormal_exit_is_still_stopped() {
         .expect("the member was not stopped");
     assert_eq!(reason, ExitReason::Shutdown(None));
     assert!(
-        began.elapsed() < Duration::from_secs(3),
+        began.elapsed() < Duration::from_secs(4),
         "stopped only by the deadline: {:?}",
         began.elapsed()
     );
+    assert!(system.shutdown(LIMIT).await.complete);
+}
+
+/// Codex review of #335, blocker 1: the init expiry has passed when the
+/// instance first runs (`system.dispatch_actor` delays it), while the timer
+/// task is delayed further (`start.init_timer_fire`). The instance takes the
+/// timer's commitment itself: `started()` is never begun and the start
+/// answers `InitTimeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_start_never_begins_started() {
+    let _scenario = FailScenario::setup();
+    failpoints::configure(
+        "system.dispatch_actor",
+        FailPoint::new(Action::Delay(Duration::from_millis(400))).times(1),
+    )
+    .unwrap();
+    failpoints::configure(
+        "start.init_timer_fire",
+        FailPoint::new(Action::Delay(Duration::from_millis(2000))).times(1),
+    )
+    .unwrap();
+    let system = ActorSystem::new().unwrap();
+    let group = system.async_group("failpoints-expired", 1).unwrap();
+    let began = Arc::new(AtomicUsize::new(0));
+    let started = CountsStart(began.clone())
+        .with_options(
+            spawned_concurrency::tasks::StartOptions::new()
+                .group(&group)
+                .init_timeout(Duration::from_millis(50)),
+        )
+        .start()
+        .await;
+    assert!(
+        matches!(
+            started,
+            Err(spawned_concurrency::StartError::InitTimeout { .. })
+        ),
+        "{:?}",
+        started.map(|a| a.id())
+    );
+    assert_eq!(
+        began.load(Ordering::SeqCst),
+        0,
+        "started() ran after expiry"
+    );
+    assert_eq!(failpoints::stats("system.dispatch_actor").fired, 1);
     assert!(system.shutdown(LIMIT).await.complete);
 }

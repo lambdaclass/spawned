@@ -20,13 +20,19 @@
 - Start and scope races found in an independent review of 0.9, each with a
   test that fails without the fix: the S8 scope deadline now reaches an
   owned grandchild through an intermediate that already exited; the init
-  deadline is an instant recorded in the startup cell, so a `started()`
-  that blocks its runtime past it commits `InitTimeout`, not ready (and a
-  supervised attempt's deadline is rechecked under the registry lock); a
-  supervised generation commits under the supervisor's admission gate, so
-  no name appears after admission closes; a member that unlinks while its
-  owner's abnormal exit is being published still gets the polite
-  `Shutdown` instead of waiting for the deadline kill.
+  deadline is one instant computed at the start and shared by the startup
+  cell and both timer backends, so a `started()` that blocks its runtime
+  past it commits `InitTimeout`, not ready, and an instance first run after
+  it does not begin `started()` (a supervised attempt's deadline is also
+  rechecked under the registry lock); a supervised generation commits under
+  the supervisor's gate, its group's lock and its own scope state, so no
+  name appears after any of them closes; a member that unlinks while its
+  owner's abnormal exit is being published, so its link notice is fenced
+  off, still gets the polite `Shutdown` instead of waiting for the deadline
+  kill. Also: `whereis` runs a registered value's `Clone` after releasing
+  the registry lock; an `init_timeout` too large to represent is no timeout
+  (it could panic); the scope deadline's kill walks the ownership tree
+  iteratively.
 
 - Supervised starts (unified start, section 9). `ChildSpec::options(StartOptions)`
   gives every generation a name (registered with each start, released at

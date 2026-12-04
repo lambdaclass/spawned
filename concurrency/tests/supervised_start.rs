@@ -304,9 +304,12 @@ async fn the_deadline_arms_the_init_timer() {
 }
 
 /// `started()` blocks its thread past the deadline.
-struct Blocks(Duration);
+/// Blocks its thread in `started()` for that long; counts each begin, so a
+/// test sees that `started()` ran (the deadline did not pass before it).
+struct Blocks(Duration, Arc<AtomicUsize>);
 impl Actor for Blocks {
     async fn started(&mut self, _: &Context<Self>) {
+        self.1.fetch_add(1, Ordering::SeqCst);
         std::thread::sleep(self.0);
     }
 }
@@ -317,10 +320,12 @@ impl Actor for Blocks {
 #[tokio::test(flavor = "current_thread")]
 async fn a_started_blocking_past_init_timeout_times_out() {
     use spawned_concurrency::tasks::ActorStart;
-    let started = Blocks(Duration::from_millis(300))
-        .with_options(StartOptions::new().init_timeout(Duration::from_millis(50)))
+    let began = Arc::new(AtomicUsize::new(0));
+    let started = Blocks(Duration::from_millis(1500), began.clone())
+        .with_options(StartOptions::new().init_timeout(Duration::from_millis(500)))
         .start()
         .await;
+    assert_eq!(began.load(Ordering::SeqCst), 1, "started() never began");
     assert!(
         matches!(started, Err(StartError::InitTimeout { .. })),
         "{:?}",
@@ -335,11 +340,14 @@ async fn a_supervised_started_blocking_past_the_deadline_times_out() {
     let system = ActorSystem::new().unwrap();
     let group = system.async_group("supervised-blocking", 1).unwrap();
     let mut tree = system.supervisor(SupervisorConfig::default()).unwrap();
+    let began = Arc::new(AtomicUsize::new(0));
+    let counter = began.clone();
     tree.add(
-        ChildSpec::new("blocks", &group, |_| async {
-            Ok::<_, String>(Blocks(Duration::from_millis(300)))
+        ChildSpec::new("blocks", &group, move |_| {
+            let counter = counter.clone();
+            async move { Ok::<_, String>(Blocks(Duration::from_millis(1500), counter)) }
         })
-        .startup_timeout(Duration::from_millis(50)),
+        .startup_timeout(Duration::from_millis(500)),
     )
     .unwrap();
     match tokio::time::timeout(4 * LIMIT, tree.start()).await.unwrap() {
@@ -353,5 +361,6 @@ async fn a_supervised_started_blocking_past_the_deadline_times_out() {
         Err(other) => panic!("unexpected {other:?}"),
         Ok(_) => panic!("a generation became ready after its deadline"),
     }
+    assert!(began.load(Ordering::SeqCst) >= 1, "started() never began");
     assert!(system.shutdown(LIMIT).await.complete);
 }

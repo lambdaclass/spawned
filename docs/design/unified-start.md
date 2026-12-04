@@ -322,7 +322,7 @@ did not return `{ok, ..}`, and cleanup before readiness belongs in
 
 **One rule for kills and the startup decision** (round 3: Codex 1, agy F1).
 A non-ready resolution and D happen in **one critical section**. Under the
-child's exit-request lock (rank 3 of the lock order), the resolution:
+child's exit-request lock (rank 4 of the lock order), the resolution:
 
 1. reads the held signals and the returned outcome;
 2. commits the decision;
@@ -553,19 +553,23 @@ order (Codex R1, agy F4).
 |---|---|---|
 | 1 | owner scope admission gate (`Admission`), then the system's | commit; the readiness commit (5.1); scope or system shutdown closing admission |
 | 2 | one group's admission state, and never two group locks at once | commit (the target group); release at publication |
-| 3 | an actor's exit-request lock | commit (the parent); exit begin; D |
-| 4 | link and monitor tables: one, or two in `Arc::as_ptr` order (`link.rs` `with_pair`) | commit (the parent's table only, since the child's is private); ordinary `link`, `unlink`, `monitor`; D |
-| 5 | the registry | commit; release at publication; `whereis` |
+| 3 | link and monitor tables: one, or two in `Arc::as_ptr` order (`link.rs` `with_pair`) | commit (the parent's table only, since the child's is private); ordinary `link`, `unlink`, `monitor`; D |
+| 4 | an actor's exit-request lock | commit (the parent, inside its table); exit begin; D |
+| 5 | the registry | commit; release at publication; `whereis` (which clones the stored `Arc` under it and runs the value's own `Clone` after releasing it, so user code never runs under rank 5) |
 | 6 | a startup cell | the readiness commit; the timer; publication's disposition; the waiter; abandonment |
 
 Rules:
 
-- **Scope state.** A `Scope`'s own state lock is never held while a group,
-  exit-request, table or registry lock is taken (0.8's `Scope` methods take
-  the group first; they stay leaves).
+- **Scope state.** A `Scope`'s own state lock is taken after its gate and
+  group (ranks 1 and 2) and is otherwise a leaf, with one exception: a
+  managed registration (`Scope::register`) and a supervised generation's
+  commit (`Scope::admit_commit`) hold it while taking the registry (rank 5),
+  so neither the supervisor's, the group's nor the generation's own closure
+  can let a name appear after it. Nothing holding the registry takes a scope
+  lock.
 - **Delivery outside the locks.** A notice, a signal or a kill decided under a
   lock is delivered after the lock is released. Delivery takes the target's
-  mailbox and exit-request locks, which are rank 3. Nothing decides under
+  mailbox and exit-request locks, which are rank 4. Nothing decides under
   rank 3 or 4 and then takes rank 1 or 2.
 - **Cross-group starts.** An actor in `G_p` starting a child in `G_c`, while
   an actor in `G_c` starts one in `G_p`, holds its owner gate and then one
@@ -635,7 +639,7 @@ admitted to a group of the parent's `ActorSystem`.
 **When the parent exits** (Codex R2, agy F3):
 
 1. **At P's exit begin:** new starts through P are refused as
-   `ParentExited`. The check is under P's exit-request lock (rank 3), not P's
+   `ParentExited`. The check is under P's exit-request lock (rank 4), not P's
    scope gate. The scope deadline is armed (below). P's scope admission gate
    stays open (round 3, agy F2). A child already inside `started()` finishes
    init as OTP's does, and may commit ready; it then gets P's exit at P's
@@ -913,11 +917,15 @@ At expiry, under the cell lock:
   later abandoned), dropped once consumed, ordinary if abandoned first (5.2).
 - **Already committed:** nothing happens (`TimeoutNeverKillsReady`).
 
-Expiry is an instant, recorded in the cell when the timer is armed, not the
-moment the timer's task runs: a `started()` whose decision comes at or after
-it gets the timer's commitment (`TimedOut`) even if a blocked runtime has
-not yet run the timer (the timer's step is taken first, then the decision;
-Codex review of 0.9). The late task then finds the cell committed.
+Expiry is an instant, computed once at the start (`init_timeout` from the
+commit, or a supervised attempt's absolute deadline if earlier) and recorded
+in the cell; both timer backends sleep until that instant, not for a
+duration measured when their task first runs. The instance takes the
+timer's step itself when the expiry has passed: before `started()` (which is
+then not begun) and at its decision (the timer's step first, then the
+decision), even if a busy or blocked runtime has not yet run the timer
+(Codex review of 0.9). The late task then finds the cell committed. An
+`init_timeout` whose instant is not representable is no timeout.
 
 **Stuck policy (explicit, agy P1-5).** The kill is applied cooperatively,
 like every kill (L3). It does not interrupt a running `started()`:

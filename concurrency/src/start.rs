@@ -580,18 +580,10 @@ impl StartupCell {
         trapping: bool,
         decide: impl FnOnce(bool) -> (Row, Option<ExitReason>, Option<String>),
     ) -> Row {
-        let mut inner = self.lock();
         // The deadline passed before this decision: the timer's commitment
         // wins, as if it had fired first (design 6, 9).
-        if self.commit() == Commit::Pending && inner.expires.is_some_and(|at| Instant::now() >= at)
-        {
-            if let Some(timer) = inner.timer.take() {
-                timer.cancel();
-            }
-            drop(inner);
-            self.time_out();
-            inner = self.lock();
-        }
+        self.expire_if_due();
+        let mut inner = self.lock();
         let current = self.commit();
         let (row, reason, cause) = decide(current == Commit::TimedOut);
         if current == Commit::Pending {
@@ -645,16 +637,33 @@ impl StartupCell {
         self.notify();
     }
 
-    /// Arm the init timer (stage 1, after the commit), expiring `after`
-    /// from now.
-    pub(crate) fn arm_timer(&self, after: Duration) -> Option<Arc<TimerCancel>> {
+    /// The init timer's commitment if its expiry has passed and nothing is
+    /// committed: taken by the instance itself before `started()` and at
+    /// its decision, so a timer task delayed by a busy or blocked runtime
+    /// never extends the deadline (design 6). Returns whether it committed.
+    pub(crate) fn expire_if_due(&self) -> bool {
+        let mut inner = self.lock();
+        if self.commit() != Commit::Pending || !inner.expires.is_some_and(|at| Instant::now() >= at)
+        {
+            return false;
+        }
+        if let Some(timer) = inner.timer.take() {
+            timer.cancel();
+        }
+        drop(inner);
+        self.time_out()
+    }
+
+    /// Arm the init timer (stage 1, after the commit), expiring at
+    /// `expires`, an instant computed once by the start.
+    pub(crate) fn arm_timer(&self, expires: Instant) -> Option<Arc<TimerCancel>> {
         let mut inner = self.lock();
         if self.commit() != Commit::Pending {
             return None;
         }
         let timer = Arc::new(TimerCancel::default());
         inner.timer = Some(timer.clone());
-        inner.expires = Some(Instant::now() + after);
+        inner.expires = Some(expires);
         Some(timer)
     }
 
@@ -1131,19 +1140,21 @@ fn fire_init_timer(cell: &std::sync::Weak<StartupCell>, handle: &ChildHandle) {
 pub(crate) fn spawn_init_timer_async(
     cell: &Arc<StartupCell>,
     handle: ChildHandle,
-    after: Duration,
+    expires: Instant,
 ) {
     let Ok(runtime) = spawned_rt::tasks::Handle::try_current() else {
-        return spawn_init_timer(cell, handle, after);
+        return spawn_init_timer(cell, handle, expires);
     };
-    let Some(cancel) = cell.arm_timer(after) else {
+    let Some(cancel) = cell.arm_timer(expires) else {
         return;
     };
     let token = spawned_rt::tasks::CancellationToken::new();
     let cell = Arc::downgrade(cell);
     let theirs = token.clone();
     drop(runtime.spawn(async move {
-        let sleep = std::pin::pin!(spawned_rt::tasks::sleep(after));
+        // Until the instant, however late this task first runs.
+        let left = expires.saturating_duration_since(Instant::now());
+        let sleep = std::pin::pin!(spawned_rt::tasks::sleep(left));
         let cancelled = std::pin::pin!(theirs.cancelled());
         if let futures::future::Either::Left(_) = futures::future::select(sleep, cancelled).await {
             fail_point!("start.init_timer_fire", async);
@@ -1156,19 +1167,21 @@ pub(crate) fn spawn_init_timer_async(
 /// The init timer of a threads-mode start (design 6): an entry on the one
 /// shared timer thread, removed when the child commits. Only a start with
 /// `init_timeout` pays for it.
-pub(crate) fn spawn_init_timer(cell: &Arc<StartupCell>, handle: ChildHandle, after: Duration) {
-    let Some(cancel) = cell.arm_timer(after) else {
+pub(crate) fn spawn_init_timer(cell: &Arc<StartupCell>, handle: ChildHandle, expires: Instant) {
+    let Some(cancel) = cell.arm_timer(expires) else {
         return;
     };
+    // The queue runs on the OS clock.
+    let left = expires.saturating_duration_since(Instant::now());
     let Some(timers) = shared_timers() else {
         tracing::warn!("init timer thread could not be spawned; the start has no init timeout");
         return;
     };
     let cell = Arc::downgrade(cell);
-    let key = (
-        std::time::Instant::now() + after,
-        TIMER_SEQ.fetch_add(1, Ordering::Relaxed),
-    );
+    let Some(at) = std::time::Instant::now().checked_add(left) else {
+        return;
+    };
+    let key = (at, TIMER_SEQ.fetch_add(1, Ordering::Relaxed));
     timers
         .queue
         .lock()
@@ -1241,6 +1254,20 @@ fn run_timers(timers: &'static Timers) {
                 queue = timers.wake.wait(queue).unwrap_or_else(|p| p.into_inner());
             }
         }
+    }
+}
+
+/// The init timer's expiry: `init_timeout` from now, or a supervised
+/// attempt's absolute `deadline` if that is earlier; `None` without either,
+/// or when the instant is not representable (a huge timeout is no timeout).
+pub(crate) fn init_expiry(init_timeout: Timeout, deadline: Option<Instant>) -> Option<Instant> {
+    let own = match init_timeout {
+        Timeout::After(after) => Instant::now().checked_add(after),
+        Timeout::Infinity => None,
+    };
+    match (own, deadline) {
+        (Some(own), Some(deadline)) => Some(own.min(deadline)),
+        (own, deadline) => own.or(deadline),
     }
 }
 

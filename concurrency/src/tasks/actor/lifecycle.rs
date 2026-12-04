@@ -426,17 +426,10 @@ impl<A: Actor> ActorRef<A> {
         });
         // Recorded from here: the start_link link is the model's initial one.
         crate::lifecycle_trace::life_spawn(id.raw(), link_parent.map_or(0, |p| p.raw()));
-        // The init timer: `init_timeout`, or a supervised attempt's
-        // remaining time if that ends sooner (design 9).
-        let remaining =
-            deadline.map(|d| d.saturating_duration_since(spawned_rt::time::Instant::now()));
-        let init_after = match (options.init_timeout, remaining) {
-            (start::Timeout::After(after), Some(left)) => Some(after.min(left)),
-            (start::Timeout::After(after), None) => Some(after),
-            (start::Timeout::Infinity, left) => left,
-        };
-        if let Some(after) = init_after {
-            crate::start::spawn_init_timer_async(&cell, child_handle.clone(), after);
+        // The init timer: one absolute expiry, `init_timeout` or a
+        // supervised attempt's deadline if that is earlier (design 6, 9).
+        if let Some(expires) = crate::start::init_expiry(options.init_timeout, deadline) {
+            crate::start::spawn_init_timer_async(&cell, child_handle.clone(), expires);
         }
 
         let cleanup_token = cancellation_token.clone();
@@ -962,6 +955,9 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
     // A kill or the init timer before started() began (`KilledEarly`), or
     // a managed admission already closed: started() is not run.
     let (killed, closed) = crate::lifecycle_trace::start_section(|| {
+        // An expiry already passed is the timer's, even if its task has
+        // not run: started() is then not begun (design 6).
+        cell.expire_if_due();
         let killed = link::lock_request(&request).killed_early()
             || cell.commit() == crate::start::Commit::TimedOut;
         let closed = ctx

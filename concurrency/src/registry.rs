@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 struct Entry {
-    value: Box<dyn Any + Send + Sync>,
+    /// Shared so a lookup clones the `Arc` under the lock and runs the
+    /// value's own `Clone`, user code, after releasing it.
+    value: std::sync::Arc<dyn Any + Send + Sync>,
     owner: Option<(crate::ActorId, u64)>,
     /// The holder's handle, for a name registered by a start
     /// (`StartError::AlreadyStarted::existing`).
@@ -57,7 +59,7 @@ pub fn register<T: Clone + Send + Sync + 'static>(
         MapEntry::Occupied(e) => Err(RegistryError::AlreadyRegistered(e.key().clone())),
         MapEntry::Vacant(e) => {
             e.insert(Entry {
-                value: Box::new(value),
+                value: std::sync::Arc::new(value),
                 owner: None,
                 handle: None,
                 _alive: Default::default(),
@@ -70,8 +72,11 @@ pub fn register<T: Clone + Send + Sync + 'static>(
 /// Look up a value by name. Returns `None` if not found or if the stored
 /// type doesn't match `T`.
 pub fn whereis<T: Clone + Send + Sync + 'static>(name: &str) -> Option<T> {
-    let store = global_store().read().unwrap_or_else(|p| p.into_inner());
-    store.get(name)?.value.downcast_ref::<T>().cloned()
+    let value = {
+        let store = global_store().read().unwrap_or_else(|p| p.into_inner());
+        store.get(name)?.value.clone()
+    };
+    value.downcast_ref::<T>().cloned()
 }
 
 /// Remove a registration by name. No-op if the name is not registered.
@@ -126,7 +131,7 @@ pub fn register_owned<T: Clone + Send + Sync + 'static>(
         MapEntry::Vacant(slot) => {
             let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
             slot.insert(Entry {
-                value: Box::new(value),
+                value: std::sync::Arc::new(value),
                 owner: Some(owner),
                 // The holder, for a start's `AlreadyStarted { existing }`.
                 handle,
@@ -168,7 +173,7 @@ pub(crate) fn register_start<T: Clone + Send + Sync + 'static, E>(
             crate::lifecycle_trace::commit_point(None);
             let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
             slot.insert(Entry {
-                value: Box::new(value),
+                value: std::sync::Arc::new(value),
                 owner: Some(owner),
                 handle: Some(handle),
                 _alive: Default::default(),
@@ -199,7 +204,9 @@ pub(crate) fn whereis_start<T: Clone + Send + Sync + 'static>(name: &str) -> Opt
             })
         });
     }
-    entry?.value.downcast_ref::<T>().cloned()
+    let value = entry?.value.clone();
+    drop(store);
+    value.downcast_ref::<T>().cloned()
 }
 
 /// The first name, in name order, that `actor` holds (OTP
