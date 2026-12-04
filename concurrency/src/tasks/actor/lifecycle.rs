@@ -39,26 +39,30 @@ fn same_placement(a: &start::Placement, b: &start::Placement) -> bool {
 
 impl<A: Actor> ActorRef<A> {
     /// A supervised generation, admitted to `scope` by its supervisor.
+    /// A supervised generation (design section 9): `options` from its
+    /// `ChildSpec`, in the supervisor's reserved scope. `deadline` is the
+    /// attempt's absolute deadline: rechecked in the commit (a refusal is
+    /// `InitTimeout { pending: None }`, nothing created), then the init
+    /// timer's instant, unless `options.init_timeout` ends sooner.
     pub(crate) fn spawn_managed(
         actor: A,
+        options: start::StartOptions<A>,
         scope: Arc<crate::system::Scope>,
         lease: crate::system::Lease,
-    ) -> Result<Self, crate::system::SystemError> {
+        deadline: Option<spawned_rt::time::Instant>,
+    ) -> Result<Self, crate::start::StartError> {
         if !scope.can_start() {
-            return Err(crate::system::SystemError::Closed);
+            return Err(crate::start::StartError::Closed);
         }
         Self::launch_inner(
             actor,
-            start::StartOptions::new(),
+            options,
             start::Verb::Spawn,
             None,
             Some((scope, lease)),
+            deadline,
         )
         .map(|(actor, _)| actor)
-        .map_err(|error| match error {
-            crate::start::StartError::System(error) => error,
-            _ => crate::system::SystemError::Closed,
-        })
     }
 
     /// Stage 1 of every start (design section 3): validate, prepare the
@@ -71,7 +75,7 @@ impl<A: Actor> ActorRef<A> {
         verb: start::Verb,
         arm: Option<start::ArmMonitor>,
     ) -> Result<(Self, Option<MonitorRef>), crate::start::StartError> {
-        Self::launch_inner(actor, options, verb, arm, None)
+        Self::launch_inner(actor, options, verb, arm, None, None)
     }
 
     fn launch_inner(
@@ -80,6 +84,7 @@ impl<A: Actor> ActorRef<A> {
         verb: start::Verb,
         arm: Option<start::ArmMonitor>,
         reserved: Option<(Arc<crate::system::Scope>, crate::system::Lease)>,
+        deadline: Option<spawned_rt::time::Instant>,
     ) -> Result<(Self, Option<MonitorRef>), crate::start::StartError> {
         use crate::lifecycle_trace as trace;
         use crate::start::{EdgeKind, StartEdge, StartError};
@@ -216,6 +221,10 @@ impl<A: Actor> ActorRef<A> {
             .signal
             .meta
             .set_probe(probe_of(&actor_ref.shared));
+        // The start's label is the initial `set_label` value (design 2.4).
+        if let Some(label) = &options.label {
+            actor_ref.shared.signal.meta.set_label(label.clone());
+        }
 
         // Commit (design section 3): the group's admission, the parent's
         // edge, the name, all or nothing, each check and its trace event
@@ -251,6 +260,11 @@ impl<A: Actor> ActorRef<A> {
             _ => None,
         };
         let edge_commit = || -> Result<Committed, StartError> {
+            // A supervised attempt's deadline, rechecked in the commit
+            // (design 3 and 9): past it, nothing is applied.
+            if deadline.is_some_and(|d| spawned_rt::time::Instant::now() >= d) {
+                return Err(StartError::InitTimeout { pending: None });
+            }
             let mut committed = Committed {
                 managed: None,
                 owner: None,
@@ -398,7 +412,16 @@ impl<A: Actor> ActorRef<A> {
         });
         // Recorded from here: the start_link link is the model's initial one.
         crate::lifecycle_trace::life_spawn(id.raw(), link_parent.map_or(0, |p| p.raw()));
-        if let start::Timeout::After(after) = options.init_timeout {
+        // The init timer: `init_timeout`, or a supervised attempt's
+        // remaining time if that ends sooner (design 9).
+        let remaining =
+            deadline.map(|d| d.saturating_duration_since(spawned_rt::time::Instant::now()));
+        let init_after = match (options.init_timeout, remaining) {
+            (start::Timeout::After(after), Some(left)) => Some(after.min(left)),
+            (start::Timeout::After(after), None) => Some(after),
+            (start::Timeout::Infinity, left) => left,
+        };
+        if let Some(after) = init_after {
             crate::start::spawn_init_timer_async(&cell, child_handle.clone(), after);
         }
 

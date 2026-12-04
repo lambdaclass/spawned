@@ -2155,8 +2155,17 @@ impl Driver {
                 let only_peer = links.iter().all(|l| pair(l));
                 let standalone = self.actors.iter().any(|a| a.aref.id() == mid);
                 let x = &s.insts[i];
+                // S8 (unified start 4.1): ownership outlives an unlink. A
+                // member owned by this peer gets the scope's polite
+                // `Shutdown` at the peer's publication, or its deadline kill.
+                let owned_stop = self.owners.get(&mid) == Some(&oid)
+                    && matches!(
+                        me.child_handle().exit_reason(),
+                        Some(ExitReason::Shutdown(None) | ExitReason::Killed)
+                    );
                 if standalone
                     && only_peer
+                    && !owned_stop
                     && s.causes.get(&mid).copied().unwrap_or(0) as usize == links.len()
                     && !x.panicked
                     && !x.drop_panicked

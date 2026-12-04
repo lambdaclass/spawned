@@ -17,6 +17,24 @@
   not owned. New `concurrency/tests/start_scope.rs`; semantics S8;
   docs/MIGRATION.md.
 
+- Supervised starts (unified start, section 9). `ChildSpec::options(StartOptions)`
+  gives every generation a name (registered with each start, released at
+  each death), a label, an `init_timeout` and per-instance bounds; a group
+  in the options replaces the positional one, and `add()` refuses a
+  backend or options invalid in the group. **Breaking:**
+  `SupervisorError::FailedToStartChild::cause` is a
+  `Box<ChildStartError>` (`Factory`, `Start(StartError)`,
+  `StartupTimeout { pending }`) instead of a `String`. `startup_timeout`
+  takes `impl Into<Timeout>` (`Timeout::Infinity` allowed) and is one
+  absolute deadline per attempt: expiry in the factory, or a factory that
+  returns after it (the commit rechecks it; nothing is created), is
+  `StartupTimeout`; after the commit the instance's init timer fires at the
+  deadline, or at `init_timeout` if earlier, and the attempt fails
+  `Start(InitTimeout)` at once, with the instance killed when its
+  `started()` returns (it ends `Killed`, no longer `Shutdown`). A start's
+  `label` is also the initial `set_label` value (`ActorInfo::label`). New
+  `concurrency/tests/supervised_start.rs`; docs/MIGRATION.md.
+
 - Ethrex-shaped hotpath benchmarks with no chain data
   (`benchmarks/hotpath/driver.rs`): `async_ct_ethrex_fanin` (eight
   producers send mixed-size frames, 64 B to 16 KiB, to one connection

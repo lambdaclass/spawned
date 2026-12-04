@@ -14,7 +14,9 @@ use spawned_concurrency::{
     failpoints::{self, Action, FailPoint, FailScenario},
     message::Message,
     registry,
-    supervision::{Backoff, ChildSpec, ChildState, SupervisorConfig, SupervisorError},
+    supervision::{
+        Backoff, ChildSpec, ChildStartError, ChildState, SupervisorConfig, SupervisorError,
+    },
     system::{ActorSystem, SystemError},
     tasks::{Actor, ActorRef, ActorStart, Context, Handler},
     ChildHandle, Down, ExitReason,
@@ -176,7 +178,10 @@ async fn persistent_factory_failure_fails_startup_without_retry() {
     match within!(tree.start()).await {
         Err(SupervisorError::FailedToStartChild { child, cause, .. }) => {
             assert_eq!(child, "worker");
-            assert!(cause.contains("failpoint child.factory"), "{cause}")
+            assert!(
+                matches!(&*cause, ChildStartError::Factory(e) if e.contains("failpoint child.factory")),
+                "{cause}"
+            )
         }
         other => panic!("expected a first-start failure, got {:?}", other.err()),
     }
@@ -614,7 +619,7 @@ async fn placement_failure_is_reported_and_fails_the_supervisor() {
     match within!(tree.start()).await {
         Err(SupervisorError::FailedToStartChild { child, cause, .. }) => {
             assert_eq!(child, "worker");
-            assert!(cause.contains("placement failed"), "{cause}")
+            assert!(matches!(*cause, ChildStartError::Start(_)), "{cause}")
         }
         other => panic!("expected placement failure, got {:?}", other.err()),
     }

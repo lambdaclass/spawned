@@ -125,8 +125,24 @@ Behaviour changes to check at call sites:
   killed, and the parent's supervisor restarts the parent only once its
   owned children finished. To keep a child past its parent, start it with
   `start_monitor`, `spawn`/`start`, or in another system's group.
-- **Not in this release** (still 0.8 behaviour): `ChildSpec::options`,
-  `ChildStartError`.
+- **Supervised start errors are typed.** `SupervisorError::FailedToStartChild`'s
+  `cause` is a `Box<ChildStartError>` rather than a `String`: `Factory(msg)`
+  (the factory's error or panic), `Start(StartError)` (a stage-1 refusal,
+  or `InitFailed`/`InitExited`/`InitTimeout` from `started()`), or
+  `StartupTimeout { pending }`. Match on it, or keep the old text with
+  `cause.to_string()`. `ChildSnapshot::last_error` holds the same text: a
+  `started()` error now reads `started() failed: ...`, a missed deadline
+  after the commit `started() did not return within the init timeout`
+  (was `startup deadline exceeded`).
+- **`startup_timeout` is one absolute deadline per attempt.** It takes
+  `impl Into<Timeout>` (a `Duration` still works; `Timeout::Infinity` is
+  allowed). After the instance is created, the deadline arms its init
+  timer: a `started()` that misses it fails the attempt at once as
+  `InitTimeout`, and the instance is killed when `started()` returns, so it
+  ends `Killed` (0.8 stopped it with `Shutdown`).
+- **`ChildSpec::options(StartOptions)`** sets a name, label, `init_timeout`
+  and bounds for every generation; its `group` replaces the positional
+  one, and a `backend` is refused by `add()` (`Configuration`).
 
 - `ExitReason::Shutdown` carries an optional payload, OTP's
   `{shutdown, Term}`: it is now `Shutdown(Option<Arc<str>>)`. Every policy

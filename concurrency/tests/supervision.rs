@@ -1098,7 +1098,9 @@ async fn transient_startup_timeout_retries_after_actual_cleanup() {
     child.current().unwrap().child_handle().kill();
     // The held replacement can only end through its startup deadline.
     spawned_rt::tasks::timeout(STARTUP + LIMIT, async {
-        while child.snapshot().last_error.as_deref() != Some("startup deadline exceeded") {
+        while child.snapshot().last_error.as_deref()
+            != Some("started() did not return within the init timeout")
+        {
             spawned_rt::tasks::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -1117,7 +1119,9 @@ async fn transient_startup_timeout_retries_after_actual_cleanup() {
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert_eq!(child.snapshot().generation, 3);
-    assert_eq!(child.snapshot().last_exit, Some(ExitReason::Shutdown(None)));
+    // The init timer committed InitTimeout at the attempt's deadline: the
+    // instance is killed when its started() returns (unified-start 6, 9).
+    assert_eq!(child.snapshot().last_exit, Some(ExitReason::Killed));
     assert!(child.current().is_ok());
     assert!(supervisor.shutdown(LIMIT).await.complete);
     assert!(system.shutdown(LIMIT).await.complete);

@@ -718,7 +718,9 @@ async fn release_after_timeout<A: Actor>(
     release: tokio::sync::oneshot::Sender<()>,
 ) {
     spawned_rt::tasks::timeout(STARTUP + LIMIT, async {
-        while child.snapshot().last_error.as_deref() != Some("startup deadline exceeded") {
+        while child.snapshot().last_error.as_deref()
+            != Some("started() did not return within the init timeout")
+        {
             spawned_rt::tasks::sleep(Duration::from_millis(1)).await;
         }
     })
@@ -754,7 +756,7 @@ async fn trace_first_start_timeout_fails_start() {
     );
     let failure = started.unwrap().err().expect("the first start must fail");
     assert!(
-        format!("{failure:?}").contains("startup deadline exceeded"),
+        format!("{failure:?}").contains("InitTimeout"),
         "{failure:?}"
     );
     assert!(system.shutdown(LIMIT).await.complete);

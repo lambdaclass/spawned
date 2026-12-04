@@ -111,12 +111,18 @@ impl SupervisorBuilder {
             .accepts_group(&spec.group)?;
         if spec.name.is_empty()
             || spec.name.contains('\0')
-            || spec.startup_timeout.is_zero()
+            || spec.startup_timeout == crate::Timeout::After(Duration::ZERO)
             || spec.shutdown_timeout.is_zero()
         {
             return Err(SupervisorError::Configuration(
                 "invalid child name or timeout".into(),
             ));
+        }
+        if let Err(error) = spec.options.validate_supervised(&spec.group) {
+            return Err(SupervisorError::Configuration(format!(
+                "child {}: {error}",
+                spec.name
+            )));
         }
         let mut children = system::lock(&self.core.children);
         if children.len() >= self.core.config.max_children {
@@ -246,11 +252,15 @@ impl Core {
         match (failure.kind, failure.origin) {
             (FailureKind::FirstStart, Some(origin)) => {
                 let prefix = format!("failed to start child {}: ", origin.child);
-                let cause = failure
-                    .message
-                    .strip_prefix(&prefix)
-                    .unwrap_or(&failure.message)
-                    .to_string();
+                let cause = Box::new(failure.start_cause.clone().unwrap_or_else(|| {
+                    ChildStartError::Factory(
+                        failure
+                            .message
+                            .strip_prefix(&prefix)
+                            .unwrap_or(&failure.message)
+                            .to_string(),
+                    )
+                }));
                 SupervisorError::FailedToStartChild {
                     child: origin.child,
                     cause,

@@ -1423,7 +1423,9 @@ The initial start follows OTP's `start_link` (v0.8):
   in the application if a dependency may be briefly unavailable at boot.
 - The started children roll back in reverse order, and `start()` returns its
   error only after every child is terminal (or `Failed` once its cleanup is
-  stuck): `SupervisorError::FailedToStartChild { child, cause, rollback_failures }`,
+  stuck): `SupervisorError::FailedToStartChild { child, cause, rollback_failures }`
+  with a typed `cause: Box<ChildStartError>` (`Factory`, `Start(StartError)`,
+  `StartupTimeout { pending }`),
   or `StartupCleanupStuck`.
 - A ready child that exits while later siblings are still starting is
   recorded; its exit is handled under the strategy once the whole tree is
