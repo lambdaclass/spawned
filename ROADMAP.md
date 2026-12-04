@@ -60,23 +60,37 @@ handlers and the existing default behavior. New policies are explicit and opt-in
   [design](docs/design/introspection.md)):
   `process_info`-style `info()` readable while a handler is wedged,
   `sys:get_state`/`get_status` between turns, supervision-tree and system
-  snapshots, structured crash and supervisor reports, the stall watchdog
-  (rank 8) and `spawned-ctl attach` on a local Unix socket (gap G23; starts
-  with `ActorSystem::new`, read-only by default). Flight recorder (rank 9)
+  snapshots, structured crash and supervisor reports and the report-only
+  stall watchdog (rank 8); `spawned-ctl attach` on a local Unix socket (gap
+  G23) moved to 0.10 with the fenced kill. Flight recorder (rank 9)
   later. Status: introspection steps 1 (tier 0), 2a (tables, listings,
   snapshots, the JSON encoder) and 2b (tier 1: activity slot, mailbox
   counters, coarse clock, `top`/`window`; `diagnostics` folded into
   `introspection`) are done. Unified start: the verbs, `StartOptions`,
   fallible `started()`, continuations, names, the init timer, inheritance,
   trace validation, the test kit and supervised `ignore` (#321) are done.
-  **Remaining for 0.9** (as of 2026-12-03), in order: the stall watchdog
-  (introspection step 3); the fenced kill and its Loom model (step 4); the
-  console, `spawned-ctl attach` (step 5); scope ownership of linked children
-  (unified start S8, 4.1); `ChildSpec::options`, `ChildStartError` and the
-  absolute attempt deadline (unified start 9); the start races in the
-  simulator, the fuzzer's start generator and the remaining four Loom tests
-  (unified start 16.3-16.5). The admission design (#300) is in review; its
-  implementation ships in 0.9 only if it is ready, else 0.10.
+  **Cut line (decided 2026-12-04, after a Codex review of the plan):** 0.9
+  ships the finished unified start and a report-only watchdog; the fenced
+  kill and the console move to 0.10 so 0.9 ships sooner. Remaining for 0.9,
+  in order: (1) measure the cost with `introspection` on, on the Ethrex
+  shapes; (2) scope ownership of linked children (unified start S8, 4.1),
+  then `ChildSpec::options`, `ChildStartError` and the absolute attempt
+  deadline (section 9), each with its verification in the same change (the
+  simulator start races, the fuzzer's start generator and oracles, planted
+  bugs, the remaining four Loom tests: 16.3-16.5), closed against the final
+  behaviour; (3) in parallel, the report-only watchdog (introspection step
+  3a: `check_now`, long poll, long turn, long mailbox, rate-limited
+  `spawned::stall` reports, bounded delivery that never waits on a blocked
+  subscriber), with the activity slot's reader Loom checks; the debug
+  `WarnOnBlocking` stays through 0.9; (4) docs for what ships (guide,
+  examples, semantics, coverage rows, MIGRATION notes for S8 and
+  `ChildStartError`); (5) every release gate on one frozen commit. **0.9.x:**
+  the starvation probe, sessions, dumps and watchdog metrics (step 3b).
+  **0.10:** the fenced kill and its Loom model (step 4), the console and
+  `spawned-ctl attach` (step 5), the admission implementation and the dynamic
+  supervisor. The admission design (#300) needs independent reviews and must
+  reconcile `skip_expired`'s release and the refusal name (`MailboxFull` or
+  `Overloaded`) with this roadmap before it counts as approved.
 - **0.10 design:** dynamic supervisor (rank 12a), design and TLA+ model in
   review (#245). The unified start API (rank 5h, approved and merged, #259,
   [design](docs/design/unified-start.md)) moved into 0.9.
@@ -125,8 +139,8 @@ Sockets stay with rank 22a; synchronous databases, EVM execution and cryptograph
 1.0 is a promise, not a feature set: the API is stable, every guarantee is checked, and it has been proven in production. Planned order (each release follows the [Priorities](#priorities)):
 
 - **0.8 (released 2026-11-15):** deferred replies and pipe-to-self (rank 11), OTP exit signals, startup and runtime-drop semantics (5e, 5f, 5g), the D1-D3 determinism fixes and an API cleanup (smaller job API, `#[non_exhaustive]` and builders, OTP names such as `send_request`).
-- **0.9: soundness and introspection.** Soundness: the deadline thread runs no user code, Coordinator trace validation, `{shutdown, Term}` exits (G7), the unified start API ([unified-start.md](docs/design/unified-start.md): `spawn`, `start`, `start_link`, `start_monitor` with `StartOptions`, fallible `started()` with `Init`, `handle_continue`, placement inheritance, typed names; G1, G2, G8), and closing the remaining semantics, fuzzer and mutation gaps; the admission package designed and modelled (implementation in 0.9 if it is ready, else 0.10). Introspection and the attachable console (design approved, [introspection.md](docs/design/introspection.md)): `process_info`-style `info()` that answers while a handler is wedged, `get_state`/`get_status` between turns, actor listing with labels, supervision-tree and system snapshots, structured crash and supervisor reports, the opt-in stall watchdog (rank 8), and `spawned-ctl attach` on every binary that runs an `ActorSystem`. (The determinism fixes D1-D3 shipped in 0.8.)
-- **0.10: supervising, OTP-complete** (dynamic supervisor in [#245](https://github.com/lambdaclass/spawned/pull/245)): the dynamic supervisor (12a) on 0.9's unified start, and supervisor alignment with OTP (budget exhaustion exits `Shutdown`, static `terminate_child`).
+- **0.9: soundness and introspection.** Soundness: the deadline thread runs no user code, Coordinator trace validation, `{shutdown, Term}` exits (G7), the unified start API ([unified-start.md](docs/design/unified-start.md): `spawn`, `start`, `start_link`, `start_monitor` with `StartOptions`, fallible `started()` with `Init`, `handle_continue`, placement inheritance, typed names; G1, G2, G8), and closing the remaining semantics, fuzzer and mutation gaps; the admission package designed and modelled (implementation in 0.9 if it is ready, else 0.10). Introspection and the attachable console (design approved, [introspection.md](docs/design/introspection.md)): `process_info`-style `info()` that answers while a handler is wedged, `get_state`/`get_status` between turns, actor listing with labels, supervision-tree and system snapshots, structured crash and supervisor reports, and the opt-in, report-only stall watchdog (rank 8). The fenced kill and `spawned-ctl attach` moved to 0.10 (cut line, 2026-12-04). (The determinism fixes D1-D3 shipped in 0.8.)
+- **0.10: supervising, OTP-complete** (dynamic supervisor in [#245](https://github.com/lambdaclass/spawned/pull/245)): the dynamic supervisor (12a) on 0.9's unified start, and supervisor alignment with OTP (budget exhaustion exits `Shutdown`, static `terminate_child`). From 0.9's cut: the fenced kill and `spawned-ctl attach` (introspection steps 4 and 5).
 - **0.11 (or earlier, see 0.9):** the admission package designed together: bounded mailboxes (17), byte credits (18), deadlines (19); bounded draining on shutdown (13); the OTP control lane (14); per-actor memory limits (18a).
 - **1.0:** stabilization.
 
@@ -297,7 +311,7 @@ From a comparison against OTP 28/29, Elixir 1.20 and gleam_otp 1.3 on 2026-11-11
 | G20 | Per-actor memory limit (`max_heap_size`) | features | 1.x (rank 18a) |
 | G21 | Demand-driven pipelines (GenStage, Broadway) | features | 1.x (ranks 18, 33, 35) |
 | G22 | Node watchdog (`heart`): feed systemd's watchdog from the stall watchdog | introspection | 1.0 (documentation) |
-| G23 | Remote console like `erl -remsh`: every binary running an `ActorSystem` is attachable through a local Unix socket (`0600`, per process, on by default, read-only by default; mutating commands opt-in; `SPAWNED_CONSOLE=off` or a Cargo feature to remove it) and a `spawned-ctl` CLI (`attach`, `ps`, `info`, `state`, `tree`, `stuck`, `trace`, `restart`); built on introspection, no code evaluation, nothing on the send or dispatch path | introspection | 0.9 (introspection v1) |
+| G23 | Remote console like `erl -remsh`: every binary running an `ActorSystem` is attachable through a local Unix socket (`0600`, per process, on by default, read-only by default; mutating commands opt-in; `SPAWNED_CONSOLE=off` or a Cargo feature to remove it) and a `spawned-ctl` CLI (`attach`, `ps`, `info`, `state`, `tree`, `stuck`, `trace`, `restart`); built on introspection, no code evaluation, nothing on the send or dispatch path | introspection | 0.10 (moved from 0.9, cut line 2026-12-04) |
 
 Kept on purpose, where Rust's types do better than Erlang: typed replies, reply tokens that must be answered, a `Result` instead of crashing the caller on a timeout, bounded work, and the explicit stuck policy instead of `brutal_kill`.
 
