@@ -20,7 +20,10 @@ below), 16.2 (trace validation:
 `TraceStart.tla`, all 29 event kinds, 23 recorded scenarios, 24
 recorded-trace controls; S8's polite stop and scope deadline included),
 16.4 (the fuzzer's start generator and oracles, tasks mode, each oracle
-checked against a planted bug: `docs/TESTING.md`, "Unified start").
+checked against a planted bug: `docs/TESTING.md`, "Unified start"; beyond
+16.4's `abandon: bool`, a wait is also abandoned after a pending poll or
+after a failure's notice was diverted, and supervised children get
+`ChildSpec::options`).
 
 **Not yet implemented** (follow-up PRs):
 

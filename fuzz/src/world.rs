@@ -119,6 +119,9 @@ pub struct Inst {
     pub init_trap: bool,
     /// The instance whose scope owns it (S8, a `start_link` child).
     pub owner: Option<usize>,
+    /// A `Down` handler of it panicked (an armed `DOWN_PANIC`): a stop
+    /// out of the shutdown order (S2, V9).
+    pub down_panicked: bool,
 }
 
 /// A start's answer, by the waiter or `ready()` (design 2.5, 5.5).
@@ -223,6 +226,13 @@ pub struct StartRec {
     /// is the driver's to know from then on.
     pub parent_settled: bool,
     pub hooks: Hooks,
+    /// The op during which the waiter's answer arrived (after the child's
+    /// publication).
+    pub answer_op: Option<u64>,
+    /// When the child's `started()` returned: no stop cause beyond the
+    /// commit's had been recorded for it or its parent, and the parent had
+    /// not published its exit (its plan then decides the result).
+    pub quiet: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -305,6 +315,8 @@ pub struct TimerRec {
 #[derive(Default)]
 pub struct State {
     pub seq: u64,
+    /// The driver's current op index.
+    pub op: u64,
     pub insts: Vec<Inst>,
     pub by_id: HashMap<ActorId, usize>,
     /// Request nonce -> instance that handled it.
@@ -658,7 +670,10 @@ impl Drop for Worker {
             }
             (
                 armed,
-                s.insts[self.instance].committed,
+                // A supervised generation's id is known from its started().
+                s.insts[self.instance]
+                    .committed
+                    .or(s.insts[self.instance].id),
                 s.insts[self.instance].name.clone(),
             )
         };
@@ -693,7 +708,24 @@ impl Actor for Worker {
             inst.id = Some(id);
             inst.started_begin = Some(seq);
             inst.handle = Some(ctx.actor_ref().child_handle());
-            s.refs.push((self.instance, ctx.actor_ref()));
+            // A standalone start's ref is recorded at its commit (it may
+            // die before this hook runs).
+            if inst.committed.is_none() {
+                let name = inst.name.clone();
+                s.refs.push((self.instance, ctx.actor_ref()));
+                // A supervised generation's `ChildSpec::options` name (S9):
+                // registered with its commit, before this hook.
+                if let Some(name) = name {
+                    s.names.insert(id, name.clone());
+                    let now = holder(&name);
+                    if now != Some(id) {
+                        s.violate(
+                            "S9: a committed start-time name does not name its holder",
+                            format!("w{} {name}: {now:?}", self.instance),
+                        );
+                    }
+                }
+            }
             if let Some(task) = crate::fault::task() {
                 s.tasks.insert(task, self.instance);
             }
@@ -730,6 +762,16 @@ impl Actor for Worker {
         inst.started_end_at = Some(now());
         inst.returned = Some(outcome);
         inst.continue_pending = outcome == InitOutcome::Continue;
+        let id = ctx.id();
+        let causes = |s: &State, id: ActorId| s.causes.get(&id).copied().unwrap_or(0);
+        if let Some(i) = s.starts.iter().position(|r| r.instance == self.instance) {
+            let r = &s.starts[i];
+            let quiet = causes(&s, id) == r.causes
+                && r.parent.as_ref().is_none_or(|p| {
+                    causes(&s, p.id()) == r.parent_causes && p.exit_reason().is_none()
+                });
+            s.starts[i].quiet = Some(quiet);
+        }
         drop(s);
         match outcome {
             InitOutcome::Ready | InitOutcome::Panic => Init::ready(),
@@ -996,6 +1038,9 @@ impl Handler<Down> for Worker {
             s.names.get(&down.actor).cloned()
         };
         self.released_before_notice(down.actor, name);
+        if self.faults & site::DOWN_PANIC != 0 {
+            self.world.lock().insts[self.instance].down_panicked = true;
+        }
         self.handler_fault(site::DOWN_PANIC, ctx, "fuzz: injected Down handler panic");
         __reply.reply(());
     }

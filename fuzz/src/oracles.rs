@@ -53,6 +53,8 @@ pub fn check(world: &World) {
         if sup.strategy == SupervisorStrategy::OneForOne {
             backoff_delays(&s, sup, &slots, &mut found);
             ignored_not_restarted(&s, &slots, &mut found);
+        } else {
+            ignored_restarted_with_cohort(&s, sup, &slots, &mut found);
         }
     }
     timers(&s, &mut found);
@@ -439,6 +441,58 @@ fn ignored_not_restarted(s: &State, slots: &[Vec<&Call>], found: &mut Vec<(&'sta
                     format!("{} ({:?})", pair[1].slot, pair[0].outcome),
                 ));
                 return;
+            }
+        }
+    }
+}
+
+/// An attempt that ended in `ignore`: a factory `ChildStart::Ignore`, or an
+/// instance whose startup committed `Ignored`.
+fn ignored(s: &State, c: &Call) -> bool {
+    match c.outcome {
+        Outcome::Ignore => true,
+        Outcome::Instance(i) => matches!(s.insts[i].startup, Some(StartAns::Ignored { .. })),
+        _ => false,
+    }
+}
+
+/// V2 with `ignore` (unified start 9, `IgnoreSkippedInCohort`),
+/// OneForAll and RestForOne: a later round that covers an ignored
+/// Permanent child starts it again with the rest of the cohort. A round
+/// rebuilds its children in declaration order from the first one it
+/// covers, so an attempt of an upstream slot `k < j` after slot `j`'s
+/// ignore begins a later round that covers `j` (OneForAll: every slot;
+/// RestForOne: `k` and every later slot). Judged for a round that began
+/// before teardown found the tree settled, without failing: that round
+/// then finished, so `j` was attempted after it began.
+fn ignored_restarted_with_cohort(
+    s: &State,
+    sup: &SupInst,
+    slots: &[Vec<&Call>],
+    found: &mut Vec<(&'static str, String)>,
+) {
+    let (Some(settled), None) = (sup.settled, &sup.failure) else {
+        return;
+    };
+    for (j, attempts) in slots.iter().enumerate() {
+        for c in attempts {
+            if c.mode != RestartMode::Permanent || !ignored(s, c) {
+                continue;
+            }
+            let covering = slots[..j]
+                .iter()
+                .flatten()
+                .filter(|k| k.seq > c.seq && k.seq < settled)
+                .map(|k| k.seq)
+                .min();
+            if let Some(round) = covering {
+                if !attempts.iter().any(|a| a.seq > round) {
+                    found.push((
+                        "V2: a cohort round skipped an ignored Permanent child",
+                        format!("{} ({:?}, {:?})", c.slot, c.outcome, sup.strategy),
+                    ));
+                    return;
+                }
             }
         }
     }

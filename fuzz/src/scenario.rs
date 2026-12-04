@@ -272,9 +272,42 @@ pub enum SpawnHow {
         name: Option<u8>,
         /// `StartOptions::init_timeout`: `10 + 15 * v` ms.
         init_timeout: Option<u8>,
-        /// Drop the `Starting` at once (a `Spawn` has no waiter).
-        abandon: bool,
+        /// When the `Starting` is dropped, if ever (a `Spawn` has no
+        /// waiter).
+        abandon: Abandon,
     },
+}
+
+/// When a start's wait is abandoned (design 5.4: dropping the `Starting`).
+///
+/// Decoded from one byte: bit 0 clear keeps the wait (the older `bool`),
+/// else `(v >> 1) % 3` picks the moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Abandon {
+    /// The waiter awaits the answer.
+    No,
+    /// Dropped in the call, before any poll.
+    Launch,
+    /// Dropped after its first poll returned pending.
+    AfterPoll,
+    /// Dropped once the child's exit is published while still waiting: a
+    /// diverted notice is then handed on (5.4 "Already diverted").
+    AfterDivert,
+}
+
+impl<'a> Arbitrary<'a> for Abandon {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
+        let v: u8 = u.arbitrary()?;
+        Ok(match (v & 1, (v >> 1) % 3) {
+            (0, _) => Abandon::No,
+            (_, 0) => Abandon::Launch,
+            (_, 1) => Abandon::AfterPoll,
+            _ => Abandon::AfterDivert,
+        })
+    }
+    fn size_hint(_depth: usize) -> (usize, Option<usize>) {
+        (1, Some(1))
+    }
 }
 
 /// The start verb.
@@ -339,7 +372,7 @@ impl<'a> Arbitrary<'a> for SpawnHow {
             parent: Parent::Standalone(parent),
             name: None,
             init_timeout: None,
-            abandon: true,
+            abandon: Abandon::Launch,
         };
         Ok(match u.arbitrary()? {
             LegacySpawn::Unmanaged => start(Verb::Spawn, Placement::Default, 0),
@@ -382,6 +415,10 @@ pub struct WorkerDef {
     /// Bit `g % 8` set (and not failing or panicking): the factory returns
     /// `ChildStart::Ignore` for generation `g` ([`Format::Start`] only).
     pub ignore_mask: Ext<u8>,
+    /// `ChildSpec::options` ([`Format::Start`] only): bit 0 a start-time
+    /// name (`fz-start-{run}-{path}`), bit 1 an `init_timeout` of
+    /// `10 + 15 * ((v >> 2) % 16)` ms, bit 6 a label.
+    pub options: Ext<u8>,
 }
 
 #[derive(Arbitrary, Debug, Clone, PartialEq, Eq)]
