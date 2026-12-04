@@ -29,8 +29,19 @@ after a failure's notice was diverted, and supervised children get
 
 - 9: the `ChildInfo`/`ChildCounts` rows of an ignored child, which come
   with introspection's `which_children`/`count_children`.
-- 16.3 and 16.5: the simulator races and the committed planted-bug patches
-  of 16.5 (16.4's planted checks were run by hand, not committed).
+
+**16.3 and 16.5** are implemented, with these limits:
+
+- 16.3: `concurrency/tests/start_sim.rs` has 14 of the Sim column's 16
+  races. The other two, `retry_never_overlaps_old_drop` and
+  `kill_races_d_after_failed_init`, cannot be expressed in the simulator.
+  The simulator never splits a poll, and both races fall inside one poll
+  of the child's task: D, the state drop, the release of the name and
+  slot, and publication. They are checked on real threads instead
+  (`start_races.rs`) and by a unit test of the frozen reason.
+- 16.5: patches 25 and 43-55 cover the ten rows. Several integration
+  tests the table first named do not exist. The table now names the
+  checks that catch each patch.
 
 **Loom** (16.1, "Lock order"): all five tests.
 `link_fence_loom::start_edge_commit_races_parent_exit_begin`, and
@@ -1441,7 +1452,7 @@ guarantee breaks.
 | X5 parent exited | `NoEdgeToDeadParent` | `start_link_through_dead_context_is_refused`; `start_link_from_stopped_is_refused` | `parent_stops_during_child_started` | | |
 | X8 disposition | `FailureFlushed`, `NoticeOnce`, `TimeoutContained` | `failed_start_link_consumes_exit_of_trapping_parent`; `failed_start_link_kills_nontrapping_parent_after_handler`; `failed_start_monitor_consumes_down`; `init_timeout_never_reaches_the_parent` | `failure_races_ack` | no notice for a start that returned an error; at most one per child | |
 | X8 abandonment | `AbandonedNoticeDelivered` | `abandoned_start_monitor_still_delivers_down`; `abandoned_start_link_delivers_exit`; `abandoned_start_with_timeout_delivers_killed` | `abandon_races_publication` | | |
-| L8 failure after publication (P0-3) | `FailureAfterPublication`, `NoOverlapOnReuse`, `ReportedReasonFinal`, `PendingOnlyAfterDeadline` | `state_drop_finishes_before_failure_answer_and_name_reuse` (`Mock::drop_flag`); `hung_drop_answers_with_pending_handle_at_the_bound`; `kill_between_resolution_and_d_reports_killed` (round 2) | `retry_never_overlaps_old_drop`; `kill_races_d_after_failed_init` | no two live states of one name; the reported reason equals `wait_exit`'s | |
+| L8 failure after publication (P0-3) | `FailureAfterPublication`, `NoOverlapOnReuse`, `ReportedReasonFinal`, `PendingOnlyAfterDeadline` | `state_drop_finishes_before_failure_answer_and_name_reuse` (`Mock::drop_flag`); `hung_drop_answers_with_pending_handle_at_the_bound`; `kill_between_resolution_and_d_reports_killed` (round 2) | not expressible: both races fall inside one poll of the child's task (D, the state drop, the name and slot release, publication), which the simulator never splits. Real threads instead: `start_races::name_reuse_waits_for_the_old_state_drop`, `a_failed_start_answers_after_the_state_drop`; unit `link::tests::reason_precedence_until_death` | no two live states of one name; the reported reason equals `wait_exit`'s | |
 | Stuck `ignore` (Codex R4) | `FailureAfterPublication`, `PendingOnlyAfterDeadline` | `hung_drop_after_ignore_answers_ignored_with_pending`; `supervised_stuck_ignore_keeps_the_slot_stopping` | | | |
 | `ready()` storage (Codex R5) | `CommitImmutable` | `spawn_ready_reports_init_failed_with_its_diagnostic`; `ready_samples_pending_then_published` (two observers on either side of publication) | | | |
 | Parent publication (Codex R2) | `ParentSlotHeld`, `GenDoneMeansOwnedDone` | `parent_hung_in_drop_keeps_children_unnotified_and_slot_held`; `generation_waits_for_parent_publication` | | | |
@@ -1540,10 +1551,35 @@ transition (Codex R8).
 
 ### 16.3 Simulator
 
-`concurrency/tests/start_sim.rs`, every race in 16.1's Sim column, each
-under PCT (depths 1-3) and bounded DFS, with seeds and tapes. Each comes
-with a mutation that makes it fail: the planted bugs below, or a failpoint
-that reorders the commit.
+`concurrency/tests/start_sim.rs` has the races in 16.1's Sim column. Each
+one runs under PCT at depths 1-3 (150 runs each) and under bounded DFS
+(`dfs:bound=2`, 300 runs), with seeds and tapes. Each one fails under a
+planted bug below. The simulator runs one task per poll and never preempts
+it, so a race exists there only between two polls.
+
+The child's death sequence is one poll, and so is a non-ready decision
+followed by D. That poll holds D, the destruction of the state, the release
+of the name and slot, and publication. The races inside it are therefore not
+in the simulator. Those are `retry_never_overlaps_old_drop`,
+`kill_races_d_after_failed_init`, and planted bugs 28, 51, 52 and 54, which
+under the simulator are invisible. They are checked on real threads in
+`concurrency/tests/start_races.rs`, with a barrier, a slow destructor or a
+hung one. Patch 53 is checked by the unit test
+`link::tests::reason_precedence_until_death`.
+
+Six earlier `start_races` tests moved into `start_sim`:
+- `kill_outranks_a_held_signal_during_started` became part of
+  `held_signals_resolve_by_precedence`;
+- `start_link_through_an_exiting_parent_is_refused` became part of
+  `parent_stops_during_child_started`;
+- `ready_after_the_group_closed_fails_the_start` became part of
+  `group_shutdown_during_start`;
+- `the_init_timer_never_kills_a_ready_child` became
+  `timeout_races_ready_commit`;
+- `an_owned_child_in_started_gets_shutdown_after_init` became part of
+  `parent_shutdown_racing_child_start`;
+- `a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline` became
+  `parent_stuck_before_d_does_not_delay_member_kill`.
 
 ### 16.4 Scenario fuzzer
 

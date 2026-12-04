@@ -766,7 +766,7 @@ and monitor workloads), `dedicated_runtime`, `delivery_simulation`,
 `mailbox_drop_panic`, `nested_supervision`, `otp_exit_signals` (whole file;
 `exit_signals_sim` explores its orderings), `panic_safety`,
 `process_failures`, `protocol_compile`, `request_histories`,
-`resource_cleanup`, `semantics_gaps` (its `tasks` and `tasks_contract` modules), `shutdown_publication`, `stack_budget`, `startup_admission`,
+`resource_cleanup`, `semantics_gaps` (its `tasks` and `tasks_contract` modules), `shutdown_publication`, `stack_budget`, `start_races` (all but `a_huge_init_timeout_is_no_timeout`), `startup_admission`,
 `supervision_strategies` and `supervision`. `leaks` replaces its excluded
 async checks with a `sim_leaks` module (actor, cycle, timer, monitor-waiter,
 system-actor and helper releases, counted from the simulator's task table over
@@ -814,6 +814,44 @@ that ignores the death point) are found in the first run.
 
 ```sh
 cargo sim-test -p spawned-concurrency --test exit_signals_sim -- --nocapture
+```
+
+`start_sim` has the unified start's races (design 16.3): the 14 races of the
+16.1 matrix's Sim column that the simulator can interleave. Each runs under
+PCT at depths 1, 2 and 3 (150 runs each) and under bounded DFS (`bound=2`,
+300 runs), and asserts the guarantee its row names against the `Start.tla`
+properties:
+
+- the commit against `whereis` and competing admissions;
+- a ready commit against a post-ready death;
+- group shutdown during a start;
+- held signals against the decision precedence;
+- a trapping child's parent exiting during `started()`;
+- the continuation against a peer's send;
+- a child dying in `started()` against the commit;
+- the parent stopping during the child's `started()`;
+- a failure against the answer;
+- an abandoned wait against publication;
+- a stuck parent against the scope deadline;
+- the init timer against a ready commit;
+- the parent's shutdown against the child's start;
+- concurrent named starts.
+
+Each fails under the planted patch its doc comment names ("Planted-bug
+sensitivity" below).
+
+Two 16.1 races are not here, because the simulator cannot split them.
+`retry_never_overlaps_old_drop` and `kill_races_d_after_failed_init` fall
+inside one poll of the child's task. That poll holds the death point D, the
+state's destruction, the release of the name and slot, publication, and a
+non-ready decision. `start_races` covers them on real threads, with a
+barrier, a slow destructor or a hung one. It also covers the registry's
+check-and-insert, which is one call. The unit test
+`link::tests::reason_precedence_until_death` checks that the reason is
+frozen at the decision.
+
+```sh
+cargo sim-test -p spawned-concurrency --test start_sim
 ```
 
 ### Simulated suites in CI
