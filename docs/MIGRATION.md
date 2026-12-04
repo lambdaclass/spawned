@@ -38,6 +38,7 @@ account for when upgrading.
 |---|---|---|
 | `a.start()` | `a.spawn()` | same (unmanaged `Backend::Async`, does not wait) |
 | | or `a.start().await?` | waits for `started()`; reports init failures |
+| `a.start().child_handle()`, `.join()`, `.send(m)`, … (any `ActorRef` method on the result) | `a.spawn().child_handle()`, or `a.start().await?.child_handle()` | `start()` now returns a `Starting` (a future), not an `ActorRef`: these fail with E0599 on `Starting`, and `let r = a.start(); r.send(..)` with E0308 where an `ActorRef` is expected |
 | `a.start_with_backend(b)` | `a.with_options(b).spawn()?` | same; returns `Result` (invalid options or executor failure) |
 | `a.start_on(&g)?` | `a.with_options(&g).spawn()?` | same; error type `StartError` (was `SystemError`) |
 | `g.start(a)?` (`ExecutionGroup::start`) | `a.with_options(&g).spawn()?` | same |
@@ -50,11 +51,12 @@ account for when upgrading.
 | `SystemError::UnmanagedActor` from `ready()` | `ready()` answers for unmanaged actors too | |
 | threads `a.start()` | `a.spawn()`, or `a.start()?` (blocks for `started()`) | same / waits |
 | threads `a.start_linked(&ctx)` | `a.start_link(&ctx)?` (blocks) | as tasks |
-| `Mock::new()..start()` | `Mock::new()..spawn()` | same |
+| `Mock::new()..start()` | `Mock::new()..spawn()` | same. Do not follow rustc's hint to import `ActorStart`: the generic `start()` then resolves and returns a `Starting<Mock, _>`, not a `MockRef` (no `expect`, `settle`, …) |
 | `Mock::new()..start_on(&g)` | `Mock::new()..spawn_with(&g)` | same; `StartError` |
 | `TestSystem::start(a)` | `TestSystem::spawn(a)`, or `TestSystem::start(a).await` (waits; panics on failure) | same / waits |
 | `TestSystem::start_mock(m)` | `TestSystem::spawn_mock(m)` | same |
 | `async fn started(..) {}` | unchanged | `#[started]` methods are unchanged |
+| `use ...::tasks::{Actor, Handler, ...}` kept only for `#[actor]` | drop `Actor` and `Handler` | `#[actor]` names them by path; the imports become unused, which fails `-D warnings` (see above) |
 | manual `impl Actor` with `async fn started` | unchanged, but add `#[allow(refining_impl_trait)]` (or allow the lint crate-wide) | `started()` now returns `impl Into<Init<Self>>`; returning `()` refines it, which rustc's warn-by-default `refining_impl_trait` reports. `#[actor]`/`#[started]` add the allow |
 | `stopped()` ran after a `ctx.stop*()` called in `started()` (and after a held exit signal resolved there) | it no longer runs after any failed start; `ctx.stop*()` in `started()` is `Init::stop` | **changes**: as OTP skips `terminate/2` when `init/1` fails. Do the cleanup in `started()` and return `Init::stop(r)`/`Init::error(e)`, or hold resources in RAII guards. An administrative stop (`ChildHandle::stop*`) during `started()` still waits for it and runs `stopped()` |
 
@@ -64,6 +66,61 @@ New, no migration needed: `started()` may return `Result<(), E>`,
 `init_timeout`, `stack_size`, `max_outstanding`, `max_native_jobs`, and in
 tasks mode `group`, `backend`, `placement_of`); `Starting::actor_ref()`;
 `StartError`, `StartOutcome`, `Timeout`.
+
+**Choosing the verb for a 0.8 `start()`.** `spawn()` is the 0.8 behaviour
+and the right default where nobody should wait: a synchronous constructor, a
+fire-and-forget actor, or one whose `started()` does slow work such as a
+network handshake that the caller must not block on. Where the caller is
+`async` and already returns a `Result`, `start().await?` hands it a ready
+actor and reports a failed `started()`, which `spawn()` would leave to
+`ready()` or to nobody. `?` then needs `From<StartError>` for the caller's
+error type, e.g. a `#[error("failed to start: {0}")] Start(#[from]
+StartError)` variant with `thiserror`. A child the calling actor should own
+(stopped with it, its exits linked) uses `start_link(&ctx).await?`.
+
+**Tests that relied on messages queuing behind startup.** Under 0.8 a
+`start()` returned before the actor loop ran, so requests sent right after it
+usually queued together. No version guarantees that: once the actor is
+idle (after `start().await` returns it ready, or a moment after `spawn()`),
+it can run the first request on another worker before the caller sends the
+second. A test that needs several messages pending in the mailbox at once,
+such as a keyed job replaced while its older emit is still queued, must set
+that up inside one turn (`spawned_test::tasks::in_actor`). For example, start
+the first job, wait in the turn for its emit, then start the replacement.
+Two back-to-back `in_actor` calls joined with `tokio::join!` race. The
+fencing guarantee (semantics R7) covers only messages still queued when the
+job is replaced; an emit already handled is not fenced.
+
+**Where `StartError` lives.** `spawned_concurrency::StartError` (also
+re-exported as `spawned_concurrency::tasks::StartError` and
+`spawned_concurrency::threads::StartError`; one type). `StartOutcome` and
+`Timeout` are exported the same way. `SystemError` stays at
+`spawned_concurrency::system::SystemError`; code that only imported it for
+`start_on` drops the import.
+
+**A first message: `Init::continue_with`.** A 0.8 actor whose `started()`
+only sent itself its first message (`let _ = ctx.send(Tick);`), or whose
+spawner sent it right after `start()` (`a.start(); a.send(Poll)`), can
+return it instead:
+
+```rust
+#[started]
+async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+    Init::continue_with(Tick) // handled before any mailbox entry
+}
+```
+
+That is OTP's `handle_continue`: the message runs as the first turn, before
+anything else in the mailbox, and the send can no longer fail or race a
+message from elsewhere. A manual `impl Actor` adds
+`#[allow(refining_impl_trait)]` to that `started`.
+
+**Cleanup that relied on `stopped()` after `ctx.stop()` in `started()`.**
+The compiler does not flag this one (see the behaviour changes below).
+Search every `started()` for `ctx.stop()`: if `stopped()` releases
+something `started()` already acquired (a registration elsewhere, metrics,
+a peer slot), move that release into a method, call it from `started()`
+before returning `Init::stop(reason)`, and keep calling it from `stopped()`.
 
 **Return types.** The waiting verbs and `ready()` return `Result<T,
 StartError>` (`T` is `ActorRef<A>`, `(ActorRef<A>, MonitorRef)` for
@@ -190,6 +247,30 @@ Behaviour changes to check at call sites:
 - The new `console` feature is in `default`. A crate that sets
   `default-features = false` and wants `introspection::processes()` /
   `snapshot()` adds `features = ["console"]`.
+
+#### Depending on an unreleased spawned
+
+To port before a release is on crates.io, pin every spawned crate you use to
+the same git commit, in one place (`[workspace.dependencies]` in a
+workspace):
+
+```toml
+spawned-concurrency = { git = "https://github.com/lambdaclass/spawned", rev = "<commit>" }
+spawned-rt = { git = "https://github.com/lambdaclass/spawned", rev = "<commit>" }
+spawned-test = { git = "https://github.com/lambdaclass/spawned", rev = "<commit>" }
+```
+
+Use a full `rev`, not a branch, so the lock cannot move under you, and run
+`cargo update -p spawned-concurrency -p spawned-rt -p spawned-test` (add
+`@<version>` to each if the lock holds two copies) in every workspace that
+locks them, including standalone ones that depend on your crates by path.
+Every spawned crate must come from the same source: a crates.io
+`spawned-concurrency` next to a git `spawned-rt` is two runtimes. Check with
+`cargo tree -i spawned-concurrency --workspace` that only one copy remains,
+dependencies included (a dependency with its own spawned brings a second
+runtime). spawned's client-compat CI accepts a client pinned this way; it
+patches the git source like the crates.io one. After the release, replace
+the pins with `version = "0.9.0"` and re-lock.
 
 ## 0.8.0
 
