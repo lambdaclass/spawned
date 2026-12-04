@@ -2203,7 +2203,7 @@ cargo test --locked -p spawned-concurrency --no-default-features --test payload_
 `.github/workflows/client-compat.yml` builds and tests the two production
 clients, [ethrex](https://github.com/lambdaclass/ethrex) and
 [ethlambda](https://github.com/lambdaclass/ethlambda), against the spawned
-commit under test. CI defaults to each client's `spawned-v0.9` port branch for this breaking release (pinned to a spawned git rev until 0.9.0 is published); one GitHub-hosted job per client checks it out next to spawned.
+commit under test. CI defaults to ethrex's `spawned-v0.9-full` and ethlambda's `spawned-v0.9` port branches for this breaking release (pinned to a spawned git rev until 0.9.0 is published; ethrex's `spawned-v0.9` is the smaller port of its `main`); one GitHub-hosted job per client checks it out next to spawned.
 
 `.github/scripts/client-compat-patch.sh` points the client at the local
 checkout without editing its manifests. It reads where the client's
@@ -2239,7 +2239,7 @@ rerun it). To run it by hand, or against another client branch:
 
 ```sh
 gh workflow run client-compat.yml --ref <branch> \
-  -f ethrex_ref=spawned-v0.9 -f ethlambda_ref=spawned-v0.9
+  -f ethrex_ref=spawned-v0.9-full -f ethlambda_ref=spawned-v0.9
 # Same gates against the spawned the client pins, without the patch:
 gh workflow run client-compat.yml --ref <branch> -f baseline=true
 ```
