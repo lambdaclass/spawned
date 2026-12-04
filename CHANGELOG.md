@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Test fix: `supervision_trace::trace_unpublished_generation_killed_or_stuck`
+  waited for `generation == 2` before shutting the supervisor down, but the
+  counter is bumped when the attempt is reserved, before construction; under
+  the simulator with `lifecycle-trace`, seed 2 shut down before the
+  replacement's first poll, so startup was cancelled cleanly and
+  `CleanupStuck` never came. The replacement now signals from inside
+  `started()` and the test waits for that (as `collateral_kill.rs` does).
+  CI's `sim` job also runs the simulated trace suites built with
+  `lifecycle-trace,failpoints`.
+
 - **Behaviour change:** scope ownership of linked children (unified start
   S8, design 4.1). A `start_link` child admitted to a group of its managed
   parent's system is owned by the parent's scope, transitively. At the

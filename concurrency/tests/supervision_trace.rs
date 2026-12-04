@@ -698,9 +698,14 @@ const STARTUP: Duration = Duration::from_secs(2);
 /// the only way the attempt can end (no wall-clock race with a sleep).
 struct HeldInit {
     release: Option<tokio::sync::oneshot::Receiver<()>>,
+    /// Signalled from inside `started()`, just before it waits on `release`.
+    entered: Option<tokio::sync::oneshot::Sender<()>>,
 }
 impl Actor for HeldInit {
     async fn started(&mut self, _: &Context<Self>) {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
         if let Some(release) = self.release.take() {
             let _ = release.await;
         }
@@ -741,7 +746,12 @@ async fn trace_first_start_timeout_fails_start() {
         .add(
             ChildSpec::new("slow-init", &group, move |_| {
                 let release = held.lock().unwrap().take();
-                async move { Ok::<_, String>(HeldInit { release }) }
+                async move {
+                    Ok::<_, String>(HeldInit {
+                        release,
+                        entered: None,
+                    })
+                }
             })
             .restart(modes[0])
             .startup_timeout(STARTUP),
@@ -781,7 +791,12 @@ async fn trace_startup_timeout_retries() {
                 } else {
                     None
                 };
-                async move { Ok::<_, String>(HeldInit { release }) }
+                async move {
+                    Ok::<_, String>(HeldInit {
+                        release,
+                        entered: None,
+                    })
+                }
             })
             .restart(modes[0])
             .startup_timeout(STARTUP),
@@ -830,16 +845,18 @@ async fn trace_unpublished_generation_killed_or_stuck() {
         let group = system.async_group("trace-unpublished", 1).unwrap();
         let modes = [RestartMode::Transient];
         let (release, held) = held();
+        let (entered, entered_rx) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(Mutex::new(Some(entered)));
         let mut tree = system.supervisor(config(3)).unwrap();
         let child = tree
             .add(
                 ChildSpec::new("slow-init", &group, move |ctx| {
-                    let release = if ctx.generation() == 2 {
-                        held.lock().unwrap().take()
+                    let (release, entered) = if ctx.generation() == 2 {
+                        (held.lock().unwrap().take(), entered.lock().unwrap().take())
                     } else {
-                        None
+                        (None, None)
                     };
-                    async move { Ok::<_, String>(HeldInit { release }) }
+                    async move { Ok::<_, String>(HeldInit { release, entered }) }
                 })
                 .restart(modes[0])
                 .startup_timeout(STARTUP)
@@ -851,13 +868,14 @@ async fn trace_unpublished_generation_killed_or_stuck() {
         child.current().unwrap().child_handle().kill();
         let mut release = Some(release);
         if stuck {
-            spawned_rt::tasks::timeout(LIMIT, async {
-                while child.snapshot().generation < 2 {
-                    spawned_rt::tasks::sleep(Duration::from_millis(1)).await;
-                }
-            })
-            .await
-            .unwrap();
+            // The generation counter is bumped when the attempt is reserved,
+            // before construction: wait until the replacement is inside
+            // started(), or a shutdown before its first poll cancels the
+            // startup cleanly (StartupFailed, CleanupDone; no CleanupStuck).
+            spawned_rt::tasks::timeout(LIMIT, entered_rx)
+                .await
+                .expect("the replacement never reached started()")
+                .unwrap();
             let (_, ()) = tokio::join!(supervisor.shutdown(LIMIT), async {
                 recorded(trace_id, "CleanupStuck").await;
                 let _ = release.take().unwrap().send(());
