@@ -1182,6 +1182,22 @@ in seconds after fuzzing began). Every crash of the three smallest sets
 | Continuation first (L10) | the continuation is queued behind the mailbox | "a turn ran before the continuation" | 1 s |
 | S8 generation end | an owned child holds no lease on its owner's scope | V9 "left a live generation", V3 "replacement constructed while an earlier generation was alive" (the owned child counts under its generation's slot) | 3 s |
 
+The review round of #338 changed these oracles; each change was checked the
+same way (180 s, 8 jobs, from the seeds):
+
+| Oracle change | Planted bug | Fired | First crash |
+|---|---|---|---|
+| X8: an abandoned monitor's `Down` stays owed until the publication | an abandoned, ready `start_monitor`'s `Down` is dropped | "an abandoned start_monitor's parent got no Down" (34 of 34) | 22 s |
+| X8: the first fence after an applied `InitExited` is conclusive | a non-`Normal` `InitExited` to a waiting non-trapping parent is dropped | "a non-Normal InitExited spared its waiting non-trapping parent" (37), X3 (10) | 24 s |
+| X8: the exit reason when the link is the only cause | an applied `InitExited` reaches the parent as another reason | X3 "published another reason than its peer", from X8's applied check (67 of 67) | 13 s |
+| S2/V9: watcher units kept, `stopped()`-less stops seen | system shutdown stops targets in admission order | S2 (13 of 13) | 37 s |
+| X8: `trap_exit` tracked through the answer | a trapping waiting parent's notice is delivered, not diverted | "an Exit for a start_link whose waiter consumed the failure" (11 of 11) | 46 s |
+| L8: readiness at the answer | the waiter answers `Started` before the commitment | "Started without started() returning ready" (3876 of 3876) | 0 s |
+| L8: `ready()` predictions for every ref | `ready()` (not the waiter) reports another reason than the published one | "ready() reported another reason than the published one" (1831 of 1831) | 0 s |
+| X8 with abandonment after a diverted notice (generator) | abandoning a wait drops a diverted `Down` | "an abandoned start_monitor's parent got no Down" (92 of 92) | 3 s |
+| V7: an ignore never fails a tree's start | a factory `ChildStart::Ignore` fails the attempt | V7 "a tree's start failed on a child's ignore" (358), V1 (7) | 2 s |
+| V2: a cohort round restarts an ignored Permanent child | a round retires a parked ignored child instead of starting it | V2 "a cohort round skipped an ignored Permanent child" (1 of 1); also `fuzz/tests/ignored_child_restarted_with_cohort.rs`, which fails under it | 138 s |
+
 #### Release fuzz campaign
 
 Sixty seconds per pull request is a smoke test, not a search: the V1/V2
