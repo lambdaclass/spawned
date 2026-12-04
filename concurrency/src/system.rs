@@ -1229,7 +1229,7 @@ impl Scope {
             };
             rt::sleep(timeout).await;
             if let Some(scope) = scope.upgrade() {
-                scope.kill_members();
+                crate::lifecycle_trace::start_scope_deadline(&scope.cause, || scope.kill_members());
             }
         }));
     }

@@ -505,6 +505,29 @@ def start_trace_controls(traces, tlc):
     require_rejected(by_name["start_stuck_ignore_answers_pending"], pending_without_deadline,
                      "pending answer before the cleanup deadline", tlc)
 
+    # S8 (design 4.1): the scope's polite stop, and the scope deadline.
+    def polite_stop_before_publication(events):
+        # The child's Shutdown can only come from the scope's polite stop at
+        # the parent's publication (a ready child never exits Shutdown on
+        # its own in the model): delivered before it, it is rejected.
+        move(events, at(events, "SExit", "Shutdown"), at(events, "PDie"))
+    require_rejected(by_name["start_owned_child_shutdown_on_normal_parent_exit"],
+                     polite_stop_before_publication,
+                     "owned child's Shutdown before the parent's publication", tlc)
+
+    def deadline_before_exit(events):
+        move(events, at(events, "PScopeDeadline"), at(events, "PExitBegin"))
+    require_rejected(by_name["start_scope_deadline_kills_an_exiting_owned_child"],
+                     deadline_before_exit,
+                     "scope deadline before the parent's exit began", tlc)
+
+    def deadline_spares_exiting(events):
+        # NoScopeKill: an owned member already exiting is not killed.
+        events[at(events, "SDie", "Killed")]["x"] = "Shutdown"
+    require_rejected(by_name["start_scope_deadline_kills_an_exiting_owned_child"],
+                     deadline_spares_exiting,
+                     "scope deadline spared an exiting owned member", tlc)
+
 INTROSPECTION_CONTROLS = [
     ("MCIntrospection", "CheckThenAct", "NoChargeFinishedTurn"),
     ("MCIntrospection", "FailedCasKills", "NoChargeFinishedTurn"),

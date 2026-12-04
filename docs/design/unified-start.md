@@ -16,8 +16,8 @@ with `pending`), 6 (the init timer and stuck policy), 7 (start-time names), 8
 `ChildState::Ignored`, the cohort rule, the models and traces), 10 (`Mock::spawn`/`spawn_with`, `on_started`, `start_delay`, `drop_flag`,
 `TestSystem::spawn`/`start`/`spawn_mock`/`options`), 12 (migration), 4.1 (S8, scope ownership: tasks mode; see the deviations
 below), 16.2 (trace validation:
-`TraceStart.tla`, all 28 event kinds, 16 recorded scenarios, 15
-recorded-trace controls).
+`TraceStart.tla`, all 29 event kinds, 23 recorded scenarios, 24
+recorded-trace controls; S8's polite stop and scope deadline included).
 
 **Not yet implemented** (follow-up PRs):
 

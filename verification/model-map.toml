@@ -222,7 +222,7 @@ code = [
     "concurrency/src/system/group.rs",
     "concurrency/src/lifecycle_trace.rs",
 ]
-coverage_floor = 28   # of 28 trace-spec arms (trace_coverage.py STATIC)
+coverage_floor = 29   # of 29 trace-spec arms (trace_coverage.py STATIC)
 
 [models.Introspection]
 # Introspection v1 (0.9). Trace-validated for what is implemented: every

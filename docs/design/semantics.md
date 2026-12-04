@@ -881,7 +881,9 @@ parent's generation, and its group slot, end only once every member's has.
 Checked by: `Start!OwnedOnlyWhileOwnerOpen`, `Start!OwnerRefusalOnlyOnShutdown`,
 `Start!GenDoneMeansOwnedDone`, `Start!DeadlineKillsAllOwned`,
 `Start!ParentSlotHeld`, liveness `Start!OwnedScopeFinishes` (TLC,
-`MCStartScope`); simulator races [`start_races`][start_races]`::{an_owned_child_in_started_gets_shutdown_after_init, a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline}`; [`start_scope`][start_scope]`::{normal_parent_exit_shuts_owned_children_down, abnormal_parent_reason_is_not_replaced, unowned_children_survive_a_normal_parent_exit, ownership_is_transitive, generation_waits_for_owned_members, scope_deadline_kills_a_lingering_member}`.
+`MCStartScope`); start traces `owned_child_shutdown_on_normal_parent_exit`
+and `scope_deadline_kills_an_exiting_owned_child` with three
+recorded-trace controls; simulator races [`start_races`][start_races]`::{an_owned_child_in_started_gets_shutdown_after_init, a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline}`; [`start_scope`][start_scope]`::{normal_parent_exit_shuts_owned_children_down, abnormal_parent_reason_is_not_replaced, unowned_children_survive_a_normal_parent_exit, ownership_is_transitive, generation_waits_for_owned_members, scope_deadline_kills_a_lingering_member}`.
 
 **S9. Start-time names (v0.9).** `StartOptions::name(Name<A>)` registers the
 name in the start's commit (a clash is `AlreadyStarted` with the holder's

@@ -42,18 +42,22 @@
 (*   SWorkDone, SReleaseSlot  the scope's completion: owned work joined,  *)
 (*                then the slot released under the group lock              *)
 (*   PExitBegin, PDie, PPublish  the parent's exit begin (not one begun  *)
-(*                by a child's notice), D and publication                  *)
+(*                by a child's notice), D and publication (with S8, the   *)
+(*                scope's polite Shutdown to its owned members)            *)
+(*   PScopeDeadline  S8: the parent's scope deadline kills its owned      *)
+(*                members, one step (ScopeDeadline); their kills inside   *)
+(*                it are not SKill events                                  *)
 (*   PNotice      a child's notice enqueued to or applied on P (Deliver)  *)
 (*                                                                         *)
 (* Mapping notes:                                                          *)
 (*  - ReleaseName of an unnamed child changes nothing observable and has  *)
-(*    no event: it is taken silently. So is WorkDoneP.                     *)
+(*    no event: it is taken silently. So are WorkDoneP and GenDone.        *)
 (*  - The code decides a notice's disposition at publication whether or   *)
 (*    not P is alive; the model only for a live P. SPublish's "divert" is *)
 (*    checked against the model where P's mailbox admits.                  *)
-(*  - Not in the mapping: scope ownership (S8: OwnerClose, the scope      *)
-(*    deadline, GenDone; ScopeEnabled = FALSE), group closure, and a      *)
-(*    second group G2.                                                     *)
+(*  - Not in the mapping: an ancestor's closure of the owner gate (S8    *)
+(*    OwnerClose: a recorded parent is a standalone actor), group closure, *)
+(*    and a second group G2.                                               *)
 (*                                                                         *)
 (* The trace is accepted iff some behavior consumes the whole log         *)
 (* (TraceIncomplete violated). verification/tla/trace_check.py (schema    *)
@@ -191,13 +195,16 @@ Step(e) ==
       [] e.a = "PExitBegin"    -> PExitAs(e)
       [] e.a = "PDie"          -> PDie
       [] e.a = "PPublish"      -> PPublish
+      [] e.a = "PScopeDeadline" -> ScopeDeadline
       [] e.a = "PNotice"       -> NoticeAs(e)
       [] OTHER                 -> FALSE
 
-\* Unlogged steps: an unnamed child's name release, P's owned work.
+\* Unlogged steps: an unnamed child's name release, P's owned work, the
+\* end of P's generation (S8).
 Silent ==
     \/ \E c \in Kids : ~wname[c] /\ ReleaseName(c)
     \/ WorkDoneP
+    \/ GenDone
 
 TraceNext ==
     /\ i < Len(Trace)
@@ -217,7 +224,8 @@ Safety ==
     /\ FailureEndsNonTrappingParent /\ NormalFailureSparesParent /\ TimeoutContained
     /\ AdmittedOnlyOpen /\ OwnedOnlyWhileOwnerOpen /\ CapacityRespected /\ ParentSlotHeld
     /\ SlotHeldUntilReleased /\ NoticeOnce /\ NoLostNotice /\ AbandonedNoticeDelivered
-    /\ ContinueFirst /\ OwnerRefusalOnlyOnShutdown
+    /\ ContinueFirst /\ OwnerRefusalOnlyOnShutdown /\ GenDoneMeansOwnedDone
+    /\ DeadlineKillsAllOwned
 
 \* Violated exactly when the whole log has been matched and nothing the
 \* model owes a live P is still undelivered: TLC reporting this invariant
