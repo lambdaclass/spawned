@@ -1,6 +1,8 @@
 # Build and test the two production clients against this spawned checkout.
 #
-# ethrex and ethlambda keep a `spawned-v0.8` port branch for this release. This
+# ethrex and ethlambda keep a `spawned-v0.9` port branch for this release (the
+# unified start API). Until 0.9.0 is on crates.io those branches pin spawned by
+# git rev; once it is published they move to the crates.io release. This
 # workflow checks that branch out, points it at the spawned commit under test
 # with a generated `[patch]` section (the client's manifests are not edited;
 # see .github/scripts/client-compat-patch.sh) and runs the client's
@@ -22,11 +24,11 @@ on:
       ethrex_ref:
         description: "ethrex branch, tag or SHA"
         required: false
-        default: "spawned-v0.8"
+        default: "spawned-v0.9"
       ethlambda_ref:
         description: "ethlambda branch, tag or SHA"
         required: false
-        default: "spawned-v0.8"
+        default: "spawned-v0.9"
       baseline:
         description: "Skip the patch: run the gates against the spawned the client pins, to tell a client failure from a spawned regression"
         type: boolean
@@ -66,10 +68,10 @@ jobs:
         include:
           - client: ethrex
             repo: lambdaclass/ethrex
-            ref: ${{ inputs.ethrex_ref || 'spawned-v0.8' }}
+            ref: ${{ inputs.ethrex_ref || 'spawned-v0.9' }}
           - client: ethlambda
             repo: lambdaclass/ethlambda
-            ref: ${{ inputs.ethlambda_ref || 'spawned-v0.8' }}
+            ref: ${{ inputs.ethlambda_ref || 'spawned-v0.9' }}
     steps:
       # A cold ethrex run grows the disk by about 16 GB. ubuntu-24.04 runners
       # currently report ~86 GB free, so the slow cleanup only runs when a
