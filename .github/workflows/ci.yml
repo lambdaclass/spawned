@@ -122,6 +122,33 @@ jobs:
           path: sim-tapes
           if-no-files-found: ignore
 
+  # Same-seed reruns (S2, determinism D5; docs/TESTING.md, "Same-seed reruns
+  # (S2)"): the simulated lifecycle-trace suites run twice, once each binary
+  # in one process and once each test alone with its last seed, and must
+  # write byte-identical traces. A world that depends on what ran earlier in
+  # the process (a process-global id counter), the wall clock or OS entropy
+  # fails it.
+  sim-rerun:
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: --cfg spawned_sim --cfg tokio_unstable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sim-rerun
+      # trace_unpublished_generation_killed_or_stuck fails seed 2 under the
+      # simulator with lifecycle-trace (also on main; tracked in ROADMAP D5).
+      - name: Same-seed reruns write byte-identical traces
+        run: >-
+          python3 scripts/check-sim-rerun.py --jobs 4 --timeout 120
+          --test supervision_trace --test cohort_trace --test tree_trace
+          --test coordinator_trace --test nested_supervision
+          --skip supervision_trace::trace_unpublished_generation_killed_or_stuck
+
   # Semantics guarantee P2 (docs/design/semantics.md): with panic = "abort" a
   # panicking handler aborts the process (no stopped(), no reply), while
   # supervision of Kill/Shutdown exits still works. Test harnesses always

@@ -428,7 +428,15 @@ mod imp {
     impl TraceId {
         pub(crate) fn next() -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(1);
-            Self(NEXT.fetch_add(1, Ordering::Relaxed))
+            let id = spawned_rt::ids::next(&NEXT);
+            // Under the simulator each world numbers from 1 (D5): a trace an
+            // earlier world left untaken must not run into this one.
+            #[cfg(spawned_sim)]
+            {
+                drop(lock(&TRACES).remove(&id));
+                drop(lock(&META).remove(&id));
+            }
+            Self(id)
         }
     }
 
@@ -455,7 +463,7 @@ mod imp {
     /// A job number for [`super::JobEvent::job`].
     pub(crate) fn next_job() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        NEXT.fetch_add(1, Ordering::Relaxed)
+        spawned_rt::ids::next(&NEXT)
     }
 
     /// Record a job action of owner instance `owner` (inside the section).
@@ -666,7 +674,7 @@ mod imp {
     pub(crate) fn disposal_id() -> u64 {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         if disposal_on() {
-            NEXT.fetch_add(1, Ordering::Relaxed)
+            spawned_rt::ids::next(&NEXT)
         } else {
             0
         }

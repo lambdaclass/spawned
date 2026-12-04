@@ -1,6 +1,6 @@
 use crate::error::ExitReason;
 use crate::link::{LinkTable, Origin, SignalTarget};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
@@ -25,7 +25,7 @@ impl ActorId {
         self.0
     }
     pub(crate) fn next() -> Self {
-        Self(NEXT_ACTOR_ID.fetch_add(1, Ordering::Relaxed))
+        Self(spawned_rt::ids::next(&NEXT_ACTOR_ID))
     }
     #[cfg(all(test, any(feature = "console", feature = "introspection")))]
     pub(crate) fn from_raw_for_test(raw: u64) -> Self {

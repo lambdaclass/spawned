@@ -1,6 +1,6 @@
 use crate::error::ExitReason;
 use crate::message::Message;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 // ---------------------------------------------------------------------------
 // MonitorRef
@@ -21,7 +21,7 @@ pub struct MonitorRef(u64);
 
 impl MonitorRef {
     pub(crate) fn next() -> Self {
-        Self(NEXT_MONITOR_ID.fetch_add(1, Ordering::Relaxed))
+        Self(spawned_rt::ids::next(&NEXT_MONITOR_ID))
     }
     #[allow(dead_code)] // used by lifecycle tracing only
     pub(crate) fn raw(self) -> u64 {

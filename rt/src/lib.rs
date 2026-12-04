@@ -13,6 +13,8 @@
 //!   `mpsc`, `oneshot`, `sleep`
 #![forbid(unsafe_code)]
 
+#[doc(hidden)]
+pub mod ids;
 pub mod sync;
 #[cfg(feature = "async")]
 pub mod tasks;

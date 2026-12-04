@@ -53,6 +53,20 @@
   `started()` and the test waits for that (as `collateral_kill.rs` does).
   CI's `sim` job also runs the simulated trace suites built with
   `lifecycle-trace,failpoints`.
+- Simulator determinism D5: same-seed reruns now write byte-identical
+  lifecycle traces. Under `--cfg spawned_sim` a world that is the only one
+  alive in the process draws actor, monitor, link-edge, registration,
+  admission, system, reply-registry and trace ids (supervisor traces, job,
+  disposal and disposal-worker numbers) from its own counters, starting at
+  1, instead of process-global ones; concurrent worlds (libtest's parallel
+  threads) and threads without a world keep process-global ids, offset by
+  `sim::SHARED_IDS` so they never collide with a world's. `FailScenario::setup()`
+  without `SPAWNED_FAILPOINTS_SEED` seeds from the world's entropy stream,
+  not the wall clock. New CI check `scripts/check-sim-rerun.py` (S2) runs
+  the trace suites twice with the same seeds and compares the trace bytes;
+  `scripts/run-sim-tests.py` gains `--features` and `--trace-dir`.
+  `PendingReplies::drain` already drains in insertion order (0.8, #261).
+  Production builds are unchanged (the id seam is the same `fetch_add`).
 
 - **Behaviour change:** scope ownership of linked children (unified start
   S8, design 4.1). A `start_link` child admitted to a group of its managed
