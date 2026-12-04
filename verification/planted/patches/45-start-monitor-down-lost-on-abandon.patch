@@ -1,0 +1,13 @@
+diff --git a/concurrency/src/start.rs b/concurrency/src/start.rs
+index 4049189b..ab6d0ed7 100644
+--- a/concurrency/src/start.rs
++++ b/concurrency/src/start.rs
+@@ -912,7 +912,7 @@ impl StartupCell {
+             link.deliver();
+         }
+         if let Some(down) = down {
+-            down(true);
++            down(false);
+         }
+     }
+ 

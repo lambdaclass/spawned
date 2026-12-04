@@ -1,0 +1,12 @@
+diff --git a/concurrency/src/link.rs b/concurrency/src/link.rs
+index 622f7a62..337270c5 100644
+--- a/concurrency/src/link.rs
++++ b/concurrency/src/link.rs
+@@ -411,7 +411,6 @@ impl ExitRequest {
+                 self.reason = Some(reason);
+             }
+         } else {
+-            self.frozen = true;
+             self.skip_hook = true;
+             self.hook_begun = true;
+         }

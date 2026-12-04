@@ -1,0 +1,15 @@
+diff --git a/concurrency/src/start.rs b/concurrency/src/start.rs
+index 4049189b..e533b39a 100644
+--- a/concurrency/src/start.rs
++++ b/concurrency/src/start.rs
+@@ -1027,7 +1027,9 @@ fn dispose(
+     match waiter {
+         Waiter::Waiting => match kind {
+             EdgeKind::Monitor => Disposition::Divert,
+-            EdgeKind::Link if trapping || commit == Commit::TimedOut => Disposition::Divert,
++            EdgeKind::Link if trapping => Disposition::Divert,
++            // InitTimeout consumes it anyway.
++            EdgeKind::Link if commit == Commit::TimedOut => Disposition::Drop,
+             // A non-trapping parent: applied if non-Normal (OTP: the link
+             // kills the caller); a Normal one is ignored, so it is dropped
+             // here (the model's legitimate drop) rather than delivered.

@@ -1,0 +1,41 @@
+diff --git a/concurrency/src/tasks/actor/lifecycle.rs b/concurrency/src/tasks/actor/lifecycle.rs
+index d79b5283..25a14550 100644
+--- a/concurrency/src/tasks/actor/lifecycle.rs
++++ b/concurrency/src/tasks/actor/lifecycle.rs
+@@ -357,7 +357,8 @@ impl<A: Actor> ActorRef<A> {
+                         _ => return Err(StartError::ParentExited),
+                     }
+                 }
+-                _ => committed.name = register()?,
++                // A plain start's name is registered when the child first runs.
++                _ => {}
+             }
+             Ok(committed)
+         };
+@@ -455,6 +456,13 @@ impl<A: Actor> ActorRef<A> {
+             discharge_startup::<A>,
+         );
+         let job_owner = actor_ref.shared.clone();
++        let late_name = match &verb {
++            start::Verb::Link(_) | start::Verb::Monitor(_) => None,
++            _ => options
++                .name
++                .as_ref()
++                .map(|name| (name.key().to_owned(), actor_ref.clone(), child_handle.clone())),
++        };
+         let cleaned_tx = cleaned_tx;
+         // Destruction-safe: if the runtime drops this future before it
+         // completes, `ActorStartup` (never polled) or `ExitOnDrop` (polled)
+@@ -462,6 +470,12 @@ impl<A: Actor> ActorRef<A> {
+         // instance that can never answer.
+         let inner_future = async move {
+             let ((actor, ctx, rx, cancellation_token), mut cleanup) = startup.into_parts();
++            if let Some((key, actor_ref, handle)) = late_name {
++                let name = crate::registry::register_start(&key, id, actor_ref, handle, c, || {
++                    Ok::<(), ()>(())
++                });
++                cleanup = cleanup.with_name(name.ok().and_then(Result::ok));
++            }
+             run_actor(actor, ctx, rx, cancellation_token, &mut cleanup).await;
+             let reason = cleanup.die();
+             if let Some(scope) = &managed {

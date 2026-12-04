@@ -41,3 +41,15 @@ id	name	file	bug
 40	sup-unpublished-stop-skips-kill	supervision/run.rs	A generation stopped before publication is never killed: its cleanup is stuck after one shutdown_timeout (V3)
 41	sup-ignore-restarted	supervision/run.rs	OneForOne restarts an ignored child: its controller does not park, so an `ignore` is retried until the budget is exhausted
 42	sup-ignore-skipped-in-round	supervision/child.rs	A OneForAll/RestForOne round skips an ignored child as if retired, so it stays stopped instead of starting again with the cohort
+43	start-link-ignores-parent-group	tasks/actor/lifecycle.rs	start_link/start_monitor without an explicit placement use the async default instead of inheriting the parent's group
+44	start-link-after-dispatch	tasks/actor/start.rs	start_link links the child to its parent after dispatch instead of in the start's commit (a child dying in started() orphans the edge)
+45	start-monitor-down-lost-on-abandon	start.rs	An abandoned start_monitor drops the Down its parent is owed instead of delivering it
+46	start-name-registered-at-first-poll	tasks/actor/lifecycle.rs	A named start registers its name when the child first runs, not at its commit (two holders of one name)
+47	start-continuation-queued	tasks/actor/lifecycle.rs	Init::continue_with is queued at the tail of the mailbox instead of running as the first turn
+48	start-scope-deadline-after-owner-done	system.rs	A scope's cleanup deadline starts when the owner is published, not when its scope is cancelled (a parent stuck before D delays the member kill)
+49	start-mark-not-cleared-at-ready	start.rs	A ready commit keeps the start edge marked while the waiter has not polled, so a post-ready death notice is diverted instead of delivered
+50	start-timedout-notice-dropped	start.rs	A timed-out start drops the link notice owed to a waiting non-trapping parent instead of diverting it
+51	start-name-check-then-insert	registry.rs	A named start checks its name under the read lock and inserts it under a separate write lock (two starts commit one name)
+52	start-name-released-at-death	actor_cleanup.rs	A start's name is released at its death point D, before its state is dropped (a retry overlaps the old state)
+53	start-reason-frozen-at-resolution	link.rs	A non-ready startup decision does not freeze the reason: a kill or signal before D replaces the answered reason
+54	start-parent-notices-at-d	actor_cleanup.rs	A parent's link notices are delivered at its death point D, before its state is dropped and its slot released

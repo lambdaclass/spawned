@@ -1,0 +1,50 @@
+diff --git a/concurrency/src/tasks/actor/lifecycle.rs b/concurrency/src/tasks/actor/lifecycle.rs
+index d79b5283..cff290ae 100644
+--- a/concurrency/src/tasks/actor/lifecycle.rs
++++ b/concurrency/src/tasks/actor/lifecycle.rs
+@@ -286,12 +286,8 @@ impl<A: Actor> ActorRef<A> {
+                 start::Verb::Link(p) => {
+                     let mut inner = Ok(None);
+                     let mut adopted = None;
+-                    let installed = link::install_start_edge(
+-                        &p.signal,
+-                        &p.links,
+-                        &actor_ref.shared.signal,
+-                        &links,
+-                        || {
++                    // The link itself is made by `start_link` once dispatched.
++                    let installed = (|| {
+                             let request = link::lock_request(&p.request);
+                             if request.reason().is_some() || request.is_dead() {
+                                 trace::commit_point(Some("parentexited"));
+@@ -306,8 +302,7 @@ impl<A: Actor> ActorRef<A> {
+                                 adopted = owner.map(|o| o.adopt_member(child_handle.clone()));
+                             }
+                             inner.is_ok()
+-                        },
+-                    );
++                    })();
+                     match (installed, inner) {
+                         (_, Err(error)) => return Err(error),
+                         (false, Ok(_)) => return Err(StartError::ParentExited),
+diff --git a/concurrency/src/tasks/actor/start.rs b/concurrency/src/tasks/actor/start.rs
+index 7285e8c5..29909542 100644
+--- a/concurrency/src/tasks/actor/start.rs
++++ b/concurrency/src/tasks/actor/start.rs
+@@ -483,10 +483,12 @@ impl<A: Actor> Starter<A> {
+     /// Start linked to `parent`'s actor and wait for `started()`.
+     pub fn start_link<P: Actor>(self, parent: &Context<P>) -> Starting<A, ActorRef<A>> {
+         let verb = Verb::Link(parent.parent_parts());
+-        Starting::new(
+-            ActorRef::launch(self.actor, self.options, verb, None),
+-            |a, _| a,
+-        )
++        let launched = ActorRef::launch(self.actor, self.options, verb, None);
++        if let Ok((actor, _)) = &launched {
++            let (parent, child) = (parent.clone(), actor.child_handle());
++            drop(rt::spawn(async move { parent.link(&child) }));
++        }
++        Starting::new(launched, |a, _| a)
+     }
+     /// Start monitored by `parent`'s actor and wait for `started()`.
+     ///

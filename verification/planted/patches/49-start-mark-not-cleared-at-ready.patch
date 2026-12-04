@@ -1,0 +1,15 @@
+diff --git a/concurrency/src/start.rs b/concurrency/src/start.rs
+index 4049189b..1160975e 100644
+--- a/concurrency/src/start.rs
++++ b/concurrency/src/start.rs
+@@ -1021,7 +1021,9 @@ fn dispose(
+     trapping: bool,
+     reason: &ExitReason,
+ ) -> Disposition {
+-    if commit == Commit::Ready || matches!(waiter, Waiter::None | Waiter::Abandoned) {
++    if (commit == Commit::Ready && waiter != Waiter::Waiting)
++        || matches!(waiter, Waiter::None | Waiter::Abandoned)
++    {
+         return Disposition::Deliver;
+     }
+     match waiter {

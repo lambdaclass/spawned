@@ -1,0 +1,13 @@
+diff --git a/concurrency/src/tasks/actor/lifecycle.rs b/concurrency/src/tasks/actor/lifecycle.rs
+index d79b5283..ef63e010 100644
+--- a/concurrency/src/tasks/actor/lifecycle.rs
++++ b/concurrency/src/tasks/actor/lifecycle.rs
+@@ -102,7 +102,7 @@ impl<A: Actor> ActorRef<A> {
+         let explicit = options.placement.clone();
+         let placement = match (&explicit, parent) {
+             (Some(placement), _) => placement.clone(),
+-            (None, Some(p)) => p.placement.clone(),
++            (None, Some(_)) => start::Placement::Backend(Backend::Async),
+             (None, None) => start::Placement::Backend(Backend::Async),
+         };
+         trace::start_emit(c, || {

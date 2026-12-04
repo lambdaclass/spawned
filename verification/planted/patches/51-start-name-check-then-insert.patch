@@ -1,0 +1,59 @@
+diff --git a/concurrency/src/registry.rs b/concurrency/src/registry.rs
+index 04c6c8a1..64249ed4 100644
+--- a/concurrency/src/registry.rs
++++ b/concurrency/src/registry.rs
+@@ -159,32 +159,34 @@ pub(crate) fn register_start<T: Clone + Send + Sync + 'static, E>(
+     trace: u64,
+     admit: impl FnOnce() -> Result<(), E>,
+ ) -> Result<Result<RegistrationGuard, Option<crate::ChildHandle>>, E> {
+-    use std::collections::hash_map::Entry as MapEntry;
+-    let mut store = global_store().write().unwrap_or_else(|p| p.into_inner());
+-    // The registry is a start's innermost lock: its commit is decided (and
+-    // recorded) here, ordered with `SReleaseName` and `SLookup`.
+-    match store.entry(name.to_string()) {
+-        MapEntry::Occupied(e) => {
++    // Checked under the read lock, so concurrent lookups are not blocked.
++    {
++        let store = global_store().read().unwrap_or_else(|p| p.into_inner());
++        if let Some(entry) = store.get(name) {
+             crate::lifecycle_trace::commit_point(Some("already"));
+-            Ok(Err(e.get().handle.clone()))
++            return Ok(Err(entry.handle.clone()));
+         }
+-        MapEntry::Vacant(slot) => {
+-            admit()?;
+-            crate::lifecycle_trace::commit_point(None);
+-            let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
+-            slot.insert(Entry {
++    }
++    admit()?;
++    crate::lifecycle_trace::commit_point(None);
++    let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
++    global_store()
++        .write()
++        .unwrap_or_else(|p| p.into_inner())
++        .insert(
++            name.to_string(),
++            Entry {
+                 value: std::sync::Arc::new(value),
+                 owner: Some(owner),
+                 handle: Some(handle),
+                 _alive: Default::default(),
+-            });
+-            Ok(Ok(RegistrationGuard {
+-                name: name.into(),
+-                owner,
+-                trace,
+-            }))
+-        }
+-    }
++            },
++        );
++    Ok(Ok(RegistrationGuard {
++        name: name.into(),
++        owner,
++        trace,
++    }))
+ }
+ 
+ /// `whereis` for a start's typed name, recorded in the start trace.
