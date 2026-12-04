@@ -1367,6 +1367,16 @@ mod tests {
                 );
                 assert_eq!(row, crate::start::Row::Error);
                 assert_eq!(r.runtime_drop(), ExitReason::Normal);
+                // Unified start 2.3 (round 3; planted bug 53): the decision
+                // and D are one step, so a kill or a signal after a non-ready
+                // decision changes nothing and the answer's reason is final.
+                let mut r = ExitRequest::default();
+                r.begin_starting();
+                let row = r.resolve_start(false, false, &crate::start::Returned::Ignore, true);
+                assert_eq!(row, crate::start::Row::Ignore);
+                assert!(!r.kill(), "a kill after the decision was applied");
+                assert!(!r.untrapped(ExitReason::Shutdown(None)));
+                assert_eq!(r.die(), ExitReason::Normal);
             },
         );
     }
