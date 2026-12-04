@@ -436,6 +436,20 @@ pub fn seed() -> u64 {
     SEED.load(Ordering::Relaxed)
 }
 
+#[cfg(not(spawned_sim))]
+fn unset_seed() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+}
+/// D5: the world's entropy stream (outside a world, the simulator's
+/// process-wide fallback stream), never the wall clock.
+#[cfg(spawned_sim)]
+fn unset_seed() -> u64 {
+    spawned_rt::time::entropy()
+}
+
 /// Serializes failpoint tests in one process and resets all sites on entry and
 /// exit. When dropped during a panic it prints the seed so the run can be
 /// replayed with `SPAWNED_FAILPOINTS_SEED`.
@@ -443,17 +457,14 @@ pub struct FailScenario {
     _serial: MutexGuard<'static, ()>,
 }
 impl FailScenario {
-    /// Seed from `SPAWNED_FAILPOINTS_SEED` when set, otherwise from the clock.
+    /// Seed from `SPAWNED_FAILPOINTS_SEED` when set, otherwise from the clock
+    /// (under `--cfg spawned_sim`, from the running simulation's seeded
+    /// entropy stream, so a same-seed rerun arms the same sequence).
     pub fn setup() -> Self {
         let seed = std::env::var("SPAWNED_FAILPOINTS_SEED")
             .ok()
             .and_then(|s| s.parse().ok())
-            .unwrap_or_else(|| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64
-            });
+            .unwrap_or_else(unset_seed);
         Self::with_seed(seed)
     }
     pub fn with_seed(seed: u64) -> Self {

@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{OnceLock, RwLock};
 
 mod sync {
@@ -134,7 +134,7 @@ pub fn register_owned<T: Clone + Send + Sync + 'static>(
     match store.entry(name.to_string()) {
         MapEntry::Occupied(_) => Err(RegistryError::AlreadyRegistered(name.into())),
         MapEntry::Vacant(slot) => {
-            let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
+            let owner = (owner, spawned_rt::ids::next(&NEXT_REGISTRATION));
             slot.insert(Entry {
                 value: std::sync::Arc::new(value),
                 owner: Some(owner),
@@ -176,7 +176,7 @@ pub(crate) fn register_start<T: Clone + Send + Sync + 'static, E>(
         admit,
         || {
             crate::lifecycle_trace::commit_point(None);
-            let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
+            let owner = (owner, spawned_rt::ids::next(&NEXT_REGISTRATION));
             let entry = Entry {
                 value: std::sync::Arc::new(value),
                 owner: Some(owner),

@@ -38,12 +38,12 @@ Remaining escapes that affect behaviour under simulation:
 
 | Where | What | Status |
 |---|---|---|
-| Process-global id counters | Actor, monitor and trace ids depend on what ran earlier in the process | Documented; D5 |
-| `failpoints.rs:338` | `FailScenario::setup()` without `SPAWNED_FAILPOINTS_SEED` seeds from `SystemTime` | Documented; D5 |
+| Process-global id counters | Actor, monitor and trace ids depend on what ran earlier in the process | Fixed (D5): per-world counters for a world alone in the process |
+| `failpoints.rs:338` | `FailScenario::setup()` without `SPAWNED_FAILPOINTS_SEED` seeds from `SystemTime` | Fixed (D5): the world's entropy stream |
 | `sim.rs` watchdog and turn budget | Wall-clock verdicts: can fail a run on an overloaded machine, never change a schedule | D10 |
 | `test_wait::wait_for_async` | `std::time::Instant` deadline around simulated sleeps (unit tests only) | Test helper |
 | 0.8: `tasks/jobs.rs` `RunnerPool::Thread` | Native jobs run on an owned OS thread under sim | Documented in [deferred replies](../design/deferred-replies.md) §10; D8 |
-| 0.8: `reply/pending.rs:92` | `PendingReplies::drain` walks a `HashMap`, so deferred replies are answered in per-process random order | New; D5 |
+| 0.8: `reply/pending.rs:92` | `PendingReplies::drain` walks a `HashMap`, so deferred replies are answered in per-process random order | Fixed in 0.8 (#261): insertion order |
 
 ## Clients
 
@@ -82,6 +82,11 @@ byte-identical. Lifecycle traces were identical except for global ids (and a
 proptest left unseeded); with ids masked they matched, also with eight
 parallel test threads. **No schedule nondeterminism was found.** Per-world id
 counters (D5) would make the comparison byte-exact and cheap enough for CI.
+
+D5 implemented them; the CI job `sim-rerun` (`scripts/check-sim-rerun.py`,
+[TESTING.md](../TESTING.md#same-seed-reruns-s2)) now runs the simulated trace
+suites once per binary and once per test with the same seeds and requires
+byte-identical traces.
 
 ## The key technique: interposing the clock and entropy (D1)
 

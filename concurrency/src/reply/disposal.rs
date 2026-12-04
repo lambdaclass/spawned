@@ -345,7 +345,7 @@ fn run(pool: &Arc<Pool>) {
     #[cfg(feature = "lifecycle-trace")]
     let w = {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let w = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let w = spawned_rt::ids::next(&NEXT);
         let _ = WORKER.try_with(|c| c.set((w, 0)));
         w
     };

@@ -637,12 +637,68 @@ struct Shared {
     /// built on the first poll so a replay can still choose its seed.
     tokio: Mutex<Option<Arc<::tokio::runtime::Runtime>>>,
     watch: Arc<watchdog::Watch>,
+    /// This world's id counters ([`next_id`], D5), by counter address; `None`
+    /// when another world was alive at its creation.
+    ids: Option<Mutex<BTreeMap<usize, u64>>>,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
         self.shutdown_tokio();
+        LIVE_WORLDS.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+/// Worlds alive in the process ([`next_id`]).
+static LIVE_WORLDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Where ids drawn from a process-global counter start under the simulator,
+/// so they never collide with a world's own ids ([`next_id`]).
+pub const SHARED_IDS: u64 = 1 << 32;
+
+/// The next id from `counter` (D5). A world that was the only one alive in
+/// the process when it was created draws from its own counters, which start
+/// at 1: actor, monitor, registration and trace ids then depend only on the
+/// run, not on what ran earlier in the process, so a same-seed rerun gives
+/// byte-identical traces. Elsewhere (no world on this thread, or worlds
+/// running concurrently, as under libtest's parallel test threads) the id is
+/// [`SHARED_IDS`] plus the process-global `counter`, so ids stay unique
+/// among everything alive in the process, which the process-global tables
+/// keyed by id (actor and system listings, reply-registry keys, the name
+/// registry) rely on.
+pub fn next_id(counter: &'static AtomicU64) -> u64 {
+    if let Some(shared) = world_with_ids() {
+        if let Some(ids) = &shared.ids {
+            let mut ids = lock(ids);
+            let next = ids.entry(counter as *const AtomicU64 as usize).or_insert(1);
+            let id = *next;
+            *next += 1;
+            return id;
+        }
+    }
+    SHARED_IDS + counter.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether ids drawn on this thread now come from its world's own counters
+/// ([`next_id`]).
+pub fn ids_are_per_world() -> bool {
+    world_with_ids().is_some()
+}
+
+/// The running world (else this thread's ambient one) if it has its own id
+/// counters. Never creates a world, and safe during thread teardown.
+fn world_with_ids() -> Option<Arc<Shared>> {
+    CURRENT
+        .try_with(|c| c.try_borrow().ok().and_then(|c| c.last().cloned()))
+        .ok()
+        .flatten()
+        .or_else(|| {
+            AMBIENT
+                .try_with(|a| a.try_borrow().ok().and_then(|a| a.upgrade()))
+                .ok()
+                .flatten()
+        })
+        .filter(|shared| shared.ids.is_some())
 }
 
 impl Shared {
@@ -652,7 +708,9 @@ impl Shared {
             .and_then(|v| v.parse().ok())
             .unwrap_or(DEFAULT_MAX_STEPS);
         interpose::install();
+        let alone = LIVE_WORLDS.fetch_add(1, Ordering::SeqCst) == 0;
         Arc::new(Self {
+            ids: alone.then(|| Mutex::new(BTreeMap::new())),
             owner: std::thread::current().id(),
             max_steps,
             seed,
@@ -2631,5 +2689,39 @@ mod turn_budget_tests {
             Some(Duration::from_millis(40))
         );
         assert_eq!(parse_turn_budget(Some("0")), None);
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::{ids_are_per_world, next_id, run_once, AtomicU64, SHARED_IDS};
+    use std::sync::Mutex;
+
+    /// D5: a world alone in the process numbers from 1 in every run, so two
+    /// runs draw the same ids; concurrent worlds (libtest's parallel
+    /// threads) and threads with no world draw from the shared range.
+    #[test]
+    fn a_world_alone_draws_its_own_ids() {
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        let outside = next_id(&COUNTER);
+        assert!(
+            outside >= SHARED_IDS,
+            "no world: shared range, got {outside}"
+        );
+        let seen = Mutex::new(Vec::new());
+        for _ in 0..2 {
+            let outcome = run_once(3, None, &|_| async {
+                let ids: Vec<u64> = (0..3).map(|_| next_id(&COUNTER)).collect();
+                seen.lock().unwrap().push((ids_are_per_world(), ids));
+            });
+            assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+        }
+        for (alone, ids) in seen.into_inner().unwrap() {
+            if alone {
+                assert_eq!(ids, [1, 2, 3]);
+            } else {
+                assert!(ids.iter().all(|&id| id >= SHARED_IDS), "{ids:?}");
+            }
+        }
     }
 }
