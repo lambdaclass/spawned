@@ -1159,7 +1159,7 @@ impl Scope {
     pub(crate) fn adopt_member(self: &Arc<Self>, child: ChildHandle) -> Lease {
         {
             let mut members = lock(&self.members);
-            members.retain(|m| m.exit_reason().is_none());
+            members.retain(member_pending);
             members.push(child);
         }
         lock(&self.state).leases += 1;
@@ -1172,9 +1172,12 @@ impl Scope {
     pub(crate) fn set_owner(&self, lease: Lease) {
         *lock(&self.owner) = Some(lease);
     }
-    fn live_members(&self) -> Vec<ChildHandle> {
+    /// Members whose own scope has not completed: alive, or exited with
+    /// owned members of their own still pending (ownership is transitive,
+    /// so the deadline must reach through a published intermediate).
+    fn pending_members(&self) -> Vec<ChildHandle> {
         let mut members = lock(&self.members);
-        members.retain(|m| m.exit_reason().is_none());
+        members.retain(member_pending);
         members.clone()
     }
     /// S8, at the owner's publication (`PPublish`): every live member gets
@@ -1190,7 +1193,10 @@ impl Scope {
     /// the member's scope, so a member still in `started()` finishes its
     /// init (its admission stays open).
     pub(crate) fn stop_members(&self, owner: crate::ActorId, reason: &ExitReason) {
-        for member in self.live_members() {
+        for member in self.pending_members() {
+            if member.exit_reason().is_some() {
+                continue;
+            }
             let notified = !matches!(reason, ExitReason::Normal) && member.links().contains(&owner);
             if notified || link::lock_request(&member.signal_target().request).exit_pending() {
                 continue;
@@ -1201,8 +1207,10 @@ impl Scope {
     /// S8, the scope deadline: kill every live member, exiting ones
     /// included, and their owned members in turn (ownership is transitive).
     fn kill_members(&self) {
-        for member in self.live_members() {
-            member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Kill, true);
+        for member in self.pending_members() {
+            if member.exit_reason().is_none() {
+                member.exit_from(crate::ActorId::EXTERNAL, ExitReason::Kill, true);
+            }
             if let Some(scope) = member.signal_target().meta.scope() {
                 scope.kill_members();
             }
@@ -1881,4 +1889,15 @@ mod coordinator_tests {
         )
         .await;
     }
+}
+
+/// S8: a member is pending until its own scope completes (it may have
+/// exited while members it owns still run).
+fn member_pending(member: &ChildHandle) -> bool {
+    member.exit_reason().is_none()
+        || member
+            .signal_target()
+            .meta
+            .scope()
+            .is_some_and(|scope| !*scope.done.borrow())
 }
