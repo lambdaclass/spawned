@@ -27,7 +27,7 @@ macro_rules! mock_builder {
             Self {
                 rules: Rules::default(),
                 inbox: Arc::new(Inbox::default()),
-                start: StartHooks::default(),
+                hooks: StartHooks::default(),
             }
         }
 
@@ -38,7 +38,7 @@ macro_rules! mock_builder {
             mut self,
             init: impl FnOnce(&Context<Mock>) -> Init<Mock> + Send + 'static,
         ) -> Self {
-            self.start.on_started = Some(Box::new(init));
+            self.hooks.on_started = Some(Box::new(init));
             self
         }
 
@@ -46,7 +46,7 @@ macro_rules! mock_builder {
         /// under the simulator in tasks mode): a slow initialiser, for
         /// `init_timeout` and waiting starts.
         pub fn start_delay(mut self, delay: Duration) -> Self {
-            self.start.delay = Some(delay);
+            self.hooks.delay = Some(delay);
             self
         }
 
@@ -54,7 +54,7 @@ macro_rules! mock_builder {
         /// that a failed start was answered only after the state was gone
         /// (publication order).
         pub fn drop_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
-            self.start.drop_flag = Some(flag);
+            self.hooks.drop_flag = Some(flag);
             self
         }
 

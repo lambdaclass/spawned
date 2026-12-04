@@ -54,7 +54,7 @@ use std::time::Duration;
 pub struct Mock {
     rules: Rules,
     inbox: Arc<Inbox>,
-    start: StartHooks,
+    hooks: StartHooks,
 }
 
 /// A mock's `started()` override.
@@ -70,7 +70,7 @@ struct StartHooks {
 
 impl Drop for Mock {
     fn drop(&mut self) {
-        if let Some(flag) = &self.start.drop_flag {
+        if let Some(flag) = &self.hooks.drop_flag {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
@@ -115,10 +115,10 @@ impl Mock {
 impl Actor for Mock {
     #[allow(refining_impl_trait)] // returns an `Init`
     async fn started(&mut self, ctx: &Context<Self>) -> Init<Self> {
-        if let Some(delay) = self.start.delay {
+        if let Some(delay) = self.hooks.delay {
             sleep(delay).await;
         }
-        match self.start.on_started.take() {
+        match self.hooks.on_started.take() {
             Some(init) => init(ctx),
             None => Init::ready(),
         }
