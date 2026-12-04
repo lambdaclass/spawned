@@ -1183,8 +1183,9 @@ impl Scope {
     /// reason), or it is already exiting (it keeps its own reason). So a
     /// `Normal` parent exit, which alone would leave a linked member running
     /// or end a trapping one `Normal`, ends every member `Shutdown`, and
-    /// unlinked members are stopped too. Called after the owner's death
-    /// point and before its link notices are published, so a trapping
+    /// unlinked members are stopped too. Called in the owner's publication
+    /// (also after a runtime drop), after its destruction and the trace's
+    /// `PPublish`, before its link notices are delivered, so a trapping
     /// member dispatches this exit first. Delivered directly, not through
     /// the member's scope, so a member still in `started()` finishes its
     /// init (its admission stays open).

@@ -34,10 +34,10 @@ recorded-trace controls).
 
 **Deviations, each forced by the code or by Rust:**
 
-- **S8's polite `Shutdown`** is delivered right after the owner's death
-  point, before its link notices are published, not after them: a trapping
-  member then dispatches `Shutdown` before the parent's `Normal` link
-  notice, which `PPublish` treats as one step. A member linked to an
+- **S8's polite `Shutdown`** is delivered in the owner's publication
+  before its link notices, not after them: a trapping member then
+  dispatches `Shutdown` before the parent's `Normal` link notice, which
+  `PPublish` treats as one step. A member linked to an
   abnormally exiting parent gets only the notice (the model's
   `rr(c) = pn[c]`). The scope deadline is armed on the owner's stop token,
   which every exit cancels (a signal at once, the run loop's own exits

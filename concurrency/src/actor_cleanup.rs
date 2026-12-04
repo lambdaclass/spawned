@@ -105,6 +105,10 @@ pub(crate) struct ActorCleanup<C: Fn()> {
     /// removed at publication.
     #[cfg(any(feature = "console", feature = "introspection"))]
     listed: Option<crate::introspection::table::Listed>,
+    /// S8: the instance's managed scope, whose owned members get the
+    /// parent exit at publication, ahead of the link notices.
+    #[cfg(feature = "async")]
+    owner: Option<std::sync::Arc<crate::system::Scope>>,
 }
 impl<C: Fn()> ActorCleanup<C> {
     pub(crate) fn new(
@@ -136,7 +140,18 @@ impl<C: Fn()> ActorCleanup<C> {
             own_reason: false,
             #[cfg(any(feature = "console", feature = "introspection"))]
             listed: None,
+            #[cfg(feature = "async")]
+            owner: None,
         }
+    }
+    /// S8: stop `scope`'s owned members at this instance's publication.
+    #[cfg(feature = "async")]
+    pub(crate) fn with_owner(
+        mut self,
+        scope: Option<std::sync::Arc<crate::system::Scope>>,
+    ) -> Self {
+        self.owner = scope;
+        self
     }
     /// The instance's startup cell and its start edge's parent.
     pub(crate) fn with_startup(
@@ -421,6 +436,13 @@ impl<C: Fn()> Drop for ActorCleanup<C> {
             #[cfg(feature = "lifecycle-trace")]
             if crate::link::lock_request(&self.cause).trace == trace::StartRole::Parent {
                 trace::start_emit_env(|| trace::StartEvent::new("PPublish", 0));
+            }
+            // S8: the scope's polite Shutdown to its owned members, part of
+            // the parent's `PPublish` step and ahead of the link notices (a
+            // trapping member dispatches it before a `Normal` notice).
+            #[cfg(feature = "async")]
+            if let Some(owner) = &self.owner {
+                owner.stop_members(self.id, &reason);
             }
             // The start edge's notice is disposed of by the commitment and
             // the waiter; the others are ordinary.

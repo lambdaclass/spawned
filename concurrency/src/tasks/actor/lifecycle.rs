@@ -417,7 +417,8 @@ impl<A: Actor> ActorRef<A> {
         .with_startup(cell, link_parent)
         .with_name(committed.name.take())
         .with_report(actor_ref.shared.signal.clone())
-        .with_listing(&child_handle);
+        .with_listing(&child_handle)
+        .with_owner(managed.clone());
         let startup = crate::actor_cleanup::ActorStartup::new(
             (actor, ctx, rx, cancellation_token),
             cleanup,
@@ -433,10 +434,7 @@ impl<A: Actor> ActorRef<A> {
             let ((actor, ctx, rx, cancellation_token), mut cleanup) = startup.into_parts();
             run_actor(actor, ctx, rx, cancellation_token, &mut cleanup).await;
             let reason = cleanup.die();
-            // S8: the scope stops its owned members politely, ahead of the
-            // link notices publication delivers.
             if let Some(scope) = &managed {
-                scope.stop_members(id, &reason);
                 scope.exited(reason);
             }
             // Publication (wait_exit, monitors, link notices) after the
