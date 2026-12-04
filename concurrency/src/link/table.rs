@@ -182,6 +182,32 @@ pub(crate) fn install_start_edge(
     })
 }
 
+/// A `start_link`'s commit below the admission locks (unified start 3):
+/// the parent's table and the child's private one, then the parent's exit
+/// request (`request`, held through the rest), then `register` (the name:
+/// the registry, the innermost lock). The edge is installed only if the
+/// parent's exit has not begun (`exited` is false) and `register` admits.
+/// Returns whether the edge was installed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_start_edge<Q>(
+    parent: &Arc<SignalTarget>,
+    parent_links: &LinkTable,
+    child: &Arc<SignalTarget>,
+    child_links: &LinkTable,
+    gen: u64,
+    request: &Mutex<Q>,
+    exited: impl FnOnce(&Q) -> bool,
+    register: impl FnOnce() -> bool,
+) -> bool {
+    install_start_edge(parent, parent_links, child, child_links, gen, || {
+        let request = request.lock().unwrap_or_else(|p| p.into_inner());
+        if exited(&request) {
+            return false;
+        }
+        register()
+    })
+}
+
 fn remove(table: &mut LinkState, id: ActorId) -> Option<LinkEntry> {
     table
         .entries

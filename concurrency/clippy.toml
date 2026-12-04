@@ -1,7 +1,8 @@
 # Synchronization the Loom models must see (docs/TESTING.md, Loom).
 #
 # The Loom-checked cores (reply/turn.rs, reply/slot.rs, reply/job_core.rs,
-# stop_token/core.rs, link/table.rs, monitor/fence.rs, mailbox_admission.rs)
+# stop_token/core.rs, link/table.rs, monitor/fence.rs, mailbox_admission.rs,
+# system/admission.rs, registry/name_commit.rs, start/commitment.rs)
 # take every atomic, lock and condition variable from a `sync` shim: the
 # parent module's re-exports of the std/parking_lot types in production (so
 # zero cost), Loom's types in the tests/*_loom.rs harness that includes the

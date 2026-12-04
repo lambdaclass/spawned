@@ -22,9 +22,17 @@ use crate::error::ExitReason;
 use crate::lifecycle_trace as trace;
 use crate::link::LinkNotice;
 use spawned_rt::time::Instant;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
+
+mod sync {
+    pub(crate) use std::sync::atomic::{AtomicU8, Ordering};
+    pub(crate) use std::sync::{Arc, Mutex, MutexGuard};
+}
+mod commitment;
+pub(crate) use commitment::Commit;
+use commitment::{Commitment, Locked, TimerCancel};
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -290,27 +298,7 @@ impl Row {
 // The startup cell (design 5.1)
 // ---------------------------------------------------------------------------
 
-/// The immutable startup commitment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Commit {
-    Pending = 0,
-    Ready = 1,
-    Failed = 2,
-    Ignored = 3,
-    TimedOut = 4,
-}
-
 impl Commit {
-    fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Ready,
-            2 => Self::Failed,
-            3 => Self::Ignored,
-            4 => Self::TimedOut,
-            _ => Self::Pending,
-        }
-    }
     #[allow(dead_code)] // trace only
     pub(crate) fn trace_name(self) -> &'static str {
         match self {
@@ -403,12 +391,6 @@ struct CellInner {
     down_pending: bool,
     /// The waiting parent's exit began by a signal: the wait is abandoned.
     parent_exited: bool,
-    /// The init timer is armed and has not fired.
-    timer: Option<Arc<TimerCancel>>,
-    /// The init timer's absolute expiry: a decision at or after it is the
-    /// timer's, whether or not its task has run (a blocked runtime may
-    /// delay it).
-    expires: Option<Expiry>,
     /// Trace id of the instance (0 when not recorded).
     trace: u64,
     /// Bumped at every change (blocking observers wait on it).
@@ -417,51 +399,10 @@ struct CellInner {
     deadline_seen: bool,
 }
 
-type OnCancel = Box<dyn FnOnce() + Send>;
-
-/// Cancels a pending init timer at the commitment.
-pub(crate) struct TimerCancel {
-    /// `None` once cancelled; else what cancelling does (if armed yet).
-    state: Mutex<Option<Option<OnCancel>>>,
-}
-
-impl Default for TimerCancel {
-    fn default() -> Self {
-        Self {
-            state: Mutex::new(Some(None)),
-        }
-    }
-}
-
-impl TimerCancel {
-    fn cancel(&self) {
-        let action = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .flatten();
-        if let Some(action) = action {
-            action();
-        }
-    }
-    /// What cancelling does; run at once if already cancelled.
-    fn on_cancel(&self, action: Box<dyn FnOnce() + Send>) {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        match state.as_mut() {
-            Some(slot) => *slot = Some(action),
-            None => {
-                drop(state);
-                action();
-            }
-        }
-    }
-}
-
 /// One instance's startup result and waiter (design 5.1).
 pub(crate) struct StartupCell {
-    state: AtomicU8,
-    inner: Mutex<CellInner>,
+    /// The commitment word and the cell lock (`commitment.rs`, Loom-checked).
+    core: Commitment<CellInner>,
     /// Blocking observers.
     changed: Condvar,
     /// Async observers: bumped at every change.
@@ -488,8 +429,7 @@ pub(crate) enum Observed {
 impl StartupCell {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: AtomicU8::new(Commit::Pending as u8),
-            inner: Mutex::new(CellInner {
+            core: Commitment::new(CellInner {
                 waiter: Waiter::None,
                 edge: None,
                 cause: None,
@@ -503,19 +443,17 @@ impl StartupCell {
                 diverted_down: None,
                 down_pending: false,
                 parent_exited: false,
-                timer: None,
                 trace: 0,
                 version: 0,
                 deadline_seen: false,
-                expires: None,
             }),
             changed: Condvar::new(),
             version: std::sync::OnceLock::new(),
         })
     }
 
-    fn lock(&self) -> MutexGuard<'_, CellInner> {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Locked<CellInner>> {
+        self.core.lock()
     }
 
     fn notify(&self) {
@@ -533,7 +471,7 @@ impl StartupCell {
     }
 
     pub(crate) fn commit(&self) -> Commit {
-        Commit::from_u8(self.state.load(Ordering::Acquire))
+        self.core.commit()
     }
 
     /// Prepare (stage 1, private): the waiter, the edge, the cleanup
@@ -569,59 +507,59 @@ impl StartupCell {
     }
 
     /// Commit the startup decision (the child, under its exit-request lock
-    /// and, when managed, its admission gate; design 5.1). `decide` runs
-    /// under the cell lock with whether the init timer already committed
-    /// `TimedOut` (row 1), and returns the row, the requested reason and an
-    /// `InitFailed` cause. Exactly one commitment wins `Pending`.
+    /// and, when managed, its admission gate; design 5.1). `request` is the
+    /// child's exit request, locked first (`commitment.rs`, Loom-checked).
+    /// `decide` runs under both locks with the request and whether the init
+    /// timer already committed `TimedOut` (row 1), and returns the row, the
+    /// requested reason and an `InitFailed` cause. Exactly one commitment
+    /// wins `Pending`. The deadline passed before this decision: the
+    /// timer's commitment wins, as if it had fired first (design 6, 9).
     pub(crate) fn decide(
         &self,
+        request: &crate::link::LinkedExitReason,
         returned: &Returned,
         continued: bool,
         trapping: bool,
-        decide: impl FnOnce(bool) -> (Row, Option<ExitReason>, Option<String>),
+        decide: impl FnOnce(
+            &mut crate::link::ExitRequest,
+            bool,
+        ) -> (Row, Option<ExitReason>, Option<String>),
     ) -> Row {
-        // The deadline passed before this decision: the timer's commitment
-        // wins, as if it had fired first (design 6, 9). The expiry is
-        // checked again under the lock that commits, so a decision that
-        // stalls past it between the two cannot commit ready.
-        let mut inner = loop {
-            self.expire_if_due();
-            let inner = self.lock();
-            if self.commit() == Commit::Pending && inner.expires.is_some_and(Expiry::passed) {
-                continue;
-            }
-            break inner;
-        };
-        let current = self.commit();
-        let (row, reason, cause) = decide(current == Commit::TimedOut);
-        if current == Commit::Pending {
-            self.state.store(row.commit() as u8, Ordering::Release);
-            inner.committed_at = Some(Instant::now());
-            inner.requested = reason.clone();
-            inner.cause = cause;
-            if let Some(timer) = inner.timer.take() {
-                timer.cancel();
-            }
-        }
-        let id = inner.trace;
-        trace::start_emit(id, || {
-            trace::StartEvent::new("SResolve", id)
-                .x(returned.trace_name(continued))
-                .y(row.trace_name())
-                .z(reason.as_ref().map_or("", trace::life_reason))
-                .f(trapping)
-        });
-        // A held administrative stop begins the ready child's exit
-        // (`AdminStopApply`).
-        if row == Row::Ready {
-            if let Some(reason) = &reason {
+        let (row, _, _) = self.core.decide(
+            request,
+            || {
+                self.expire_if_due();
+            },
+            |request, timed_out| {
+                let decided = decide(request, timed_out);
+                (decided.0.commit(), decided)
+            },
+            |inner, (_, reason, cause)| {
+                inner.committed_at = Some(Instant::now());
+                inner.requested = reason.clone();
+                inner.cause = cause.take();
+            },
+            |inner, (row, reason, _)| {
+                let id = inner.trace;
                 trace::start_emit(id, || {
-                    trace::StartEvent::new("SExit", id).x(trace::life_reason(reason))
+                    trace::StartEvent::new("SResolve", id)
+                        .x(returned.trace_name(continued))
+                        .y(row.trace_name())
+                        .z(reason.as_ref().map_or("", trace::life_reason))
+                        .f(trapping)
                 });
-            }
-        }
-        drop(inner);
-        self.notify();
+                // A held administrative stop begins the ready child's exit
+                // (`AdminStopApply`).
+                if *row == Row::Ready {
+                    if let Some(reason) = reason {
+                        trace::start_emit(id, || {
+                            trace::StartEvent::new("SExit", id).x(trace::life_reason(reason))
+                        });
+                    }
+                }
+            },
+            || self.notify(),
+        );
         row
     }
 
@@ -632,17 +570,14 @@ impl StartupCell {
     /// drops are `Lifecycle.tla`'s).
     pub(crate) fn fail_at_death(&self, reason: &ExitReason) {
         let mut inner = self.lock();
-        if self.commit() != Commit::Pending {
-            return;
-        }
-        self.state.store(Commit::Failed as u8, Ordering::Release);
-        inner.committed_at = Some(Instant::now());
-        inner.requested = Some(reason.clone());
-        if let Some(timer) = inner.timer.take() {
-            timer.cancel();
-        }
+        let won = self.core.try_commit(&mut inner, Commit::Failed, |inner| {
+            inner.committed_at = Some(Instant::now());
+            inner.requested = Some(reason.clone());
+        });
         drop(inner);
-        self.notify();
+        if won {
+            self.notify();
+        }
     }
 
     /// The init timer's commitment if its expiry has passed and nothing is
@@ -650,49 +585,39 @@ impl StartupCell {
     /// its decision, so a timer task delayed by a busy or blocked runtime
     /// never extends the deadline (design 6). Returns whether it committed.
     pub(crate) fn expire_if_due(&self) -> bool {
-        let mut inner = self.lock();
-        if self.commit() != Commit::Pending || !inner.expires.is_some_and(Expiry::passed) {
-            return false;
+        let won = self.core.expire_if_due(Self::timed_out);
+        if won {
+            self.notify();
         }
-        if let Some(timer) = inner.timer.take() {
-            timer.cancel();
-        }
-        drop(inner);
-        self.time_out()
+        won
     }
 
     /// Arm the init timer (stage 1, after the commit), expiring at
     /// `expires`, an instant computed once by the start.
     pub(crate) fn arm_timer(&self, expires: Expiry) -> Option<Arc<TimerCancel>> {
-        let mut inner = self.lock();
-        if self.commit() != Commit::Pending {
-            return None;
-        }
-        let timer = Arc::new(TimerCancel::default());
-        inner.timer = Some(timer.clone());
-        inner.expires = Some(expires);
-        Some(timer)
+        self.core.arm_timer(expires)
     }
 
     /// The init timer fired: commit `TimedOut` if nothing is committed
     /// (design 6). Returns whether it won.
     pub(crate) fn time_out(&self) -> bool {
-        let mut inner = self.lock();
-        inner.timer = None;
-        let won = self.commit() == Commit::Pending;
+        let won = self.core.time_out(Self::timed_out);
         if won {
-            self.state.store(Commit::TimedOut as u8, Ordering::Release);
+            self.notify();
+        }
+        won
+    }
+
+    /// The timer's step under the cell lock: a won commitment records its
+    /// reason (`Killed`).
+    fn timed_out(inner: &mut CellInner, won: bool) {
+        if won {
             inner.committed_at = Some(Instant::now());
             inner.requested = Some(ExitReason::Killed);
         }
         trace::start_emit(inner.trace, || {
             trace::StartEvent::new("STimer", inner.trace).x(if won { "won" } else { "lost" })
         });
-        drop(inner);
-        if won {
-            self.notify();
-        }
-        won
     }
 
     /// Publication (design 5.2 step 5), from the child's cleanup: dispose of
@@ -869,7 +794,7 @@ impl StartupCell {
     /// signal, which abandons the wait (`ParentExited`).
     fn wait_or_abandon(
         &self,
-        inner: MutexGuard<'_, CellInner>,
+        inner: MutexGuard<'_, Locked<CellInner>>,
         waiter: bool,
         deadline: Option<Instant>,
     ) -> Observed {
@@ -1370,7 +1295,8 @@ mod parent_exit_tests {
         cell.prepare(true, None, Duration::from_secs(5), 0);
         let expiry = os_now() + Duration::from_secs(3600);
         assert!(cell.arm_timer(Expiry::Os(expiry)).is_some());
-        let row = cell.decide(&Returned::Ready, false, false, |timed_out| {
+        let request = crate::link::new_linked_exit_reason();
+        let row = cell.decide(&request, &Returned::Ready, false, false, |_, timed_out| {
             assert!(!timed_out);
             (Row::Ready, None, None)
         });
@@ -1388,7 +1314,8 @@ mod parent_exit_tests {
         cell.prepare(true, None, Duration::from_secs(5), 0);
         assert!(cell.arm_timer(Expiry::Os(os_now())).is_some());
         let mut saw = None;
-        cell.decide(&Returned::Ready, false, false, |timed_out| {
+        let request = crate::link::new_linked_exit_reason();
+        cell.decide(&request, &Returned::Ready, false, false, |_, timed_out| {
             saw = Some(timed_out);
             if timed_out {
                 (Row::Timer, Some(ExitReason::Killed), None)

@@ -193,15 +193,15 @@ jobs:
       - name: Loom-checked cores synchronize only through their shim
         env:
           RUSTFLAGS: --cfg spawned_scheduler_loom
-        run: cargo clippy --locked -p spawned-concurrency --no-default-features --test mailbox_admission_loom --test reply_slot_loom --test registry_turn_loom --test job_core_loom --test link_fence_loom --test stop_token_loom -- -A clippy::all
+        run: cargo clippy --locked -p spawned-concurrency --no-default-features --test mailbox_admission_loom --test reply_slot_loom --test registry_turn_loom --test job_core_loom --test link_fence_loom --test stop_token_loom --test start_commit_loom -- -A clippy::all
       - name: Model-check the production mailbox admission algorithm
         env:
           RUSTFLAGS: --cfg spawned_scheduler_loom
         run: cargo test --locked -p spawned-concurrency --no-default-features --test mailbox_admission_loom
-      - name: Model-check the reply slot, job core, link table and monitor fence
+      - name: Model-check the reply slot, job core, link table, monitor fence and start commits
         env:
           RUSTFLAGS: --cfg spawned_scheduler_loom
-        run: cargo test --locked --release -p spawned-concurrency --no-default-features --test reply_slot_loom --test registry_turn_loom --test job_core_loom --test link_fence_loom --test stop_token_loom
+        run: cargo test --locked --release -p spawned-concurrency --no-default-features --test reply_slot_loom --test registry_turn_loom --test job_core_loom --test link_fence_loom --test stop_token_loom --test start_commit_loom
       - name: Check deferred-token ownership assertions under Loom
         env:
           RUSTFLAGS: --cfg spawned_scheduler_loom -C debug-assertions=yes

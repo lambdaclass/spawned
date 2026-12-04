@@ -25,8 +25,15 @@ recorded-trace controls; S8's polite stop and scope deadline included).
 - 9: the `ChildInfo`/`ChildCounts` rows of an ignored child, which come
   with introspection's `which_children`/`count_children`.
 - 16.3-16.5: the simulator races, the fuzzer's start generator and oracles,
-  the planted-bug patches of 16.5. The Loom row has one of five tests
-  (`start_edge_commit_races_parent_exit_begin`).
+  the planted-bug patches of 16.5.
+
+**Loom** (16.1, "Lock order"): all five tests.
+`link_fence_loom::start_edge_commit_races_parent_exit_begin`, and
+`start_commit_loom::{two_commits_one_name, ready_commit_races_timer,
+ready_commit_races_scope_close, cross_group_commits}` over the shared cores
+`system/admission.rs` (gate, group, scope state), `registry/name_commit.rs`,
+`start/commitment.rs` and `link/table.rs` (docs/TESTING.md, Loom). Each was
+checked against a planted bug.
 
 **Deviations, each forced by the code or by Rust:**
 
@@ -1446,7 +1453,7 @@ guarantee breaks.
 | Options | | `zero_timeout_and_zero_bounds_are_invalid_options` (both modes); `stack_size_on_pooled_placement_is_invalid`; `spawn_panics_on_executor_failure` (failpoint) | | | `start_options_struct_literal`; `start_options_clone_without_actor_clone` (ui-pass) |
 | API removal | | | | | `start_on_removed`, `start_with_backend_removed`, `start_linked_removed`, `execution_group_start_removed`, `start_monitor_requires_down_handler` |
 | No cost on send/dispatch | | | | | benchmark gate: the default send, request and dispatch benchmarks within noise of 0.8 (`benchmarks/`, the gate introspection #256 uses); `future_layout` sizes unchanged for the run loop |
-| Lock order | | Loom: `commit_races_parent_exit_begin`, `two_commits_one_name`, `ready_commit_races_timer` (the cell's CAS), `ready_commit_races_scope_close`, `cross_group_commits` | | | |
+| Lock order | | Loom: `link_fence_loom::start_edge_commit_races_parent_exit_begin`; `start_commit_loom::{two_commits_one_name, ready_commit_races_timer, ready_commit_races_scope_close, cross_group_commits}` (`ready_commit_races_timer`: the cell's CAS) | | | |
 
 **Placements.** Every integration test runs in:
 
