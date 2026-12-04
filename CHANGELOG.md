@@ -17,6 +17,17 @@
   not owned. New `concurrency/tests/start_scope.rs`; semantics S8;
   docs/MIGRATION.md.
 
+- Start and scope races found in an independent review of 0.9, each with a
+  test that fails without the fix: the S8 scope deadline now reaches an
+  owned grandchild through an intermediate that already exited; the init
+  deadline is an instant recorded in the startup cell, so a `started()`
+  that blocks its runtime past it commits `InitTimeout`, not ready (and a
+  supervised attempt's deadline is rechecked under the registry lock); a
+  supervised generation commits under the supervisor's admission gate, so
+  no name appears after admission closes; a member that unlinks while its
+  owner's abnormal exit is being published still gets the polite
+  `Shutdown` instead of waiting for the deadline kill.
+
 - Supervised starts (unified start, section 9). `ChildSpec::options(StartOptions)`
   gives every generation a name (registered with each start, released at
   each death), a label, an `init_timeout` and per-instance bounds; a group
