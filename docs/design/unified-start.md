@@ -1599,20 +1599,27 @@ Six earlier `start_races` tests moved into `start_sim`:
 
 ### 16.5 Planted bugs (`verification/planted/patches/`, #247)
 
-Each is caught by at least two layers:
+Each is caught by at least two layers. The rows are the patches in
+`verification/planted/patches/`. Checks marked "runner" failed under
+`verification/planted/run.sh` (T, S and V layers); the rest failed in the
+targeted runs recorded in docs/TESTING.md ("Planted-bug sensitivity").
 
 | Patch | Bug | Caught by |
 |---|---|---|
-| `start-link-ignores-parent-group` | 0.8 placement for `start_link` | `link_and_monitor_inherit_*`, fuzz placement oracle, trace `InheritedPlacement` |
-| `start-link-after-dispatch` | edge created after the latch opens | `start_sim::child_dies_in_started_racing_commit`, trace `LinkBeforeStarted` |
-| `start-name-check-then-insert` | name checked under a read lock, inserted under a separate write lock | `start_sim::name_registration_race`, fuzz name oracle, Loom `two_commits_one_name` |
-| `start-monitor-down-lost-on-abandon` | a diverted `Down` dropped with the `Starting` | `abandoned_start_monitor_still_delivers_down`, `start_sim::abandon_races_publication` |
-| `start-name-released-at-death` | name released at D (before destruction) | `state_drop_finishes_before_failure_answer_and_name_reuse`, trace `NoOverlapOnReuse` |
-| `start-mark-not-cleared-at-ready` | readiness leaves the start marks | `ready_then_immediate_crash_with_unpolled_waiter_*`, `start_sim::ready_commit_races_post_ready_death` |
-| `start-timer-without-cas` | the timer kills without checking the cell | `init_timeout_racing_ready_agrees_with_ready`, Loom `ready_commit_races_timer` |
-| `start-timedout-notice-dropped` | a waiting `TimedOut` notice is dropped at publication, so a later abandonment loses a non-trapping parent's kill (round 2, agy F1) | `abandoned_start_with_timeout_delivers_killed` (abandon after publication), `start_sim::abandon_races_publication`, trace control "drop a diverted notice on `SAbandon`" |
-| `start-reason-frozen-at-resolution` | the answer reports the requested reason after a pre-D kill (round 2, Codex R3) | `kill_between_resolution_and_d_reports_killed`, `start_sim::kill_races_d_after_failed_init` |
-| `start-parent-notices-at-d` | a parent's notices to children delivered, and its slot released, at its D instead of its publication (round 2, Codex R2) | `parent_hung_in_drop_keeps_children_unnotified_and_slot_held`, trace `ParentSlotHeld` |
+| 43 `start-link-ignores-parent-group` | 0.8 placement for `start_link` | `start_contract::tasks_mode::{link_and_monitor_inherit_the_parents_group, inherited_start_into_full_thread_group_fails_capacity}`, `start_scope` (6 tests), `start_sim::{parent_shutdown_racing_child_start, parent_stuck_before_d_does_not_delay_member_kill}` (runner T, S) |
+| 44 `start-link-after-dispatch` | edge created after the latch opens | `start_sim::{child_dies_in_started_racing_commit, failure_races_ack, abandon_races_publication, parent_stops_during_child_started, ready_commit_races_post_ready_death, trapping_child_parent_exit_during_started}`; runner T also: `link_regression_tests::start_linked_registers_before_async_started`, `start_contract::tasks_mode::links_monitors_trap_exit_parent_and_label`, `linked_exit_macro::asynchronous::macro_receives_linked_exit` |
+| 46 `start-name-registered-at-first-poll` | name inserted at the child's first poll, not in the commit | `start_sim::{commit_races_whereis_and_competing_admission, name_registration_race}`; runner T also: `start_contract::tasks_mode::{names_are_committed_and_released_atomically, already_started_reports_a_ctx_registered_holder}`, `start_races::{concurrent_named_starts_admit_one_holder, name_reuse_waits_for_the_old_state_drop}` |
+| 51 `start-name-check-then-insert` | name checked under a read lock, inserted under a separate write lock | `start_races::concurrent_named_starts_admit_one_holder` (real threads), Loom `start_commit_loom::two_commits_one_name` |
+| 45 `start-monitor-down-lost-on-abandon` | a diverted `Down` dropped with the `Starting` | `start_sim::abandon_races_publication` (S, and runner T on Tokio). Only that test: no existing integration test, trace control or Loom test catches it (V not run) |
+| 52 `start-name-released-at-death` | name released at D (before destruction) | `start_races::name_reuse_waits_for_the_old_state_drop` (real threads; the simulator runs D and the drop in one poll). Only that test in runner T (V not run) |
+| 49 `start-mark-not-cleared-at-ready` | readiness leaves the start marks | `start_sim::ready_commit_races_post_ready_death`; runner T also `start_contract::tasks_mode::ready_then_immediate_crash_with_unpolled_waiter_returns_started_and_delivers_down` |
+| 25 `start-timer-overrides-ready` | the timer commits over a ready commitment | unit `start::parent_exit_tests::a_timer_firing_after_a_ready_commit_loses` (runner T), Loom `ready_commit_races_timer`. Not reachable in the simulator: the ready commit cancels the timer task, which runs before virtual time can reach the expiry (runner S missed) |
+| 55 `start-decision-ignores-expiry` | a decision after the expiry commits ready until the timer task runs | `start_sim::timeout_races_ready_commit`, Loom `ready_commit_races_timer`; runner T also: `start_races::a_delayed_timer_task_does_not_extend_the_deadline` (failpoint), unit `start::parent_exit_tests::a_decision_after_the_expiry_is_the_timers`, `a_started_blocking_past_init_timeout_times_out`, `a_supervised_started_blocking_past_the_deadline_times_out` |
+| 50 `start-timedout-notice-dropped` | a waiting `TimedOut` notice is dropped at publication, so a later abandonment loses a non-trapping parent's kill (round 2, agy F1) | `start_sim::abandon_races_publication` (S, and runner T on Tokio); the trace control "abandoned wait drops the diverted Exit" (`negative_checks.py`) plants the same fault in a recorded trace (V under the patch not run) |
+| 53 `start-reason-frozen-at-resolution` | a non-ready decision does not freeze the reason, so a kill or signal before D changes the answered reason (round 2, Codex R3) | unit `link::tests::reason_precedence_until_death`; not expressible in the simulator (decision and D are one poll) |
+| 54 `start-parent-notices-at-d` | a parent's notices to children delivered at its D instead of its publication (round 2, Codex R2) | `start_races::parent_hung_in_drop_keeps_children_unnotified_and_slot_held` (real threads); runner T also: `start_scope::{generation_waits_for_owned_members, root_deadline_reaches_through_a_published_middle}`, `failpoints::a_member_unlinking_from_an_abnormal_exit_is_still_stopped`, `start_sim::parent_shutdown_racing_child_start` (once on Tokio) |
+| 47 `start-continuation-queued` | the continuation is queued behind messages | `start_sim::{continuation_races_peer_send, trapping_child_parent_exit_during_started}`; runner T also `start_contract::tasks_mode::{continuation_runs_before_messages_sent_during_started, trapping_child_with_parent_exit_in_started_commits_ready_then_ends}` |
+| 48 `start-scope-deadline-after-owner-done` | the scope deadline starts at the owner's publication, not its exit begin | `start_sim::parent_stuck_before_d_does_not_delay_member_kill`; runner T also `start_scope::{scope_deadline_kills_a_lingering_member, root_deadline_reaches_through_a_published_middle}` |
 
 ### 16.6 Coverage matrix
 
