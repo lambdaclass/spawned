@@ -141,7 +141,8 @@ jobs:
         with:
           key: sim-rerun
       # trace_unpublished_generation_killed_or_stuck fails seed 2 under the
-      # simulator with lifecycle-trace (also on main; tracked in ROADMAP D5).
+      # simulator with lifecycle-trace (also on main); #342 fixes the test,
+      # and this skip goes once it is merged.
       - name: Same-seed reruns write byte-identical traces
         run: >-
           python3 scripts/check-sim-rerun.py --jobs 4 --timeout 120

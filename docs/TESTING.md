@@ -930,7 +930,8 @@ run. Planting a process-global counter back (`TraceId::next` as a plain
 after the build (four processes at a time, as in CI).
 `supervision_trace::trace_unpublished_generation_killed_or_stuck` is skipped:
 its seed 2 fails under the cfg with lifecycle-trace ("CleanupStuck was not
-recorded"), on `main` too. The `#[tokio::test]` trace binaries (`lifecycle_trace`,
+recorded"), on `main` too: the test shuts down before the replacement's
+first poll (fixed by #342, after which the skip goes). The `#[tokio::test]` trace binaries (`lifecycle_trace`,
 `reply_trace`, `job_trace`, `coverage_trace`, `disposal_trace`) are not
 simulated suites and hang or fail under the cfg; `start_trace` and
 `introspection_trace` are compiled out there. Same run locally:
