@@ -72,8 +72,14 @@ handlers and the existing default behavior. New policies are explicit and opt-in
   **Cut line (decided 2026-12-04, after a Codex review of the plan):** 0.9
   ships the finished unified start and a report-only watchdog; the fenced
   kill and the console move to 0.10 so 0.9 ships sooner. Remaining for 0.9,
-  in order: (1) measure the cost with `introspection` on, on the Ethrex
-  shapes; (2) scope ownership of linked children (unified start S8, 4.1),
+  in order: (1) **done (2026-12-04):** the cost with `introspection` on,
+  against off, in instructions per operation (callgrind, one-codegen-unit
+  builds of 80d57276): Ethrex connection fan-in +4.1%, PeerTable lease churn
+  +6.0%, writes interleaved with reads +22.0% (about half of it because the
+  send path stops being inlined in the larger build: a codegen follow-up,
+  not the counters themselves), request round trip +3.3%, burst +5.8%,
+  one-way send +15.4%, spawn +4.5%; the default build pays none of it;
+  (2) scope ownership of linked children (unified start S8, 4.1),
   then `ChildSpec::options`, `ChildStartError` and the absolute attempt
   deadline (section 9), each with its verification in the same change (the
   simulator start races, the fuzzer's start generator and oracles, planted
