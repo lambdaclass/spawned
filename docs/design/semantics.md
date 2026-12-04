@@ -889,7 +889,13 @@ Checked by: `Start!OwnedOnlyWhileOwnerOpen`, `Start!OwnerRefusalOnlyOnShutdown`,
 `Start!ParentSlotHeld`, liveness `Start!OwnedScopeFinishes` (TLC,
 `MCStartScope`); start traces `owned_child_shutdown_on_normal_parent_exit`
 and `scope_deadline_kills_an_exiting_owned_child` with three
-recorded-trace controls; simulator races [`start_races`][start_races]`::{an_owned_child_in_started_gets_shutdown_after_init, a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline}`; [`start_scope`][start_scope]`::{normal_parent_exit_shuts_owned_children_down, abnormal_parent_reason_is_not_replaced, unowned_children_survive_a_normal_parent_exit, ownership_is_transitive, generation_waits_for_owned_members, scope_deadline_kills_a_lingering_member}`.
+recorded-trace controls; simulator races [`start_races`][start_races]`::{an_owned_child_in_started_gets_shutdown_after_init, a_parent_stuck_in_stopped_does_not_delay_the_scope_deadline}`; [`start_scope`][start_scope]`::{normal_parent_exit_shuts_owned_children_down, abnormal_parent_reason_is_not_replaced, unowned_children_survive_a_normal_parent_exit, ownership_is_transitive, generation_waits_for_owned_members, scope_deadline_kills_a_lingering_member, root_deadline_reaches_through_a_published_middle}`;
+`failpoints::a_member_unlinking_from_an_abnormal_exit_is_still_stopped`.
+The scope deadline reaches a member's own members after the member has
+exited (ownership is transitive through a published intermediate), and
+`unlink` does not end ownership. The deadline is measured from when the
+scope's timer observes the parent's exit begin (at once unless its runtime
+is starved).
 
 **S9. Start-time names (v0.9).** `StartOptions::name(Name<A>)` registers the
 name in the start's commit (a clash is `AlreadyStarted` with the holder's
@@ -951,7 +957,12 @@ and the simulator's virtual clock for tasks; `src/threads/timer_tests.rs::thread
 [`supervision::native_restart_window_expires_on_the_monotonic_clock`][supervision] (`thread_group`) for threads.
 
 **T5. Init timeout (v0.9).** `StartOptions::init_timeout(d)` arms a
-framework-owned timer at the start's commit. At expiry it commits `TimedOut`
+framework-owned timer at the start's commit. The expiry is an instant,
+computed once at the start (for a supervised child, the earlier of
+`init_timeout` and the attempt's `startup_timeout` deadline): a decision
+after it is the timer's even if a busy or blocked runtime has not yet run
+the timer, and an instance first run after it does not begin `started()`.
+At expiry it commits `TimedOut`
 only if nothing is committed (it loses to a ready commitment) and kills the
 instance; the kill is applied when `started()` returns (nothing is
 interrupted): a `started()` that never returns keeps its name and slot, and
@@ -960,7 +971,12 @@ deadline. Default `Infinity`, as OTP.
 Checked by: `Start!TimeoutNeverKillsReady`, `Start!CommitImmutable` (TLC);
 start traces `init_timeout_waiting`, `abandoned_timeout_delivers_killed` and
 the control "init timer wins after a ready commitment";
-[`start_contract`][start_contract]`::tasks_mode::{init_timeout_never_reaches_the_parent, stuck_started_reports_pending_after_the_timeout}`.
+[`start_contract`][start_contract]`::tasks_mode::{init_timeout_never_reaches_the_parent, stuck_started_reports_pending_after_the_timeout}`;
+`supervised_start::{a_started_blocking_past_init_timeout_times_out, a_supervised_started_blocking_past_the_deadline_times_out}`;
+`failpoints::an_expired_start_never_begins_started`;
+`start_races::{a_delayed_timer_task_does_not_extend_the_deadline, a_huge_init_timeout_is_no_timeout}`;
+the startup cell's unit tests `a_timer_firing_after_a_ready_commit_loses` and
+`a_decision_after_the_expiry_is_the_timers`.
 
 ## 9. Panics
 

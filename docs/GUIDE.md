@@ -1190,6 +1190,32 @@ dispatched, the actor exits with that reason (`Normal` included) and
 `stopped()` runs; `exit_received` never sees it. A non-trapping actor treats
 it as any exit signal.
 
+### Owned children
+
+A `start_link` child of a managed actor, admitted to a group of the same
+`ActorSystem` (the default, since it inherits the parent's placement), is
+**owned** by the parent's scope (v0.9, semantics S8). Ownership is a
+lifetime, separate from the link:
+
+- When the parent's exit is published, every owned child not already
+  exiting is stopped with `Shutdown`, even after a `Normal` parent exit,
+  which on its own (OTP link semantics) would leave a linked child running.
+  An abnormal parent reason that reaches the child through its link is kept
+  instead.
+- From the parent's exit begin, after the parent's `shutdown_timeout` (5 s
+  unmanaged default), every owned child still alive is killed, its own owned
+  children included.
+- The parent's generation, and its group slot, end only once every owned
+  child has finished, so a supervisor restarting the parent never overlaps
+  the old children.
+- `unlink` does not end ownership.
+
+A `start_monitor` child, an unmanaged one and one started in another
+system's group are not owned. To let a child outlive its parent, start it
+that way, or with `spawn`/`start`.
+
+### Parent shutdown
+
 Supervisor and system shutdown are the parent's `Shutdown` signal. A
 non-trapping child ends `Shutdown` without `stopped()`. A trapping child
 handles the messages queued before the shutdown, then runs `stopped()`
@@ -2324,9 +2350,8 @@ release's semver promise.
   `block_on`, `ctrl_c`, `time::Instant` and the simulation entry points).
 
 `start_link` and `start_monitor` admit the child to its managed parent's
-execution group, but in 0.9 the child is not yet owned by the parent's scope
-(design section 4.1, S8): the group's ordered shutdown stops it as any
-member, and the parent's own exit reaches it only through the link.
+execution group. A `start_link` child in the parent's system is also owned by
+the parent's scope ([Owned children](#owned-children)).
 
 ## Further reading
 
