@@ -32,7 +32,7 @@ use spawned_concurrency::{
     message::Message,
     system::ActorSystem,
     tasks::{Actor, ActorRef, ActorStart, Context, Handler, Init, Name, StartOptions},
-    ChildHandle, Down, Exit, ExitReason, PendingReply, StartError,
+    ActorId, ChildHandle, Down, Exit, ExitReason, PendingReply, StartError,
 };
 use spawned_rt::tasks::{oneshot, sleep, spawn, yield_now};
 use std::future::IntoFuture;
@@ -40,23 +40,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Each race as four tests: PCT at depths 1-3 and DFS with two delays.
+/// Each race as four tests: PCT at depths 1-3 and DFS with two delays
+/// (150 and 300 runs unless given).
 macro_rules! race {
     ($name:ident) => {
+        race!($name, 150, 300);
+    };
+    ($name:ident, $pct:literal, $dfs:literal) => {
         mod $name {
-            #[spawned_macros::sim_test(explore = "pct:d=1", iterations = 150)]
+            #[spawned_macros::sim_test(explore = "pct:d=1", iterations = $pct)]
             async fn pct_d1() {
                 super::$name().await
             }
-            #[spawned_macros::sim_test(explore = "pct:d=2", iterations = 150)]
+            #[spawned_macros::sim_test(explore = "pct:d=2", iterations = $pct)]
             async fn pct_d2() {
                 super::$name().await
             }
-            #[spawned_macros::sim_test(explore = "pct:d=3", iterations = 150)]
+            #[spawned_macros::sim_test(explore = "pct:d=3", iterations = $pct)]
             async fn pct_d3() {
                 super::$name().await
             }
-            #[spawned_macros::sim_test(explore = "dfs:bound=2", iterations = 300)]
+            #[spawned_macros::sim_test(explore = "dfs:bound=2", iterations = $dfs)]
             async fn dfs() {
                 super::$name().await
             }
@@ -180,7 +184,14 @@ struct Kid {
     gate: Option<oneshot::Receiver<()>>,
     log: Log,
     group: Arc<Mutex<Option<Option<String>>>>,
+    /// The parent whose edge `started()` checks, and what it saw: the
+    /// child's links and the parent's monitors when `started()` began.
+    probe: Option<(ChildHandle, Edges)>,
 }
+
+/// The edges a `Kid` saw at the start of `started()`: its own links and its
+/// parent's monitors.
+type Edges = Arc<Mutex<Option<(Vec<ActorId>, Vec<ActorId>)>>>;
 
 impl Kid {
     fn new(then: Then) -> Self {
@@ -193,7 +204,14 @@ impl Kid {
             gate: None,
             log: Log::default(),
             group: Arc::default(),
+            probe: None,
         }
+    }
+    /// Record the edges to `parent` when `started()` begins.
+    fn probe(mut self, parent: &ChildHandle) -> (Self, Edges) {
+        let edges = Edges::default();
+        self.probe = Some((parent.clone(), edges.clone()));
+        (self, edges)
     }
     fn trap(mut self) -> Self {
         self.trap = true;
@@ -224,6 +242,11 @@ impl Kid {
 impl Actor for Kid {
     #[allow(refining_impl_trait)]
     async fn started(&mut self, ctx: &Context<Self>) -> Init<Self> {
+        // Before any await: the edges the commit installed.
+        if let Some((parent, edges)) = &self.probe {
+            let links = ctx.actor_ref().child_handle().links();
+            *edges.lock().unwrap_or_else(|p| p.into_inner()) = Some((links, parent.monitors()));
+        }
         push(&self.log, "started");
         *self.group.lock().unwrap_or_else(|p| p.into_inner()) =
             Some(ctx.execution_group().and_then(|g| g.name()));
@@ -606,9 +629,20 @@ async fn group_shutdown_during_start() {
         .start()
         .await
         .unwrap();
+        let child_handle = starting.actor_ref().unwrap().child_handle();
         let shutdown = {
             let system = system.clone();
-            spawn(async move { system.shutdown(LIMIT).await.complete })
+            let members = [child_handle.clone(), newer.child_handle()];
+            spawn(async move {
+                let complete = system.shutdown(LIMIT).await.complete;
+                // Read in the poll that sees the shutdown complete.
+                let live: Vec<_> = members
+                    .iter()
+                    .filter(|m| m.exit_reason().is_none())
+                    .map(|m| m.id())
+                    .collect();
+                (complete, live)
+            })
         };
         within!(stop_entered).await.unwrap();
         release_child.send(()).unwrap();
@@ -626,28 +660,53 @@ async fn group_shutdown_during_start() {
         );
         release_stop.send(()).unwrap();
         within!(newer.wait_exit()).await;
-        assert!(within!(shutdown).await.unwrap());
+        let (complete, live) = within!(shutdown).await.unwrap();
+        assert!(complete);
+        assert_eq!(
+            live,
+            Vec::<ActorId>::new(),
+            "the shutdown completed before these were published"
+        );
     }
     {
         let system = Arc::new(ActorSystem::new().unwrap());
         let group = system.async_group("start-sim-closing-race", 4).unwrap();
         let log = Log::default();
         let kid = Kid::new(Then::Ready).trap().yields(2).log(&log);
-        let starter = spawn(async move {
-            yields(2).await;
-            let starting = kid.with_options(&group).start();
-            let child = starting.actor_ref().ok().map(|a| a.child_handle());
-            (child, starting.await.map(|_| ()))
-        });
+        // Set in the poll that commits the start.
+        let committed: Arc<Mutex<Option<ChildHandle>>> = Arc::default();
+        let starter = {
+            let committed = committed.clone();
+            spawn(async move {
+                yields(2).await;
+                let starting = kid.with_options(&group).start();
+                let child = starting.actor_ref().ok().map(|a| a.child_handle());
+                *committed.lock().unwrap_or_else(|p| p.into_inner()) = child.clone();
+                (child, starting.await.map(|_| ()))
+            })
+        };
         let shutdown = {
             let system = system.clone();
             spawn(async move {
                 yield_now().await;
-                system.shutdown(LIMIT).await.complete
+                let complete = system.shutdown(LIMIT).await.complete;
+                // A child committed before completion is published by it.
+                let live = committed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_ref()
+                    .filter(|c| c.exit_reason().is_none())
+                    .map(|c| c.id());
+                (complete, live)
             })
         };
         let (child, answer) = within!(starter).await.unwrap();
-        assert!(within!(shutdown).await.unwrap(), "shutdown incomplete");
+        let (complete, live) = within!(shutdown).await.unwrap();
+        assert!(complete, "shutdown incomplete");
+        assert_eq!(
+            live, None,
+            "the shutdown completed before the child was published"
+        );
         match (&child, &answer) {
             (None, Err(StartError::Closed)) => {
                 assert_eq!(count(&log, "started"), 0, "a refused start ran started()");
@@ -958,17 +1017,34 @@ race!(continuation_races_peer_send);
 /// the scheduler picks. The start edge was committed before `started()`
 /// began, so its notice is the panic's: consumed by the error for a
 /// trapping parent and a monitor, applied to a non-trapping parent, which
-/// then ends with the child's reason. Planted bug 44 (the link installed by
-/// a task after dispatch) lets the child die unlinked: the late link then
-/// reports `NoProc`.
+/// then ends with the child's reason. Directly: when `started()` begins
+/// (before its first await), the child is linked to its parent, or its
+/// parent monitors it. Planted bug 44 (the link installed by a task after
+/// dispatch) fails that check whenever the child runs first, and lets the
+/// child die unlinked: the late link then reports `NoProc`.
 async fn child_dies_in_started_racing_commit() {
     for edge in [Edge::LinkTrapping, Edge::Link, Edge::Monitor] {
         for delay in [0, 1] {
             let (p, log) = parent(edge == Edge::LinkTrapping).await;
-            let kid = Kid::new(Then::Panic).yields(delay);
+            let (kid, edges) = Kid::new(Then::Panic).yields(delay).probe(&p.child_handle());
             let (child, waiter) = start_from(kid, StartOptions::new(), &p, edge);
             let answer = within!(waiter).await.unwrap();
             let reason = within!(child.wait_exit_async()).await;
+            let (links, monitors) = edges
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+                .expect("started() ran");
+            match edge {
+                Edge::Monitor => assert!(
+                    monitors.contains(&child.id()),
+                    "the monitor was not installed when started() began: {monitors:?}"
+                ),
+                _ => assert!(
+                    links.contains(&p.id()),
+                    "the link was not installed when started() began: {links:?}"
+                ),
+            }
             assert!(matches!(reason, ExitReason::Panic(_)), "{reason:?}");
             assert_eq!(answered_reason(&answer), Some(reason.clone()), "{answer:?}");
             match edge {
@@ -1052,6 +1128,25 @@ impl Handler<Launch> for Launcher {
     }
 }
 
+/// A parent whose turn starts a gated linked child and waits for it.
+struct GatedLauncher {
+    kid: Arc<Mutex<Option<Kid>>>,
+    launched: Arc<Mutex<Option<ChildHandle>>>,
+    result: Arc<Mutex<Option<Result<(), StartError>>>>,
+}
+impl Actor for GatedLauncher {}
+impl Handler<Launch> for GatedLauncher {
+    async fn handle(&mut self, _: Launch, reply: PendingReply<'_, ()>, ctx: &Context<Self>) {
+        reply.reply(());
+        let kid = self.kid.lock().unwrap_or_else(|p| p.into_inner()).take();
+        let starting = kid.expect("one launch").start_link(ctx);
+        *self.launched.lock().unwrap_or_else(|p| p.into_inner()) =
+            starting.actor_ref().ok().map(|a| a.child_handle());
+        let result = starting.await.map(|_| ());
+        *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+    }
+}
+
 /// X5 (`NoEdgeToDeadParent`, `ParentExitReachesChild`). First, pinned: a
 /// parent whose exit has begun (its own `ctx.stop()`, still in its turn)
 /// refuses `start_link` at stage 1. Then free: a kill of the parent races
@@ -1061,6 +1156,47 @@ impl Handler<Launch> for Launcher {
 /// readiness) and never outlives it. Planted bug 32 (the stage-1 check
 /// misses a requested exit) commits the link to the dying parent.
 async fn parent_stops_during_child_started() {
+    {
+        // Pinned: the parent is killed while its linked child is inside
+        // `started()`. The parent dies `Killed`; its wait for the child is
+        // answered `ParentExited`; its `Killed` reaches the child through
+        // the start edge, held until `started()` returns: the non-trapping
+        // child ends `Killed` without `stopped()`.
+        let log = Log::default();
+        let (kid, entered, release) = Kid::new(Then::Ready).log(&log).gated();
+        let kid = Arc::new(Mutex::new(Some(kid)));
+        let launched: Arc<Mutex<Option<ChildHandle>>> = Arc::default();
+        let result = Arc::default();
+        let p = GatedLauncher {
+            kid: kid.clone(),
+            launched: launched.clone(),
+            result: Arc::clone(&result),
+        }
+        .start()
+        .await
+        .unwrap();
+        p.request(Launch).await.unwrap();
+        within!(entered).await.unwrap();
+        let child = launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .expect("committed before started()");
+        p.child_handle().kill();
+        assert_eq!(within!(p.wait_exit()).await, ExitReason::Killed);
+        assert!(
+            child.exit_reason().is_none(),
+            "the child died before started() returned"
+        );
+        release.send(()).unwrap();
+        assert_eq!(within!(child.wait_exit_async()).await, ExitReason::Killed);
+        assert_eq!(count(&log, "stopped"), 0, "a failed start ran stopped()");
+        let answer = result.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            matches!(answer, Some(Err(StartError::ParentExited))),
+            "the killed parent's wait: {answer:?}"
+        );
+    }
     {
         let log = Log::default();
         let parent = StopsThenLinks { log: log.clone() }.start().await.unwrap();
@@ -1107,6 +1243,14 @@ async fn parent_stops_during_child_started() {
             .unwrap()
             .clone()
             .expect("the turn finished before the parent's death");
+        // The kill and its flag are one poll, as are the flag's read and
+        // the commit: unsignalled means the commit came first.
+        if !signalled_first {
+            assert!(
+                child.is_some(),
+                "a start_link refused although it committed before the kill: {answer:?}"
+            );
+        }
         if signalled_first {
             assert!(
                 child.is_none(),
@@ -1154,14 +1298,34 @@ async fn failure_races_ack() {
             let (p, log) = parent(edge == Edge::LinkTrapping).await;
             let kid = Kid::new(then).yields(1);
             let (child, waiter) = start_from(kid, StartOptions::new(), &p, edge);
-            let answer = within!(waiter).await.unwrap();
-            let reason = within!(child.wait_exit_async()).await;
+            // The child's publication, read in the poll that takes the
+            // answer: an answer before publication finds none.
+            let waiter = {
+                let child = child.clone();
+                spawn(async move {
+                    let answer = waiter.await.unwrap();
+                    (answer, child.exit_reason())
+                })
+            };
+            let (answer, published) = within!(waiter).await.unwrap();
             let case = format!("{then:?} {edge:?}");
+            let expected = match then {
+                Then::Panic => ExitReason::Panic("panic in started(): init panic".into()),
+                Then::Stop => ExitReason::Shutdown(None),
+                _ => ExitReason::Normal,
+            };
+            assert_eq!(
+                published,
+                Some(expected.clone()),
+                "{case}: answered {answer:?} before publication, or with another reason"
+            );
             assert_eq!(
                 answered_reason(&answer),
-                Some(reason.clone()),
+                Some(expected.clone()),
                 "{case}: {answer:?}"
             );
+            let reason = within!(child.wait_exit_async()).await;
+            assert_eq!(reason, expected, "{case}");
             match edge {
                 Edge::LinkTrapping => {
                     settle(&p).await;
@@ -1349,7 +1513,9 @@ race!(parent_stuck_before_d_does_not_delay_member_kill);
 /// answered), `ready()` agrees with the waiter, and a timed-out one answers
 /// `InitTimeout` and ends `Killed`. On the simulator the outcome is the
 /// instant's: ready strictly before it, timed out at or after it. Planted
-/// bug 25 (the timer commits over a ready commitment).
+/// bug 55 (a decision after the instant commits ready while the timer task
+/// has not run) fails it; planted bug 25 needs the late timer task of
+/// `late_timer_task_after_a_ready_commit`.
 async fn timeout_races_ready_commit() {
     let expiry = ms(50);
     for (took, ready_on_sim) in [(25, true), (49, true), (50, false), (51, false)] {
@@ -1391,6 +1557,71 @@ async fn timeout_races_ready_commit() {
     }
 }
 race!(timeout_races_ready_commit);
+
+/// A child that returns ready shortly before its init timer's instant and
+/// then keeps the executor busy from a task it spawned in `started()`.
+struct ReadyThenBusy {
+    took: Duration,
+    spins: usize,
+    busy: Arc<Mutex<Option<spawned_rt::tasks::JoinHandle<()>>>>,
+}
+impl Actor for ReadyThenBusy {
+    async fn started(&mut self, _: &Context<Self>) {
+        sleep(self.took).await;
+        // Spawned in the poll that commits ready, so it is runnable beside
+        // the timer task the commit cancels.
+        let spins = self.spins;
+        *self.busy.lock().unwrap_or_else(|p| p.into_inner()) = Some(spawn(async move {
+            for _ in 0..spins {
+                yield_now().await;
+            }
+        }));
+    }
+}
+impl Handler<Ping> for ReadyThenBusy {
+    async fn handle(&mut self, _: Ping, reply: PendingReply<'_, ()>, _: &Context<Self>) {
+        reply.reply(());
+    }
+}
+
+/// T5 (`TimeoutNeverKillsReady`): the cancelled timer task runs late. A
+/// child commits ready 1 ms before its init timer's instant; the commit
+/// cancels the timer task, but a busy task keeps the executor running, so
+/// the simulator's clock creeps (after `SPAWNED_SIM_SPIN` busy polls) past
+/// the instant before the scheduler may poll the timer task. Its sleep then
+/// completes, and the timer finds the start committed and does nothing: the
+/// ready child is never killed. Planted bug 25 (the timer commits over a
+/// ready commitment) kills it whenever the timer task runs after the creep.
+async fn late_timer_task_after_a_ready_commit() {
+    let busy: Arc<Mutex<Option<spawned_rt::tasks::JoinHandle<()>>>> = Arc::default();
+    let starting = ReadyThenBusy {
+        took: ms(4),
+        // One creep (10,000 busy polls by default) passes the instant.
+        spins: 12_000,
+        busy: busy.clone(),
+    }
+    .with_options(StartOptions::new().init_timeout(ms(5)))
+    .start();
+    let actor = starting.actor_ref().unwrap();
+    let result = within!(starting.into_future()).await.map(|_| ());
+    if cfg!(spawned_sim) {
+        assert!(result.is_ok(), "ready 1 ms before the instant: {result:?}");
+    }
+    let busy = busy.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(busy) = busy {
+        within!(busy).await.unwrap();
+    }
+    if result.is_ok() {
+        sleep(ms(5)).await;
+        assert!(
+            actor.request(Ping).await.is_ok(),
+            "a child answered Started was killed by its init timer: {:?}",
+            actor.child_handle().exit_reason()
+        );
+        stop_and_wait(&actor).await;
+    }
+}
+race!(late_timer_task_after_a_ready_commit, 100, 40);
 
 // ---------------------------------------------------------------------------
 // S8: ownership against the owner's shutdown
@@ -1462,22 +1693,42 @@ async fn parent_shutdown_racing_child_start() {
         let kid = Kid::new(Then::Ready).yields(2).log(&log);
         let placed = kid.group.clone();
         let ctx = p.context();
-        let starter = spawn(async move {
-            yield_now().await;
-            let starting = kid.start_link(&ctx);
-            let child = starting.actor_ref().ok().map(|a| a.child_handle());
-            (child, starting.await.map(|_| ()))
-        });
-        let shutdown = {
-            let system = system.clone();
+        let committed: Arc<Mutex<Option<ChildHandle>>> = Arc::default();
+        let starter = {
+            let committed = committed.clone();
             spawn(async move {
                 yield_now().await;
-                system.shutdown(LIMIT).await.complete
+                let starting = kid.start_link(&ctx);
+                let child = starting.actor_ref().ok().map(|a| a.child_handle());
+                *committed.lock().unwrap_or_else(|p| p.into_inner()) = child.clone();
+                (child, starting.await.map(|_| ()))
+            })
+        };
+        let shutdown = {
+            let system = system.clone();
+            let owner = p.child_handle();
+            spawn(async move {
+                yield_now().await;
+                let complete = system.shutdown(LIMIT).await.complete;
+                // Read in the poll that sees the shutdown complete: the
+                // owner and a child committed before it are published.
+                let child = committed.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                let live: Vec<_> = std::iter::once(owner)
+                    .chain(child)
+                    .filter(|m| m.exit_reason().is_none())
+                    .map(|m| m.id())
+                    .collect();
+                (complete, live)
             })
         };
         let (child, answer) = within!(starter).await.unwrap();
-        assert!(within!(shutdown).await.unwrap(), "shutdown incomplete");
-        assert!(p.child_handle().exit_reason().is_some());
+        let (complete, live) = within!(shutdown).await.unwrap();
+        assert!(complete, "shutdown incomplete");
+        assert_eq!(
+            live,
+            Vec::<ActorId>::new(),
+            "the shutdown completed before these were published"
+        );
         match child {
             Some(child) => {
                 assert!(
@@ -1567,13 +1818,13 @@ async fn name_registration_race() {
                     }
                     let me = starting.actor_ref().unwrap().child_handle();
                     take_over(&holders, me.clone());
-                    match within!(starting.into_future()).await {
-                        Ok(actor) => {
+                    match (then, within!(starting.into_future()).await) {
+                        (Then::Ready, Ok(actor)) => {
                             yield_now().await;
                             assert_eq!(stop_and_wait(&actor).await, ExitReason::Normal);
                         }
-                        Err(StartError::InitFailed { pending: None, .. }) => {}
-                        Err(other) => panic!("{other:?}"),
+                        (Then::Error, Err(StartError::InitFailed { pending: None, .. })) => {}
+                        (then, other) => panic!("{then:?}: {:?}", other.map(|a| a.id())),
                     }
                     assert_ne!(
                         name.whereis().map(|a| a.id()),
