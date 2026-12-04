@@ -69,6 +69,8 @@ pub(super) struct Failure {
     pub(super) message: String,
     pub(super) origin: Option<FailureOrigin>,
     pub(super) logged: bool,
+    /// A failed first start's typed cause (`FailedToStartChild`).
+    pub(super) start_cause: Option<super::ChildStartError>,
 }
 impl Failure {
     pub(super) fn new(kind: FailureKind, message: String, origin: Option<FailureOrigin>) -> Self {
@@ -77,7 +79,12 @@ impl Failure {
             message,
             origin,
             logged: false,
+            start_cause: None,
         }
+    }
+    pub(super) fn with_start_cause(mut self, cause: super::ChildStartError) -> Self {
+        self.start_cause = Some(cause);
+        self
     }
 }
 impl std::ops::Deref for Failure {

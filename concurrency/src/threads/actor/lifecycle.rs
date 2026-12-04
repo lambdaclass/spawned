@@ -110,6 +110,10 @@ impl<A: Actor> ActorRef<A> {
             cleaned: Arc::default(),
         });
         shared.signal.meta.set_probe(probe_of(&shared));
+        // The start's label is the initial `set_label` value (design 2.4).
+        if let Some(label) = &options.label {
+            shared.signal.meta.set_label(label.clone());
+        }
         let actor_ref = ActorRef {
             shared: shared.clone(),
         };

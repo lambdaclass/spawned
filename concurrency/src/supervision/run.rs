@@ -575,7 +575,8 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                                     FailureKind::FirstStart
                                 },
                                 format!("placement failed for {}: {e}", spec.name),
-                            ),
+                            )
+                            .with_start_cause(ChildStartError::Start(e.clone().into())),
                             || Some(Event::new("Unmodelled", c, "PlacementFailed")),
                         );
                     } else {
@@ -690,11 +691,18 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
             generation,
         };
         let factory = spec.factory.clone();
+        let options = spec.options.clone();
         scope.set_bounds(spec.bounds);
+        // The attempt's one absolute deadline (design 9): the factory, the
+        // commit (rechecked there) and started() (the init timer).
+        let deadline = match spec.startup_timeout {
+            Timeout::After(timeout) => Some(Instant::now() + timeout),
+            Timeout::Infinity => None,
+        };
         let attempt_scope = scope.clone();
         let construction = async move {
             if !attempt_scope.can_start() {
-                return Err("scope closed before construction".into());
+                return Err(ChildStartError::Start(StartError::Closed));
             }
             let factory_work = AssertUnwindSafe(async move {
                 fail_point!("child.factory", async => return Err("failpoint child.factory".into()));
@@ -707,24 +715,34 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
             )
             .await
             {
-                Either::Left(_) => return Err("construction cancelled".into()),
+                Either::Left(_) => return Err(ChildStartError::Start(StartError::Closed)),
                 Either::Right((Ok(result), _)) => result,
                 Either::Right((Err(payload), _)) => {
                     let message = crate::error::panic_message(&*payload);
                     // The payload's destructor is user code (L6).
                     crate::mailbox::dispose_panic(payload);
-                    return Err(format!("factory panicked: {message}"));
+                    return Err(ChildStartError::Factory(format!(
+                        "factory panicked: {message}"
+                    )));
                 }
             };
-            let actor = match result? {
+            let actor = match result.map_err(ChildStartError::Factory)? {
                 ChildStart::Actor(actor) => actor,
                 // A factory's ignore starts nothing (OTP's `ignore`).
                 ChildStart::Ignore => return Ok(None),
             };
-            let actor_lease = attempt_scope.actor_lease().map_err(|e| e.to_string())?;
-            ActorRef::spawn_managed(actor, attempt_scope.clone(), actor_lease)
+            let actor_lease = attempt_scope
+                .actor_lease()
+                .map_err(|e| ChildStartError::Start(e.into()))?;
+            ActorRef::spawn_managed(actor, options, attempt_scope.clone(), actor_lease, deadline)
                 .map(Some)
-                .map_err(|e| e.to_string())
+                .map_err(|error| match error {
+                    // The deadline passed before the commit: nothing exists.
+                    StartError::InitTimeout { pending: None } => {
+                        ChildStartError::StartupTimeout { pending: None }
+                    }
+                    error => ChildStartError::Start(error),
+                })
         };
         let task = scope.handle.spawn(Tracked {
             future: construction,
@@ -734,44 +752,102 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
         // `Ok(None)`: the start returned `ignore` (a factory's
         // `ChildStart::Ignore`, or `Init::ignore()`, which ended the
         // instance `Normal`), which is not a failure.
+        let shutdown_timeout = spec.shutdown_timeout;
         let startup = async {
-            let Some(actor) = task
-                .await
-                .map_err(|e| format!("construction task failed: {e}"))??
+            // The factory and the commit, bounded by the deadline.
+            let constructed = match deadline {
+                Some(deadline) => {
+                    rt::timeout(deadline.saturating_duration_since(Instant::now()), task)
+                        .await
+                        .map_err(|_| {
+                            AttemptFailure::Known(ChildStartError::StartupTimeout { pending: None })
+                        })?
+                }
+                None => task.await,
+            };
+            let Some(actor) = constructed
+                .map_err(|e| {
+                    AttemptFailure::Known(ChildStartError::Factory(format!(
+                        "construction task failed: {e}"
+                    )))
+                })?
+                .map_err(AttemptFailure::Known)?
             else {
                 return Ok(None);
             };
-            match ready_scope.wait_ready().await {
+            // After the commit the instance's init timer bounds started()
+            // at the same deadline; this wait's own bound is only a
+            // backstop, one cleanup interval later.
+            let child = actor.child_handle();
+            // Ready, ended before it, or timed out by the init timer (the
+            // commitment is final at once; the instance is killed only when
+            // its started() returns, so its exit may come much later).
+            let cell = child.signal_target().startup.clone();
+            let timed_out = async move {
+                let mut version = cell.subscribe();
+                while cell.commit() != crate::start::Commit::TimedOut {
+                    if version.changed().await.is_err() {
+                        futures::future::pending::<()>().await;
+                    }
+                }
+            };
+            let ready = async {
+                match select(Box::pin(ready_scope.wait_ready()), Box::pin(timed_out)).await {
+                    Either::Left((ready, _)) => ready,
+                    Either::Right(_) => Err(String::new()),
+                }
+            };
+            let ready = match deadline {
+                Some(deadline) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    rt::timeout(left + shutdown_timeout, ready)
+                        .await
+                        .map_err(|_| {
+                            AttemptFailure::Known(ChildStartError::StartupTimeout {
+                                pending: Some(child.clone()),
+                            })
+                        })?
+                }
+                None => ready.await,
+            };
+            match ready {
                 Ok(()) => Ok(Some(actor)),
                 Err(_)
-                    if actor.child_handle().signal_target().startup.commit()
-                        == crate::start::Commit::Ignored =>
+                    if child.signal_target().startup.commit() == crate::start::Commit::Ignored =>
                 {
                     Ok(None)
                 }
-                Err(error) => Err(error),
+                Err(_) => Err(AttemptFailure::Unready(child)),
             }
         };
-        let mut startup_timed_out = false;
         let began = match select(
             Box::pin(core.admission_closed.cancelled()),
-            Box::pin(rt::timeout(spec.startup_timeout, startup)),
+            Box::pin(startup),
         )
         .await
         {
-            Either::Left(_) => Err("supervisor stopping".to_string()),
-            Either::Right((Err(_), _)) => {
-                startup_timed_out = true;
-                Err("startup deadline exceeded".to_string())
+            Either::Left(_) => Err(AttemptFailure::Known(ChildStartError::Start(
+                StartError::Closed,
+            ))),
+            Either::Right((result, _)) => result,
+        };
+        // V7: a missed deadline is a startup timeout, whether the
+        // supervisor saw it or the instance's init timer fired.
+        let startup_timed_out = match &began {
+            Err(AttemptFailure::Known(ChildStartError::StartupTimeout { .. })) => true,
+            Err(AttemptFailure::Unready(child)) => {
+                child.signal_target().startup.commit() == crate::start::Commit::TimedOut
             }
-            Either::Right((Ok(result), _)) => result,
+            _ => false,
         };
         #[cfg(feature = "failpoints")]
         let began = match began {
             Ok(Some(actor)) => {
                 let mut began = Ok(Some(actor));
                 fail_point!("child.after_ready_before_publish", async => {
-                    began = Err("failpoint child.after_ready_before_publish".to_string())
+                    began = Err(AttemptFailure::Known(ChildStartError::Factory(
+                        "failpoint child.after_ready_before_publish".to_string(),
+                    )))
                 });
                 began
             }
@@ -786,6 +862,7 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
         let ignored = matches!(began, Ok(None));
         let startup_failed = !matches!(began, Ok(Some(_)));
         let mut stuck = false;
+        let mut attempt_failure = None;
         match began {
             Ok(None) => (),
             Ok(Some(actor)) => {
@@ -1013,7 +1090,10 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                     );
                 }
             }
-            Err(error) => view.change(|v| v.snapshot.last_error = Some(error)),
+            Err(failure) => {
+                view.change(|v| v.snapshot.last_error = Some(failure.provisional()));
+                attempt_failure = Some(failure);
+            }
         }
         let startup_reason = |exit: Option<&ExitReason>| {
             if startup_timed_out {
@@ -1105,8 +1185,14 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
             });
         }
         let cleanup_failure = scope.child().and_then(|child| child.cleanup_failure());
+        // Published now: an instance that failed its start has its final
+        // answer (design 9's `Start(..)`).
+        let start_cause = attempt_failure.map(AttemptFailure::resolve);
         view.change(|v| {
             v.snapshot.last_exit = exit.clone();
+            if let Some(cause) = &start_cause {
+                v.snapshot.last_error = Some(cause.to_string());
+            }
             if cleanup_failure.is_some() {
                 v.snapshot.last_error = cleanup_failure.clone();
             }
@@ -1265,7 +1351,8 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                             FailureKind::Other
                         },
                         format!("execution group closed for {}", spec.name),
-                    ),
+                    )
+                    .with_start_cause(ChildStartError::Start(StartError::Closed)),
                     || Some(Event::new("Unmodelled", c, "GroupClosed")),
                 );
                 return false;
@@ -1280,26 +1367,35 @@ pub(super) async fn run_child<A: Actor>(spec: ChildSpec<A>, view: Arc<View<A>>, 
                 decided = "none";
             } else {
                 decided = if first_start { "start_failed" } else { "fail" };
-                let (kind, message) = if first_start {
+                let (kind, message, cause) = if first_start {
                     let snapshot = view.snapshot();
                     let cause = snapshot
                         .last_error
                         .clone()
                         .or_else(|| exit.as_ref().map(|reason| format!("exited {reason}")))
                         .unwrap_or_else(|| "unknown".into());
+                    let typed = start_cause.clone().unwrap_or_else(|| match &exit {
+                        Some(reason) => ChildStartError::Start(StartError::InitExited {
+                            reason: reason.clone(),
+                            pending: None,
+                        }),
+                        None => ChildStartError::Factory(cause.clone()),
+                    });
                     (
                         FailureKind::FirstStart,
                         format!("failed to start child {}: {cause}", spec.name),
+                        Some(typed),
                     )
                 } else {
                     (
                         FailureKind::Other,
                         format!("non-restartable child failed startup: {}", spec.name),
+                        None,
                     )
                 };
-                core.fail_record_if_open_as(child_failure(&spec, &view, kind, message), || {
-                    Some(Event::new("Decide", c, "fail"))
-                });
+                let mut failure = child_failure(&spec, &view, kind, message);
+                failure.start_cause = cause;
+                core.fail_record_if_open_as(failure, || Some(Event::new("Decide", c, "fail")));
             }
             false
         });
@@ -1430,4 +1526,51 @@ pub(super) fn snapshot_failure(
             last_error: snapshot.last_error,
         }),
     )
+}
+
+/// A failed start attempt. An instance that ended before readiness is
+/// resolved from its startup cell once published, with its final reason.
+pub(super) enum AttemptFailure {
+    Known(ChildStartError),
+    Unready(ChildHandle),
+}
+impl AttemptFailure {
+    /// The snapshot's `last_error` until the instance is published.
+    fn provisional(&self) -> String {
+        match self {
+            Self::Known(error) => error.to_string(),
+            Self::Unready(child) => Self::known_so_far(child).to_string(),
+        }
+    }
+    /// Without the published answer: the commitment and the reason as far
+    /// as they are known; `pending` while the instance has not exited.
+    fn known_so_far(child: &ChildHandle) -> ChildStartError {
+        let pending = child.exit_reason().is_none().then(|| child.clone());
+        ChildStartError::Start(
+            if child.signal_target().startup.commit() == crate::start::Commit::TimedOut {
+                StartError::InitTimeout { pending }
+            } else {
+                StartError::InitExited {
+                    reason: child.exit_reason().unwrap_or(ExitReason::Killed),
+                    pending,
+                }
+            },
+        )
+    }
+    fn resolve(self) -> ChildStartError {
+        let child = match self {
+            Self::Known(error) => return error,
+            Self::Unready(child) => child,
+        };
+        match child
+            .signal_target()
+            .startup
+            .observe(false, || child.clone())
+        {
+            crate::start::Observed::Answer(Err(error)) => ChildStartError::Start(error),
+            // Not published (its cleanup is stuck), or ready before it
+            // ended.
+            _ => Self::known_so_far(&child),
+        }
+    }
 }

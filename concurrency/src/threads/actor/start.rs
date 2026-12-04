@@ -224,7 +224,8 @@ impl<A: Actor> StartOptions<A> {
         self.name = Some(name.into());
         self
     }
-    /// A label for diagnostics (the actor thread's name).
+    /// A label for diagnostics: the initial `ctx.set_label` value
+    /// (`ActorInfo::label`) and the actor thread's name.
     pub fn label(mut self, label: impl Into<Arc<str>>) -> Self {
         self.label = Some(label.into());
         self

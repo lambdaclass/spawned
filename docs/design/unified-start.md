@@ -12,8 +12,9 @@ API-review cleanups (`send_request`, `#[non_exhaustive]` builders).
 `Name<A>`, `StartError`), 3 (prepare and one commit), 4 (inheritance; not 4.1),
 5.1-5.5 (the startup cell, disposition at publication, abandonment, answering
 with `pending`), 6 (the init timer and stuck policy), 7 (start-time names), 8
-(continuations), 9 partly (supervised `ignore`: `ChildStart::Ignore`,
-`ChildState::Ignored`, the cohort rule, the models and traces), 10 (`Mock::spawn`/`spawn_with`, `on_started`, `start_delay`, `drop_flag`,
+(continuations), 9 (supervised `ignore`: `ChildStart::Ignore`,
+`ChildState::Ignored`, the cohort rule, the models and traces;
+`ChildSpec::options`, `ChildStartError`, the absolute attempt deadline), 10 (`Mock::spawn`/`spawn_with`, `on_started`, `start_delay`, `drop_flag`,
 `TestSystem::spawn`/`start`/`spawn_mock`/`options`), 12 (migration), 4.1 (S8, scope ownership: tasks mode; see the deviations
 below), 16.2 (trace validation:
 `TraceStart.tla`, all 29 event kinds, 23 recorded scenarios, 24
@@ -21,18 +22,25 @@ recorded-trace controls; S8's polite stop and scope deadline included).
 
 **Not yet implemented** (follow-up PRs):
 
-- 9: `ChildStartError`, `ChildSpec::options` and the absolute attempt
-  deadline. Supervised `ignore` (`ChildStart::Ignore`,
-  `ChildState::Ignored`, the `Supervision.tla`/`Cohorts.tla` changes) is
-  implemented, except the `ChildInfo`/`ChildCounts` rows, which come with
-  introspection's `which_children`/`count_children`.
+- 9: the `ChildInfo`/`ChildCounts` rows of an ignored child, which come
+  with introspection's `which_children`/`count_children`.
 - 16.3-16.5: the simulator races, the fuzzer's start generator and oracles,
   the planted-bug patches of 16.5. The Loom row has one of five tests
   (`start_edge_commit_races_parent_exit_begin`).
-- `label` sets a managed actor's diagnostic name (threads mode: the thread
-  name); introspection's `set_label` (#256) does not exist yet.
 
 **Deviations, each forced by the code or by Rust:**
+
+- **Section 9.** `FailedToStartChild`'s cause is a `Box<ChildStartError>`:
+  unboxed, `StartError` (96 bytes) makes every `Result<_, SupervisorError>`
+  exceed Clippy's large-error bound. A generation is not a `start_link` from
+  an actor (the supervisor is a task, not an actor): it is a `spawn` into the
+  scope the supervisor reserved, with the spec's options, the attempt's
+  deadline rechecked in the commit and armed as the init timer. The
+  supervisor reads the init timer's `TimedOut` commitment directly and fails
+  the attempt at once, as `Start(InitTimeout)`; the instance, killed when its
+  `started()` returns, ends `Killed`. An invalid option is refused by `add()`
+  as `SupervisorError::Configuration` (the `StartError`'s text), since
+  `SupervisorError` has no `InvalidOptions`.
 
 - **S8's polite `Shutdown`** is delivered in the owner's publication
   before its link notices, not after them: a trapping member then

@@ -320,8 +320,10 @@ mod cancellation_tests {
                 entered.await.unwrap();
                 let context_owner = ActorRef::spawn_managed(
                     adapter(system.supervisor(SupervisorConfig::default()).unwrap()),
+                    crate::tasks::StartOptions::new(),
                     scope.clone(),
                     lease,
+                    None,
                 )
                 .unwrap();
                 let mut hook = adapter(system.supervisor(SupervisorConfig::default()).unwrap());

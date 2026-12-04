@@ -293,10 +293,10 @@ impl<A: Actor> StartOptions<A> {
         self.name = Some(name.into());
         self
     }
-    /// A label for diagnostics: a managed actor's diagnostic name when it
-    /// has no registered name, and the OS thread name of a
-    /// `Backend::Thread` actor. An unmanaged `Async` or `Blocking` actor has
-    /// no place to show it, and ignores it.
+    /// A label for diagnostics: the initial `ctx.set_label` value
+    /// (`ActorInfo::label`), a managed actor's diagnostic name when it has
+    /// no registered name, and the OS thread name of a `Backend::Thread`
+    /// actor.
     pub fn label(mut self, label: impl Into<Arc<str>>) -> Self {
         self.label = Some(label.into());
         self
@@ -322,6 +322,29 @@ impl<A: Actor> StartOptions<A> {
     pub fn max_native_jobs(mut self, max: usize) -> Self {
         self.max_native_jobs = Some(max);
         self
+    }
+    /// `ChildSpec::options`: an explicit group replaces the spec's.
+    pub(crate) fn take_group(&mut self) -> Option<crate::system::ExecutionGroup> {
+        match self.placement.take() {
+            Some(Placement::Group(group)) => Some(group),
+            other => {
+                self.placement = other;
+                None
+            }
+        }
+    }
+    /// `add()`'s check of a supervised child's options: they must be valid
+    /// in `group`, and name no backend.
+    pub(crate) fn validate_supervised(
+        &self,
+        group: &crate::system::ExecutionGroup,
+    ) -> Result<(), StartError> {
+        if matches!(self.placement, Some(Placement::Backend(_))) {
+            return Err(StartError::InvalidOptions(
+                "a supervised child is managed: options may name a group, not a backend",
+            ));
+        }
+        self.validate(&Placement::Group(group.clone()))
     }
     /// The checks every start makes before anything exists.
     pub(super) fn validate(&self, placement: &Placement) -> Result<(), StartError> {

@@ -354,7 +354,7 @@ async fn start_error_separates_the_cause_from_rollback_failures() {
                     rollback_failures,
                 } => {
                     assert_eq!(child, "boot");
-                    assert_eq!(cause, "factory failed");
+                    assert_eq!(cause.to_string(), "factory failed");
                     assert!(rollback_failures.is_empty());
                 }
                 other => panic!("unexpected {other:?}"),

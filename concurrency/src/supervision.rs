@@ -10,8 +10,8 @@ use crate::{
         self, ActorSystem, Admission, ExecutionGroup, Scope, ScopedTask, ShutdownUnit, SystemError,
         Tracked,
     },
-    tasks::{Actor, ActorRef},
-    ActorId, ExitReason,
+    tasks::{Actor, ActorRef, StartOptions},
+    ActorId, ChildHandle, ExitReason, StartError, Timeout,
 };
 use futures::{
     future::{select, BoxFuture, Either},
@@ -283,7 +283,8 @@ pub enum SupervisorError {
     #[error("failed to start child {child}: {cause}")]
     FailedToStartChild {
         child: String,
-        cause: String,
+        /// Boxed: it keeps `SupervisorError` small.
+        cause: Box<ChildStartError>,
         rollback_failures: Vec<String>,
     },
     /// A child's cleanup got stuck during the initial start (S2).
@@ -293,6 +294,27 @@ pub enum SupervisorError {
         cause: String,
         rollback_failures: Vec<String>,
     },
+}
+
+/// Why a supervised child's start attempt failed (design section 9): the
+/// cause of [`SupervisorError::FailedToStartChild`], and the dynamic
+/// supervisor's `FailedToStart`.
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum ChildStartError {
+    /// The factory returned an error or panicked.
+    #[error("{0}")]
+    Factory(String),
+    /// Stage 1 refused the instance (placement, name, closed group) or
+    /// stage 2 failed it: `InitFailed`, `InitExited`, and `InitTimeout`
+    /// when the attempt's deadline expired after the commit.
+    #[error(transparent)]
+    Start(StartError),
+    /// The attempt's absolute deadline (`startup_timeout`) passed during
+    /// the factory or before the commit (`pending: None`, nothing was
+    /// created), or the instance did not finish its start within it.
+    #[error("startup deadline exceeded")]
+    StartupTimeout { pending: Option<ChildHandle> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -527,9 +549,10 @@ pub struct ChildSpec<A: Actor> {
     group: ExecutionGroup,
     factory: Factory<A>,
     restart: RestartMode,
-    startup_timeout: Duration,
+    startup_timeout: Timeout,
     shutdown_timeout: Duration,
     bounds: crate::reply::jobs::Bounds,
+    options: StartOptions<A>,
 }
 impl<A: Actor> ChildSpec<A> {
     /// Create a permanent child with five-second startup and shutdown limits.
@@ -557,9 +580,10 @@ impl<A: Actor> ChildSpec<A> {
                 })
             }),
             restart: RestartMode::Permanent,
-            startup_timeout: Duration::from_secs(5),
+            startup_timeout: Timeout::After(Duration::from_secs(5)),
             shutdown_timeout: Duration::from_secs(5),
             bounds: Default::default(),
+            options: StartOptions::new(),
         }
     }
     /// Override `Actor::MAX_OUTSTANDING` (deferred credits per instance,
@@ -579,9 +603,27 @@ impl<A: Actor> ChildSpec<A> {
         self.restart = restart;
         self
     }
-    /// Limit construction plus readiness for each attempt (default: five seconds).
-    pub fn startup_timeout(mut self, timeout: Duration) -> Self {
-        self.startup_timeout = timeout;
+    /// Bound each whole attempt: the factory, the commit and `started()`
+    /// (default: five seconds; `Timeout::Infinity` allowed). The attempt
+    /// takes one absolute deadline when it begins: expiry in the factory or
+    /// before the commit is `ChildStartError::StartupTimeout`; after the
+    /// commit the instance's init timer fires at the same instant (or at
+    /// `options`' `init_timeout`, if earlier), `Start(InitTimeout)`.
+    pub fn startup_timeout(mut self, timeout: impl Into<Timeout>) -> Self {
+        self.startup_timeout = timeout.into();
+        self
+    }
+    /// Start options for every generation: a name (registered atomically
+    /// with each start and released at each death), a label, an
+    /// `init_timeout`, per-instance bounds. A `group` replaces the
+    /// positional group; a `backend` is refused by `add()` (a supervised
+    /// child is always managed). `ChildSpec::max_outstanding` and
+    /// `max_native_jobs` take precedence over the options' bounds.
+    pub fn options(mut self, mut options: StartOptions<A>) -> Self {
+        if let Some(group) = options.take_group() {
+            self.group = group;
+        }
+        self.options = options;
         self
     }
     /// Limit each generation's cleanup before failing the tree (default: five

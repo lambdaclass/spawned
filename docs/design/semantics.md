@@ -724,7 +724,12 @@ any reason (factory error or panic, panic or stop in `started()`, a missed
 whatever the restart type, with no retry, as OTP's `start_children` returns
 `failed_to_start_child`: the started children roll back in reverse order and
 `start()` returns `SupervisorError::FailedToStartChild` only after the
-rollback (every child terminal, or `Failed` once its cleanup is stuck). A
+rollback (every child terminal, or `Failed` once its cleanup is stuck), with
+a typed `ChildStartError`. `startup_timeout` is one absolute deadline per
+attempt (unified start, section 9): it bounds the factory, is rechecked in
+the commit (past it, nothing is created: `StartupTimeout`), and then arms
+the instance's init timer (`Start(InitTimeout)`, the instance killed when
+`started()` returns). A
 ready child's exit while later siblings start is recorded and processed under
 the strategy once the tree commits ready, as OTP handles the queued `'EXIT'`
 after `init`; if the start aborts, it is part of the rollback. A replacement
@@ -735,6 +740,7 @@ Checked by: `Supervision!ReadyMeansAllStarted`, `Supervision!RestartFollowsPolic
 `otp_exit_signals::first_start_failure_aborts_start_whatever_the_restart_type`, `ready_child_exit_during_startup_is_processed_afterwards`, `start_returns_its_error_after_rollback`,
 [`exit_signals_sim::ready_child_exit_races_the_tree_commit`][exit_signals_sim],
 `transient_startup_timeout_retries_after_actual_cleanup`, `normal_pre_ready_exit_records_real_cause_and_fails_transient_startup`,
+`supervised_start::{deadline_in_the_factory_is_a_startup_timeout, the_commit_refuses_after_the_deadline, the_deadline_arms_the_init_timer, an_earlier_init_timeout_wins_over_the_deadline, causes_are_typed}`,
 `transient_replacement_exiting_before_readiness_is_retried`, [`supervision_trace::trace_replacement_exiting_before_readiness_is_retried`][supervision_trace],
 `failed_factories_cancel_owned_helpers_before_retry_and_catch_panics`,
 [`cancellation_safety::supervisor_start_is_cancel_safe`][cancellation_safety],
