@@ -175,6 +175,9 @@ struct Driver {
     settled_starts: usize,
     /// Instances of refused starts (nothing of them may ever run).
     refused: Vec<usize>,
+    /// Parents of applied start failures still alive after their current
+    /// handler (fenced): only these are judged by X8's must-die check.
+    fenced_alive: std::collections::HashSet<ActorId>,
 }
 
 /// nonce, timeout (None: unbounded), elapsed, outcome.
@@ -523,6 +526,7 @@ impl Driver {
             waiters: Vec::new(),
             settled_starts: 0,
             refused: Vec::new(),
+            fenced_alive: std::collections::HashSet::new(),
         };
         driver.new_system();
         driver
@@ -1919,6 +1923,16 @@ impl Driver {
                 .iter()
                 .flat_map(|l| [l.a.id(), l.b.id()])
                 .chain(s.uncertain.iter().copied())
+                // Likewise a watcher: a later unit's exit is its `Down`,
+                // whose handler may panic (an armed `DOWN_PANIC`). A
+                // `start_monitor` makes its parent one.
+                .chain(s.monitors.iter().map(|m| m.watcher))
+                .chain(
+                    s.starts
+                        .iter()
+                        .filter(|r| r.verb == Verb::Monitor)
+                        .filter_map(|r| r.parent.as_ref().map(ChildHandle::id)),
+                )
                 .collect()
         };
         let units: Vec<Vec<usize>> = {
@@ -1959,10 +1973,12 @@ impl Driver {
                                     .map(|&m| {
                                         let x = &s.insts[m];
                                         format!(
-                                            "w{m}({}: stop {:?} drop {:?})",
+                                            "w{m}({}: stop {:?} drop {:?} reason {:?} returned {:?})",
                                             x.slot.as_deref().unwrap_or("-"),
                                             x.stopped_begin,
-                                            x.dropped
+                                            x.dropped,
+                                            x.handle.as_ref().and_then(|h| h.exit_reason()),
+                                            x.returned
                                         )
                                     })
                                     .collect::<Vec<_>>()
@@ -2532,6 +2548,37 @@ impl Driver {
                 rt::sleep(Duration::from_millis(10)).await;
             }
         }
+        // An applied `InitExited` ends the parent after its current handler
+        // (a long sleep, say): fence it until that handler is over.
+        let applied: Vec<ActorId> = {
+            let s = self.world.lock();
+            s.starts
+                .iter()
+                .filter(|r| r.verb == Verb::Link && r.waited)
+                .filter(|r| {
+                    matches!(&r.answer, Some(StartAns::Exited { reason, pending: false })
+                        if *reason != ExitReason::Normal)
+                })
+                .filter_map(|r| r.parent.as_ref().map(ChildHandle::id))
+                .collect()
+        };
+        self.fenced_alive.clear();
+        for parent in applied {
+            let Some(paref) = self.find(parent) else {
+                continue;
+            };
+            let mut alive = false;
+            for _ in 0..5 {
+                alive = self.fence(&paref).await;
+                if !alive {
+                    break;
+                }
+                rt::sleep(Duration::from_millis(10)).await;
+            }
+            if alive {
+                self.fenced_alive.insert(parent);
+            }
+        }
     }
 
     /// Unified start, once everything settled (design 16.4): each start's
@@ -2705,10 +2752,14 @@ impl Driver {
                     &r.answer,
                     Some(StartAns::Exited { reason, pending: false }) if *reason != ExitReason::Normal
                 );
-                if applied && !trapping && r.parent_settled && parent.exit_reason().is_none() {
+                if applied
+                    && !trapping
+                    && r.parent_settled
+                    && self.fenced_alive.contains(&parent.id())
+                {
                     self.violate(
                         "X8: a non-Normal InitExited spared its waiting non-trapping parent",
-                        format!("w{w} {:?}", r.answer),
+                        format!("w{w} {:?} (parent {}, child causes {} -> {causes}, parent causes {} -> {parent_causes})", r.answer, self.world.lock().name(parent.id()), r.causes, r.parent_causes),
                     );
                 }
             }

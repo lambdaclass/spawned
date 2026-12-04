@@ -939,11 +939,11 @@ replays from the input alone.
 | Part | Contents |
 |---|---|
 | Schedule | `Random` (seeded walk), `Pct { d = 1..4, k = 1..4000 }` (one PCT run) or `Canonical` (smallest ready task), all from `sim::explore` |
-| Actors | spawn unmanaged (`spawn`), managed (`with_options(&group)` an async group of up to three systems) or `start_link`; hooks that sleep (virtual time) or panic in `started()`, `stopped()` or the state destructor |
+| Actors | every start verb (`spawn`, `start`, `start_link`, `start_monitor`) with any placement (default, an async group of up to three systems, `Backend::Async`, `placement_of` the parent), an optional start-time name (three per run), an optional `init_timeout` (10 ms-3.8 s), waited or abandoned (see "Unified start" below); hooks that sleep (virtual time) or panic in `started()`, `stopped()` or the state destructor; `started()` returns ready, `continue_with`, `error`, `ignore` or `stop(reason)`, or panics, and may set the trap flag first |
 | Messages | `send` (by `ActorRef` or `Recipient`), requests inline or in their own task with no or any timeout; handler commands: no-op, panic, sleep, stop self with any `ExitReason`, send a `Note`, link, unlink, monitor, trap exits, register a name, stop another actor |
 | Signals | link, unlink, monitor, demonitor and `trap_exit` from outside; `stop`, `shutdown`, `stop_with_reason(Kill/Panic)` |
 | Timers and time | `send_after`, `send_interval`, cancel; advance virtual time; yield |
-| Supervision | trees of up to four children, workers or nested supervisors (two levels), every strategy and restart mode, budgets (`max_restarts` 0-6, window 50 ms-131 s), backoff with or without jitter (fixed seed), startup and shutdown timeouts; per-generation factory errors, factory panics and hook failures; crash or stop the current generation, stop a nested supervisor, stop or shut down a root |
+| Supervision | trees of up to four children, workers or nested supervisors (two levels), every strategy and restart mode, budgets (`max_restarts` 0-6, window 50 ms-131 s), backoff with or without jitter (fixed seed), startup and shutdown timeouts; per-generation factory errors, factory panics, factory `ChildStart::Ignore` and hook failures (the worker's `started()` outcomes included); crash or stop the current generation, stop a nested supervisor, stop or shut down a root |
 | Systems | create systems and async groups, `shutdown(deadline)` (generous, short, or after quiescing with an order check), drop a system |
 
 Only `Backend::Async`, async groups and supervisors run: the simulator has
@@ -976,13 +976,21 @@ oracle's name, so shrinking can match it):
 | V1, V2 (restart decisions) | In a flat root tree, every replacement follows either the slot's own attempt ending in a way its mode restarts (failed or unpublished attempt, any exit for Permanent, an abnormal one for Transient), or an upstream sibling's attempt ending after the previous attempt began (any sibling for OneForAll, an earlier one for RestForOne). An instance nothing but its supervisor could have stopped needs the second |
 | V1, V2, V5 (required restarts) | In a flat root tree the driver never closed and that did not fail, once teardown finds it settled: every published Permanent instance, and every published Transient one that exited abnormally, has a successor, and so does every running, non-Temporary sibling in its cohort (later siblings for RestForOne, all for OneForAll). A missing restart is an exhausted budget that failed to fail the supervisor |
 | V5 (exhaustion) | A "restart budget exhausted" failure happens only when, at some moment between the exhausting child's last attempt and the tree's last grant, the grants in the window plus one reservation per sibling reach `max_restarts` |
-| V6 | OneForOne: the virtual time from the end of an attempt to the next factory call is the backoff bound for the child's failure streak (from zero through it with jitter, plus 10 ms and a quarter of the bound for clock creep); the streak counts restarts and resets after a generation that stayed ready for `stable_after` (an interval when stability is within 1 ms of the threshold) |
-| V4, V9 | `current()` never returns an exited generation; a finished supervisor has every child `Stopped` or `Failed`, no live generation, and runs no factory afterwards; children stop in reverse declaration order |
+| V6 | OneForOne: the virtual time from the end of an attempt (its generation's end, owned members included: S8) to the next factory call is the backoff bound for the child's failure streak (from zero through it with jitter, plus 10 ms and a quarter of the bound for clock creep); the streak counts restarts and resets after a generation that stayed ready for `stable_after` (an interval when stability is within 1 ms of the threshold) |
+| V4, V9 | `current()` never returns an exited generation; a finished supervisor has every child `Stopped`, `Failed` or `Ignored`, no live generation, and runs no factory afterwards; children stop in reverse declaration order |
 | S1-S4 | A complete system shutdown leaves no managed actor running and no coordinator failure; a shut-down system admits nothing; targets stop in reverse admission order |
 | M5, S3, S5 | After teardown: every actor state dropped, no registered name left, and the simulator's task count back to its starting value |
 | M6 (panic injection) | Every injected-fault payload (message, reply, job result, `done` captures, emit, helper locals, panic payload) is destroyed exactly once: never leaked, never twice |
 | L6 (panic injection) | A payload destructor that panics on its owner's own task (a queued message at the death point, a fenced or cancelled job's result, `done` or emit, a reply payload outside the actor's own `reply()` call) is that actor's recorded `cleanup_failure()`; with one stop request as the only cause, the published reason is still the requested one (X8 no longer excuses destructor panics) |
 | R1, R6 (panic injection) | Every `Fx` request resolves exactly once, deferred ones included (unbounded deadline; collected at a fence once resolved, at the latest after teardown): `Ok` with its own nonce, `ActorStopped`/`NoProc`, `RequestTimeout` not before its timeout, or `ReplyDropped`/`Overloaded` only for a deferred reply |
+| S7 (placement, unified start 4) | A committed start runs (`info().placement`) in its explicit placement, else in its parent's for `start_link`/`start_monitor`, else unmanaged `Async`: a plain start never inherits |
+| L8, S7, S9 (commit invisibility, 3) | A stage-1 refusal drops the prepared state in the call, never runs a hook, registers no name, and has its cause: `ParentExited` only for a link or monitor whose parent's exit may have begun, `Closed` only into a shut or dropped system (or an owner's closed scope), `AlreadyStarted` only with a live committed holder of the name; no other stage-1 error |
+| L8, L9 (readiness final, 2.3-2.5) | `Started` (from the waiter or `ready()`) only after `started()` returned ready; `ready()` after teardown answers what the waiter got; a failure without `pending` is answered after publication (state dropped, exit published, name free); a start nothing else disturbed answers its plan's row (error, ignore, stop reason, panic, or `InitTimeout` when the timeout is shorter than the hook's sleep; no prediction within 100 ms of it); no handler and no `stopped()` after `started()` returned error, ignore or stop |
+| L10 (continuation first, 8) | The continuation of `continue_with` is the instance's first turn, before any mailbox entry, and runs once |
+| X8 (notice disposition, 5.2) | A `start_monitor` waiter that consumed a failure leaves no `Down`, an abandoned one's parent gets exactly one with the child's reason, never two for one start; a `start_link` waiter that consumed a failure leaves no `Exit` (and suppresses the edge's notice for any other `link` of the pair); a timed-out, failed, ignored or `Normal` start never stops a waiting standalone parent whose only stop cause is that link, and a non-`Normal` `InitExited` does stop a non-trapping one |
+| S9 (names, 5.2, 7) | A committed name resolves to its holder from the commit, is never committed while an earlier holder's state is alive, still names its holder in the holder's state destructor, and no longer names it when the parent handles its `Exit` or `Down` |
+| S8 (generation end, 4.1) | A `start_link` child of a supervised generation in the parent's system is owned: the slot's next attempt starts only after the previous generation's owned members (transitively) are dropped, and V6 measures from there; an owned child's `Shutdown` or `Killed` from its owner's scope is not a link reason (X3) |
+| V1 (`ignore`, 9) | OneForOne: an attempt that ended in `ignore` (factory `ChildStart::Ignore` or an instance whose startup committed `Ignored`) is never restarted |
 
 Order checks run only after quiescing (timers cancelled, requests collected,
 every actor fenced, no child starting or backing off) and when every
@@ -1037,11 +1045,12 @@ for `Supervision.tla`, OneForAll and RestForOne, cohort actions only, for
 
 #### Panic injection
 
-The fuzz target reads its input in the fault format (`Format::Faults`): an
+The fault format (`Format::Faults`) adds fault steps: an
 operation whose 4-byte discriminant is `7 (mod 8)` is a fault step instead,
 and everything else decodes as before, so the committed seeds and the older
 regressions (`Format::Base`, `decode`, `assert_passes`, `repro --base`) keep
-their meaning. Fault steps arm entry points (`FaultOp::Arm`, each site about
+their meaning. The fuzz target reads the start format (`Format::Start`, see
+"Unified start" below), which has the fault steps too. Fault steps arm entry points (`FaultOp::Arm`, each site about
 one time in four), send or request `Fx` commands (answer, defer, answer or
 drop deferred tokens, start a job, panic, spawn a helper) and arm `Fx`
 timers. Payloads are `Bomb`s: armed when their site was armed at creation,
@@ -1117,6 +1126,45 @@ CI (`fuzz.yml`) runs rustfmt, clippy and the harness tests (seeds,
 regressions, generated inputs) and a 60 s single-process smoke run on pull
 requests that touch `rt`, `concurrency`, `macros` or `fuzz`; longer
 campaigns are `workflow_dispatch` only. There is no scheduled run.
+
+#### Unified start
+
+The fuzz target decodes its input in the start format (`Format::Start`,
+`decode_start`, `assert_passes_start`, the default of `repro`; `--faults`
+and `--base` pick the older ones). It is the fault format plus fields
+decoded only in it (`scenario::Ext`, which decodes to its default in the
+older formats, so their inputs keep their meaning): a spawn's verb,
+placement, parent, start-time name, `init_timeout` and whether the wait is
+abandoned (dropping the `Starting`); the `started()` outcome and trap flag
+of a worker's hooks; and a supervisor child's per-generation
+`ChildStart::Ignore` mask. An older input's spawn decodes to what it
+did before: unmanaged or managed `spawn`, or an abandoned `start_link`.
+
+A waited start's answer is collected by a task of its own (a caller's
+context: no injected fault goes off there) and checked at the next fence;
+`ready()` of every instance is read after teardown. Start-time names are
+`fz-start-<run>-<0..2>`, with the run's number in the process, so runs on
+parallel threads (the corpus tests) never share one. The oracles are in the
+table above (S7, L8-L10, X8, S9, S8, V1 `ignore`). Their predictions skip
+what the driver cannot know: a parent's trap flag before its own `started()`
+returned (it may set it), a trap flag or link changed inside a handler, an
+unlinked start edge, and a supervised parent's uncounted supervisor stops.
+
+Each start oracle was checked against a planted bug in `concurrency/`
+(reverted after the run): 240 s from the seeds alone, 8 jobs (first crash
+in seconds after fuzzing began). Every crash of the three smallest sets
+(invisibility, containment, generation end) passes again without the bug.
+
+| Oracle | Planted bug | Fired | First crash |
+|---|---|---|---|
+| Placement inheritance (S7) | `parent_parts` passes the parent's backend, not its group | S7 (2466 of 2469 crashes) | 1 s |
+| Commit invisibility (L8) | a `start_link` refused with `ParentExited` registers its name and leaks the guard | "a refused start's name is registered" | 13 s |
+| Readiness final (L8, L9) | `Init::ignore()` commits as ready | L9 handler/`stopped()` after a failure; "Started without started() returning ready" (waiter and `ready()`) | 0 s |
+| Notice disposition (X8) | a waiting `start_monitor`'s `Down` is delivered, not diverted | "a Down for a start_monitor whose waiter consumed the failure" | 0 s |
+| Timeout containment (X8) | a `TimedOut` link notice is no longer diverted for a non-trapping parent | "a contained start failure stopped its waiting parent" | 10 s |
+| Names (S9) | the start-time name is released at D, before destruction | "released before its holder's state was dropped" | 0 s |
+| Continuation first (L10) | the continuation is queued behind the mailbox | "a turn ran before the continuation" | 1 s |
+| S8 generation end | an owned child holds no lease on its owner's scope | V9 "left a live generation", V3 "replacement constructed while an earlier generation was alive" (the owned child counts under its generation's slot) | 3 s |
 
 #### Release fuzz campaign
 
