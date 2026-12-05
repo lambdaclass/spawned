@@ -1296,6 +1296,20 @@ harness false positive (regression `untrapped_shutdown_after_late_trap`, the
 script's 51-byte minimization; see the table below). No framework bug. With
 the oracle fixed, a re-triage (`-T`) of all nine reproduces none.
 
+**0.9.0 release campaign** (2026-12-04, fede, 4 h, 8 workers pinned to
+eight cores, at `9d9e97f1`, whose library is the 0.9.0 gate commit
+`8a9ace9d`'s): 59.8 million executions (median 530 per second, 220-820 in 90% of the minutes), edge coverage
+18,561 at the end (feature count 106,366), corpus 10,011 inputs reduced to
+7,136 (29 MB). 27 failing inputs, seven distinct failures, all oracle false
+positives, mostly in the unified-start oracles of #338 on their first long
+run; no framework bug. libFuzzer logged each one as "deadly signal" with no
+panic message: `fuzz_one` prints the verdict and calls `abort()` (SIGABRT),
+the panic hook is silenced, and fork mode drops the child's output. Replay
+an artifact with `repro` (or the fuzz binary with `-runs=1`) to see the
+verdict. None reproduces on v0.8.0's target, whose input format differs.
+With the oracles fixed (rows "0.9.0 campaign" below, each with the script's
+minimized regression), a re-triage (`-T`) of all 27 reproduces none.
+
 The script exits non-zero when any failure reproduces, or when a replay is
 unresolved: `repro` hung past `REPRO_TIMEOUT` (900 s) or died without an
 oracle verdict (a crash outside the oracles is a failure too). Triage each one as a
@@ -1335,6 +1349,12 @@ input and, for random schedules, its tape:
 | livelock | a nested subtree that restarts more slowly than its parent's budget refills retries forever; the start is now bounded at 30 s |
 | V5 exhaustion | the oracle measured the window at the end of the exhausting child's last attempt, but a collateral OneForAll child reserves only after its round's cleanup, and a superseding round (a sibling's failed rebuild) makes it reserve again later; the oracle now takes the most grants at any moment up to the tree's last grant (`budget_reserved_after_round`) |
 | L4 (release campaign) | an actor panicked, then an untrapped `Shutdown` replaced the reason during `stopped()` (allowed for a non-trapping actor), but the oracle took the driver's later `trap_exit(true)` on the exited actor as its flag; a trap flag set on an exiting or exited actor is now unknown (`untrapped_shutdown_after_late_trap`) |
+| L4 (0.9.0 campaign) | a handler cleared the trap flag that `started()` had set; a handler panic, then the dropped system's untrapped `Shutdown` replaced the reason (allowed), but the oracle read the stale `InitHooks::trap` record; a trap flag a handler changed is now unknown (`handler_trap_then_late_shutdown`) |
+| L8 plan (0.9.0 campaign) | an owned (S8) child of a supervised generation was still in `started()` when its supervisor stopped the generation: the scope gate closed (row 9, `Shutdown`) or the scope deadline killed it (row 2, `Killed`), as design 4.1 says; supervisor stops are not counted causes, so the plan predicted `Started`. Such starts are no longer judged against their plan (`owned_start_gate_closed_by_supervisor`, `owned_start_killed_at_scope_deadline`) |
+| L8 `ParentExited` (0.9.0 campaign) | the system's shutdown killed a supervised parent waiting on a `start_monitor`, which abandons the wait (design 5.3); the oracle found the parent through `targets()`, which drops a generation once its system shuts down, and saw no exit begun. It now reads the parent's own ref (`supervised_parent_killed_while_child_starts`) |
+| X8 (0.9.0 campaign) | an abandoned `start_monitor`'s `Down` is built after publication and delivered after the cell lock is released (design 5.2 step 6); the parent answered the first fence just before handling it. The `Down` stays owed for up to five fences 10 ms apart, as X1 waits (`abandoned_monitor_down_after_fence`) |
+| S2 (0.9.0 campaign) | during ordered shutdown an earlier unit's job finished and its injected `done` panic ended it on its own while the coordinator waited on a later unit; any injected panic on an actor's own turn now excuses the unit, as a `Down`-handler panic did (`job_panic_during_ordered_shutdown`) |
+| V5 (0.9.0 campaign) | a Permanent child died after the last settle check and before teardown stamped the trees settled; the supervisor restarted it after backoff, after V5 judged. `settled` is the tick of the last observation that found the trees settled, and a slot still running a published instance is not settled (`exit_after_settled_stamp`) |
 
 ## Scope
 

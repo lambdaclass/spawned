@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- 0.9.0 release fuzz campaign (4 h, 8 workers on fede): 27 failing inputs,
+  seven distinct failures, all oracle false positives; no framework bug.
+  Every artifact was an oracle verdict followed by the harness's deliberate
+  `abort()` (libFuzzer's "deadly signal"). Fixed in the harness, each with a
+  regression in `fuzz/tests/`: L4 read a trap flag a handler had since
+  changed (`handler_trap_then_late_shutdown`); L8 judged the plan of an
+  owned start whose supervised generation was stopped or killed at its scope
+  deadline (`owned_start_gate_closed_by_supervisor`,
+  `owned_start_killed_at_scope_deadline`) and missed a supervised parent's
+  kill when checking `ParentExited`
+  (`supervised_parent_killed_while_child_starts`); X8 took the first fence
+  after publication as conclusive for an abandoned monitor's `Down`
+  (`abandoned_monitor_down_after_fence`); S2 did not excuse a unit that
+  crashed on its own during ordered shutdown
+  (`job_panic_during_ordered_shutdown`); V5 judged restarts from a settle
+  stamp taken after a death the supervisor had not handled
+  (`exit_after_settled_stamp`). Test-only.
+
 - Test fix: `supervision_trace::trace_unpublished_generation_killed_or_stuck`
   waited for `generation == 2` before shutting the supervisor down, but the
   counter is bumped when the attempt is reserved, before construction; under

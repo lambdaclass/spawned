@@ -353,6 +353,7 @@ impl Worker {
                     {
                         let mut s = world.lock();
                         s.insts[instance].panicked = true;
+                        s.insts[instance].turn_panicked = true;
                         if let Some(id) = s.insts[instance].id {
                             s.stoppable(id);
                         }
@@ -474,6 +475,7 @@ impl Handler<Fx> for Worker {
                 {
                     let mut s = self.world.lock();
                     s.insts[self.instance].panicked = true;
+                    s.insts[self.instance].turn_panicked = true;
                 }
                 inject_panic(&self.world, self.faults, "fuzz: injected handler panic");
             }
