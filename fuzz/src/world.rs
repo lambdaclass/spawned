@@ -119,9 +119,10 @@ pub struct Inst {
     pub init_trap: bool,
     /// The instance whose scope owns it (S8, a `start_link` child).
     pub owner: Option<usize>,
-    /// A `Down` handler of it panicked (an armed `DOWN_PANIC`): a stop
-    /// out of the shutdown order (S2, V9).
-    pub down_panicked: bool,
+    /// A panic was injected on one of its turns (a handler, a `Down`
+    /// handler, a job's `done` callback): it stops on its own, out of the
+    /// shutdown order (S2, V9).
+    pub turn_panicked: bool,
 }
 
 /// A start's answer, by the waiter or `ready()` (design 2.5, 5.5).
@@ -233,6 +234,12 @@ pub struct StartRec {
     /// commit's had been recorded for it or its parent, and the parent had
     /// not published its exit (its plan then decides the result).
     pub quiet: Option<bool>,
+    /// Owned (S8) under a supervised generation: its supervisor closes the
+    /// generation's scope gate when it stops or replaces the generation, so
+    /// a ready commit fails as row 9 (`Shutdown`), and the scope deadline
+    /// kills the members transitively (row 2, `Killed`). Neither is a stop
+    /// cause the driver records (design 4.1), so no plan predicts the result.
+    pub closable: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -325,6 +332,9 @@ pub struct State {
     /// Actors whose trap flag or links changed inside a handler: their
     /// propagation is not predicted.
     pub uncertain: HashSet<ActorId>,
+    /// Actors whose trap flag a handler changed (`Cmd::Trap`): the driver's
+    /// record of the flag is stale from then on (L4).
+    pub handler_trap: HashSet<ActorId>,
     /// Actors something may have stopped (direct stop, injected panic,
     /// link, system shutdown).
     pub may_stop: HashSet<ActorId>,
@@ -766,7 +776,8 @@ impl Actor for Worker {
         let causes = |s: &State, id: ActorId| s.causes.get(&id).copied().unwrap_or(0);
         if let Some(i) = s.starts.iter().position(|r| r.instance == self.instance) {
             let r = &s.starts[i];
-            let quiet = causes(&s, id) == r.causes
+            let quiet = !r.closable
+                && causes(&s, id) == r.causes
                 && r.parent.as_ref().is_none_or(|p| {
                     causes(&s, p.id()) == r.parent_causes && p.exit_reason().is_none()
                 });
@@ -851,6 +862,7 @@ impl Worker {
         {
             let mut s = self.world.lock();
             s.insts[self.instance].panicked = true;
+            s.insts[self.instance].turn_panicked = true;
             s.stoppable(ctx.id());
         }
         inject_panic(&self.world, self.faults, what);
@@ -958,7 +970,11 @@ impl Handler<Do> for Worker {
             match msg.act {
                 Act::Noop => {}
                 Act::Panic => {
-                    self.world.lock().insts[self.instance].panicked = true;
+                    {
+                        let mut s = self.world.lock();
+                        s.insts[self.instance].panicked = true;
+                        s.insts[self.instance].turn_panicked = true;
+                    }
                     inject_panic(&self.world, self.faults, "fuzz: injected handler panic");
                 }
                 Act::Sleep(d) => rt::sleep(d).await,
@@ -986,6 +1002,7 @@ impl Handler<Do> for Worker {
                 }
                 Act::Trap(on) => {
                     self.uncertain(ctx.id(), None);
+                    self.world.lock().handler_trap.insert(ctx.id());
                     ctx.trap_exit(on);
                 }
                 Act::Register(name) => {
@@ -1038,9 +1055,6 @@ impl Handler<Down> for Worker {
             s.names.get(&down.actor).cloned()
         };
         self.released_before_notice(down.actor, name);
-        if self.faults & site::DOWN_PANIC != 0 {
-            self.world.lock().insts[self.instance].down_panicked = true;
-        }
         self.handler_fault(site::DOWN_PANIC, ctx, "fuzz: injected Down handler panic");
         __reply.reply(());
     }

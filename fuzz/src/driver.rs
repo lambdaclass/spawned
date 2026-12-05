@@ -13,9 +13,9 @@ use spawned_concurrency::{
     introspection::Placement as Placed,
     registry,
     supervision::{
-        Backoff, ChildSpec, ChildStart, ChildStartError, ChildState, FactoryContext, RestartMode,
-        SupervisedChild, SupervisedSupervisor, Supervisor, SupervisorBuilder, SupervisorConfig,
-        SupervisorError, SupervisorSpec, SupervisorStrategy,
+        Backoff, ChildSnapshot, ChildSpec, ChildStart, ChildStartError, ChildState, FactoryContext,
+        RestartMode, SupervisedChild, SupervisedSupervisor, Supervisor, SupervisorBuilder,
+        SupervisorConfig, SupervisorError, SupervisorSpec, SupervisorStrategy,
     },
     system::{ActorSystem, ExecutionGroup, ShutdownReport},
     tasks::{
@@ -159,6 +159,9 @@ struct Driver {
     /// Actors whose trap flag the driver changed after their exit began:
     /// the flag a late signal saw is unknown (L4 only).
     trap_unknown: std::collections::HashSet<ActorId>,
+    /// Tick at which `settle_supervisors` last found every tree settled:
+    /// V1, V2 and V5 judge the restarts required up to it.
+    settled_at: Option<u64>,
     handles: HashMap<ActorId, ChildHandle>,
     first_exit: HashMap<ActorId, ExitReason>,
     /// Reason of a driver `Op::Stop` that reached a live actor (X8).
@@ -546,6 +549,7 @@ impl Driver {
             owners: HashMap::new(),
             traps: HashMap::new(),
             trap_unknown: std::collections::HashSet::new(),
+            settled_at: None,
             handles: HashMap::new(),
             first_exit: HashMap::new(),
             requested: HashMap::new(),
@@ -1301,6 +1305,7 @@ impl Driver {
                 hooks,
                 answer_op: None,
                 quiet: None,
+                closable: owned && slot.is_some(),
             });
             s.starts.len() - 1
         };
@@ -2001,14 +2006,16 @@ impl Driver {
                 .chain(s.uncertain.iter().copied())
                 .collect()
         };
-        // A watcher stops early only if a `Down` (a later unit's exit, say)
-        // made its handler panic: such a unit is excused from stopping in
+        // A unit stops early on its own when a panic was injected on one of
+        // its turns: a `Down` handler (a later unit's exit, say), a handler,
+        // or a job's `done` callback still running while the coordinator
+        // waits for a later unit. Such a unit is excused from stopping in
         // order, and still witnesses when it finished.
         let excused: Vec<bool> = {
             let s = self.world.lock();
             units
                 .iter()
-                .map(|u| u.iter().any(|&i| s.insts[i].down_panicked))
+                .map(|u| u.iter().any(|&i| s.insts[i].turn_panicked))
                 .collect()
         };
         let units: Vec<Vec<usize>> = {
@@ -2182,38 +2189,57 @@ impl Driver {
     /// Supervisors not mid-transition (no child starting, backing off or
     /// stopping) within 15 s of virtual time.
     async fn settle_supervisors(&mut self) -> bool {
+        // A slot still `Running` an instance that already published its
+        // exit is not settled either: its supervisor has not handled the
+        // exit yet (it may wait for the instance's owned members, S8, then
+        // back off). If only that is left at the bound, the tree counts as
+        // settled, so V5 still reports a supervisor that never handles it.
+        let mut stale = false;
         for _ in 0..300 {
-            let mut busy = false;
+            let mut snapshots: Vec<ChildSnapshot> = Vec::new();
             for root in &self.roots {
                 for slot in &root.slots {
-                    let state = match slot {
-                        Slot::Worker(c) => c.snapshot().state,
-                        Slot::Nested(n) => n.snapshot().state,
-                    };
-                    busy |= !matches!(
-                        state,
-                        ChildState::Running
-                            | ChildState::Stopped
-                            | ChildState::Failed
-                            | ChildState::Ignored
-                    );
+                    snapshots.push(match slot {
+                        Slot::Worker(c) => c.snapshot(),
+                        Slot::Nested(n) => n.snapshot(),
+                    });
                 }
             }
             let nested: Vec<SupervisedChild<Worker>> =
                 self.world.lock().nested.values().cloned().collect();
-            for c in &nested {
-                busy |= !matches!(
-                    c.snapshot().state,
+            snapshots.extend(nested.iter().map(|c| c.snapshot()));
+            let busy = snapshots.iter().any(|c| {
+                !matches!(
+                    c.state,
                     ChildState::Running
                         | ChildState::Stopped
                         | ChildState::Failed
                         | ChildState::Ignored
-                );
-            }
-            if !busy {
+                )
+            });
+            stale = {
+                let s = self.world.lock();
+                snapshots.iter().any(|c| {
+                    c.state == ChildState::Running
+                        && c.actor_id.is_some_and(|id| {
+                            s.instance_of(id).is_some_and(|i| {
+                                s.insts[i]
+                                    .handle
+                                    .as_ref()
+                                    .is_some_and(|h| h.exit_reason().is_some())
+                            })
+                        })
+                })
+            };
+            if !busy && !stale {
+                self.settled_at = Some(self.world.lock().tick());
                 return true;
             }
             rt::sleep(Duration::from_millis(50)).await;
+        }
+        if stale {
+            self.settled_at = Some(self.world.lock().tick());
+            return true;
         }
         false
     }
@@ -2451,12 +2477,13 @@ impl Driver {
             .map(|a| (a.aref.id(), a.instance, a.aref.child_handle().exit_reason()))
             .collect();
         for (id, instance, exit) in standalone {
-            let (may_stop, panicked, started_panicked) = {
+            let (may_stop, panicked, started_panicked, handler_trap) = {
                 let s = self.world.lock();
                 (
                     s.may_stop.contains(&id),
                     s.insts[instance].panicked,
                     s.insts[instance].started_panicked,
+                    s.handler_trap.contains(&id),
                 )
             };
             let Some(exit) = exit else { continue };
@@ -2472,11 +2499,14 @@ impl Driver {
             // during `terminate` kills with its own reason). The only
             // non-abnormal reason a signal can carry is `Shutdown`.
             // Only a trap flag the driver set while the actor ran is known
-            // (a call on an exiting actor is not).
+            // (a call on an exiting actor is not, nor is the flag once a
+            // handler changed it: a `Cmd::Trap` after a recorded
+            // `InitHooks::trap` or `TrapExit` leaves the record stale).
             // Unknown counts as not trapping: it only excuses a
             // `Shutdown`, the one reason either flag allows.
-            let trapping =
-                self.traps.get(&id).is_some_and(|t| t.0) && !self.trap_unknown.contains(&id);
+            let trapping = self.traps.get(&id).is_some_and(|t| t.0)
+                && !self.trap_unknown.contains(&id)
+                && !handler_trap;
             let late_shutdown = exit == ExitReason::Shutdown(None) && !trapping;
             // L5: a handler panic (not one in `started()`) whose only cause
             // was the panic itself (no kill, signal or link could skip the
@@ -2620,9 +2650,9 @@ impl Driver {
     /// disposed of before the fence was queued):
     ///
     /// - an unwaited (abandoned) `start_monitor`'s parent, until its `Down`
-    ///   is handled or the parent exits; a parent that answers a fence
-    ///   after the publication handled everything queued before, its
-    ///   `Down` included. The obligation stays open from the start to the
+    ///   is handled or the parent exits; the `Down` is owed once the parent
+    ///   answered fences after the publication for a while (its delivery
+    ///   follows the publication, 5.2 step 6). The obligation stays open from the start to the
     ///   publication, however many fences pass while the child lives.
     /// - the parent of an applied non-`Normal` `InitExited`, once: the
     ///   first fence after the answer is conclusive (an answered fence means
@@ -2644,11 +2674,23 @@ impl Driver {
                 .filter_map(|(i, r)| Some((i, r.parent.as_ref()?.id())))
                 .collect()
         };
+        // The `Down` is built by the parent's monitor waiter after the
+        // publication and delivered after the cell lock is released (5.2
+        // step 6), so a fence queued right after the publication can be
+        // answered first: retry, as X1 does for an ordinary monitor.
         for (index, parent) in owed {
             let Some(paref) = self.find(parent) else {
                 continue;
             };
-            if self.fence(&paref).await {
+            let mut alive = false;
+            for _ in 0..5 {
+                alive = self.fence(&paref).await;
+                if !alive || !self.world.lock().starts[index].downs.is_empty() {
+                    break;
+                }
+                rt::sleep(Duration::from_millis(10)).await;
+            }
+            if alive {
                 self.down_fenced.insert(index);
             }
         }
@@ -2707,12 +2749,16 @@ impl Driver {
         // A waiter's `ParentExited`: the waiting parent's exit began while
         // the child started (5.3), which no plan predicts.
         if *answer == StartAns::ParentExited {
+            // The parent's own ref, not `find`: a supervised generation
+            // whose supervisor or system is shutting down is no longer a
+            // target, yet the kill of that shutdown begins its exit.
             let began = r.parent.as_ref().is_some_and(|p| {
+                let s = self.world.lock();
                 p.exit_reason().is_some()
-                    || self
-                        .find(p.id())
-                        .is_some_and(|a| a.context().exit_pending())
-                    || self.world.lock().may_stop.contains(&p.id())
+                    || s.refs
+                        .iter()
+                        .any(|(_, a)| a.id() == p.id() && a.context().exit_pending())
+                    || s.may_stop.contains(&p.id())
             });
             if !began {
                 self.violate(
@@ -2753,7 +2799,7 @@ impl Driver {
             || r.parent
                 .as_ref()
                 .is_some_and(|p| s.uncertain.contains(&p.id()));
-        if uncertain {
+        if uncertain || r.closable {
             return false;
         }
         if let Some(quiet) = r.quiet {
@@ -3034,7 +3080,10 @@ impl Driver {
         if self.quiesce().await {
             // Every tree the driver never closed is settled: a restart the
             // contract requires has happened by now (V1, V2, V5 oracles).
-            let tick = self.world.lock().tick();
+            // The tick of the last settled observation, not a later one: a
+            // child that exits during the fences after it (a job callback's
+            // panic, say) is restarted after it, and judged in a later run.
+            let tick = self.settled_at.expect("quiesce settled the supervisors");
             for root in &self.roots {
                 let failure = root.sup.as_ref().and_then(|s| s.failure());
                 let mut s = self.world.lock();
