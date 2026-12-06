@@ -603,6 +603,9 @@ impl Driver {
             self.violate("S1: ActorSystem::new failed", String::new());
             return;
         };
+        // Its shutdown coordinator's events are drained and swept too.
+        #[cfg(feature = "lifecycle-trace")]
+        crate::evidence::register(system.trace_id());
         let groups = (0..2)
             .filter_map(|j| system.async_group(format!("fz-s{i}-g{j}"), 1 + j).ok())
             .collect();
