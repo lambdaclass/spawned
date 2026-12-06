@@ -1087,8 +1087,23 @@ fixed harness false positive) with its own tape; `fuzz/tests/` holds them.
 `SPAWNED_FUZZ_TRACE=1` prints each operation with virtual time and poll
 count; `SPAWNED_FUZZ_VERBOSE=1` keeps panic output.
 
-TLA+ trace validation of a sample: with the `lifecycle-trace` feature the
-harness writes the lifecycle trace of every finished flat tree (OneForOne
+The harness builds with the `lifecycle-trace` feature (a default feature
+of `fuzz/`), and a few oracles take the causes they cannot predict from the
+recorded events (`fuzz/src/evidence.rs`): an ancestor supervisor's admission
+gate close (`TClose`), a recovery round that stops a slot as collateral
+(`CSelect`, `CAssign`, `CStop`), and a kill of an undecided start (`SKill`).
+Recording only appends to buffers inside the step it describes, with no
+await or yield, so a run's schedule is the same with the feature on or off:
+of 3,053 inputs (the 0.9.0 campaign's artifacts, the regressions and a
+corpus sample), the 3,034 that pass both ways have identical polls and
+tapes, and the other 19 are the campaign's L8 cases, which
+`--no-default-features` (evidence off: no such answer is accepted)
+reports at the check. The recorders are
+process-wide, so a run holds a lock for its duration: one run at a time per
+process (libFuzzer runs one anyway; the corpus tests queue).
+
+TLA+ trace validation of a sample: the harness writes the lifecycle trace
+of every finished flat tree (OneForOne
 for `Supervision.tla`, OneForAll and RestForOne, cohort actions only, for
 `Cohorts.tla`; nested trees are not exported), and
 `fuzz/tla-sample.sh CORPUS [MAX] [OUT]` replays a corpus and runs
@@ -1350,12 +1365,12 @@ input and, for random schedules, its tape:
 | livelock | a nested subtree that restarts more slowly than its parent's budget refills retries forever; the start is now bounded at 30 s |
 | V5 exhaustion | the oracle measured the window at the end of the exhausting child's last attempt, but a collateral OneForAll child reserves only after its round's cleanup, and a superseding round (a sibling's failed rebuild) makes it reserve again later; the oracle now takes the most grants at any moment up to the tree's last grant (`budget_reserved_after_round`) |
 | L4 (release campaign) | an actor panicked, then an untrapped `Shutdown` replaced the reason during `stopped()` (allowed for a non-trapping actor), but the oracle took the driver's later `trap_exit(true)` on the exited actor as its flag; a trap flag set on an exiting or exited actor is now unknown (`untrapped_shutdown_after_late_trap`) |
-| L4 (0.9.0 campaign) | a handler cleared the trap flag that `started()` had set; a handler panic, then the dropped system's untrapped `Shutdown` replaced the reason before D (allowed: semantics.md L3, `Lifecycle!LateSignalWins`), but the oracle read the stale `InitHooks::trap` record. L4 now uses the last known flag (from `started()`, a handler, or a driver `trap_exit` on the live actor, whichever came last; unknown once a driver call raced the exit) (`handler_trap_then_late_shutdown`) |
-| L8 plan (0.9.0 campaign) | an owned (S8) child of a supervised generation was still in `started()` when its supervisor stopped the generation: the scope gate closed (row 9, `Shutdown`) or the scope deadline killed it (row 2, `Killed`), as design 4.1 says; supervisor stops are not counted causes, so the plan predicted `Started`. The plan check accepts `Shutdown` only for a ready plan with observed evidence, read when `started()` returned, that the generation's gate had closed (the driver closed the root, a tree failed, or the generation's or a nested ancestor's slot no longer ran it), and `Killed` only if an owner's exit began, as observed when it happened, at least its shortest S8 cleanup timeout before the child died (`owned_start_gate_closed_by_supervisor`, `owned_start_killed_at_scope_deadline`) |
+| L4 (0.9.0 campaign) | a handler cleared the trap flag that `started()` had set; a handler panic, then the dropped system's untrapped `Shutdown` replaced the reason before D (allowed: semantics.md L3, `Lifecycle!LateSignalWins`), but the oracle read the stale `InitHooks::trap` record. L4 now uses the last recorded flag (from `started()`, a handler, or a driver `trap_exit`, whichever came last); a driver call that raced the exit records it as unknown (not trapping) until a later known value replaces it (`handler_trap_then_late_shutdown`) |
+| L8 plan (0.9.0 campaign) | an owned (S8) child of a supervised generation was still in `started()` when an ancestor supervisor's shutdown closed the owner's scope gate (row 9, `Shutdown`), or the scope deadline killed it (row 2, `Killed`), as design 4.1 says; supervisor stops are not counted causes, so the plan predicted `Started`. The plan check takes the evidence from the lifecycle trace when `started()` returns (the readiness decision follows in the same poll, so an event recorded by then came before it): `Shutdown` is accepted for a ready plan only if a supervisor in the generation's chain closed its admission gate (`TClose`) or a round begun at another slot took over a slot in the chain (`CAssign`, `CStop`); `Killed` only if the child's kill (`SKill`) was recorded, which for an owned member the driver did not kill is the scope deadline's (`owned_start_gate_closed_by_supervisor`, `owned_start_killed_at_scope_deadline`) |
 | L8 `ParentExited` (0.9.0 campaign) | the system's shutdown killed a supervised parent waiting on a `start_monitor`, which abandons the wait (design 5.3); the oracle found the parent through `targets()`, which drops a generation once its system shuts down, and saw no exit begun. It now reads the parent's own ref (`supervised_parent_killed_while_child_starts`) |
 | X8 (0.9.0 campaign) | an abandoned `start_monitor`'s `Down` is built after publication and delivered after the cell lock is released (design 5.2 step 6); the parent answered the first fence just before handling it. The `Down` stays owed for up to five fences 10 ms apart, as X1 waits (`abandoned_monitor_down_after_fence`) |
-| S2 (0.9.0 campaign) | during ordered shutdown an earlier unit's job finished and its injected `done` panic ended it on its own while the coordinator waited on a later unit. Only the member with an injected panic on its own turn (handler, job callback, `Down`), and the siblings its OneForAll or RestForOne restart round stops with it, are excused from the order; every other member is still checked (`job_panic_during_ordered_shutdown`) |
-| V5 (0.9.0 campaign) | a Permanent child died during quiesce's final fences, after the trees had been found settled; the supervisor restarted it after backoff, after V5 judged. The settled stamp is now taken after the final fences, and a slot still running an instance whose exit began is a pending restart; at the bound, settlement is declared only with no slot busy and no restart pending except a published, unhandled exit, which V5 then reports (`exit_after_settled_stamp`) |
+| S2 (0.9.0 campaign) | during ordered shutdown an earlier unit's job finished and its injected `done` panic ended it on its own while the coordinator waited on a later unit. Only the member with an injected panic on its own turn (handler, job callback, `Down`), and a sibling whose stop by a restart round begun at another slot was recorded (`CStop`), are excused from the order; every other member is still checked (`job_panic_during_ordered_shutdown`) |
+| V5 (0.9.0 campaign) | a Permanent child died during quiesce's final fences, after the trees had been found settled; the supervisor restarted it after backoff, after V5 judged. The settled stamp is now taken after the final fences, and a slot still running an instance whose exit began is a pending restart. Each attempt decides on one observation of every slot, the last one included: settled with no slot busy and no restart pending, or, at the bound, with no slot busy and every pending restart's instance already published (an unhandled exit, which V5 then reports) (`exit_after_settled_stamp`) |
 
 ## Scope
 

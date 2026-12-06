@@ -7,22 +7,28 @@
   Every artifact was an oracle verdict followed by the harness's deliberate
   `abort()` (libFuzzer's "deadly signal"). Fixed in the harness, each with a
   regression in `fuzz/tests/`:
-  - L4 read a stale trap flag; it now uses the flag's last known value
+  - L4 read a stale trap flag; it now uses the last recorded value, a
+    later known one replacing an unknown one
     (`handler_trap_then_late_shutdown`).
   - L8 rejected the `Shutdown` (gate closed) or `Killed` (scope deadline)
-    answer of an owned start whose supervised generation was stopped; each
-    is now accepted only with observed evidence for it
+    answer of an owned start whose supervised generation was being shut
+    down; each is now accepted only with the recorded event for it, a
+    supervisor gate close or the child's kill, taken from the lifecycle
+    trace before the readiness decision
     (`owned_start_gate_closed_by_supervisor`,
-    `owned_start_killed_at_scope_deadline`).
+    `owned_start_killed_at_scope_deadline`). The fuzz harness now builds
+    with `lifecycle-trace` (default feature); recording does not change a
+    schedule.
   - L8 missed a supervised parent's kill when checking `ParentExited`
     (`supervised_parent_killed_while_child_starts`).
   - X8 took the first fence after publication as conclusive for an
     abandoned monitor's `Down` (`abandoned_monitor_down_after_fence`).
   - S2 did not excuse a member that crashed on its own during ordered
-    shutdown; only that member (and its cohort siblings) is excused now
-    (`job_panic_during_ordered_shutdown`).
+    shutdown; only that member, and a sibling a recorded restart round
+    stopped, are excused now (`job_panic_during_ordered_shutdown`).
   - V5 stamped settlement before a death in the final fences; the stamp now
-    follows them (`exit_after_settled_stamp`). Test-only.
+    follows them, and each settle attempt decides on one observation
+    (`exit_after_settled_stamp`). Test-only.
 
 - Test fix: `supervision_trace::trace_unpublished_generation_killed_or_stuck`
   waited for `generation == 2` before shutting the supervisor down, but the

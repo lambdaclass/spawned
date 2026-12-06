@@ -6,8 +6,8 @@
 use crate::fault::{Answer, Bomb, Fx};
 use crate::scenario::*;
 use crate::world::{
-    deadline_evidence, factory_call, factory_outcome, holder, now, reason, start_prefix, Act, Do,
-    Outcome, Sites, SlotRef, StartAns, StartRec, State, SupInst, TimerRec, TimerTag, Worker, World,
+    factory_call, factory_outcome, holder, now, reason, start_prefix, Act, Do, Outcome, Sites,
+    StartAns, StartRec, State, SupInst, TimerRec, TimerTag, Worker, World,
 };
 use spawned_concurrency::{
     introspection::Placement as Placed,
@@ -156,9 +156,6 @@ struct Driver {
     owners: HashMap<ActorId, ActorId>,
     /// Trap flag set by the driver and the op index of its last change.
     traps: HashMap<ActorId, (bool, u64)>,
-    /// Actors whose trap flag the driver changed after their exit began:
-    /// the flag a late signal saw is unknown (L4 only).
-    trap_unknown: std::collections::HashSet<ActorId>,
     /// Tick at which `settle_supervisors` last found every tree settled:
     /// V1, V2 and V5 judge the restarts required up to it.
     settled_at: Option<u64>,
@@ -222,6 +219,8 @@ pub async fn run_body_reporting(
         }
     };
     set(&|r| *r = Report::default());
+    // The lifecycle trace is process-wide: one run records at a time.
+    let _evidence = crate::evidence::begin();
     let world = World::new();
     world.add_caller(crate::fault::task());
     // A user subscriber is user code (P1): it panics while `TRACING` is armed.
@@ -456,6 +455,8 @@ fn new_sup_inst(world: &World, root: usize, cfg: &SupervisorConfig) -> usize {
         backoff: cfg.backoff.clone(),
         flat: false,
         children: 0,
+        trace: 0,
+        call: None,
         closed_at: None,
         settled: None,
         failure: None,
@@ -471,10 +472,6 @@ fn worker_spec(
     group: &ExecutionGroup,
 ) -> ChildSpec<Worker> {
     let mode = restart_mode(def.restart);
-    world.lock().slot_shutdown.insert(
-        path.clone(),
-        Duration::from_millis(limit_ms(def.shutdown_timeout)),
-    );
     let name = path.clone();
     // `ChildSpec::options` (unified start 9): a start-time name registered
     // with each generation and released at each death (S9), an
@@ -530,6 +527,22 @@ fn worker_spec(
     .shutdown_timeout(Duration::from_millis(limit_ms(def.shutdown_timeout)))
 }
 
+/// A supervisor's lifecycle trace id, registered for [`crate::evidence`]
+/// (0 without the `lifecycle-trace` feature).
+fn sup_trace(builder: &SupervisorBuilder) -> u64 {
+    #[cfg(feature = "lifecycle-trace")]
+    {
+        let id = builder.trace_id();
+        crate::evidence::register(id);
+        id
+    }
+    #[cfg(not(feature = "lifecycle-trace"))]
+    {
+        let _ = builder;
+        0
+    }
+}
+
 /// Shutdown order is checked only when every stop fits its timeout.
 fn worker_stops_in_time(def: &WorkerDef) -> bool {
     def.hooks.stopped_sleep_ms() < limit_ms(def.shutdown_timeout)
@@ -552,7 +565,6 @@ impl Driver {
             links: Vec::new(),
             owners: HashMap::new(),
             traps: HashMap::new(),
-            trap_unknown: std::collections::HashSet::new(),
             settled_at: None,
             handles: HashMap::new(),
             first_exit: HashMap::new(),
@@ -657,35 +669,6 @@ impl Driver {
         let inst = self.roots[root].inst;
         let mut s = self.world.lock();
         s.sups[inst].closed_at.get_or_insert(now());
-        s.roots_closing.insert(root);
-    }
-
-    /// Record when each owner in an owned start's chain begins its exit:
-    /// the anchor of its S8 scope deadline (L8, row 2). An owner whose exit
-    /// already began is recorded at once, later than it began, so the
-    /// evidence stays conservative.
-    fn watch_owners(&self, mut owner: Option<usize>) {
-        while let Some(i) = owner {
-            let (aref, next) = {
-                let mut s = self.world.lock();
-                let next = s.insts[i].owner;
-                let aref = s.refs.iter().find(|(j, _)| *j == i).map(|(_, a)| a.clone());
-                match aref {
-                    Some(a) if s.watched.insert(a.id()) => (Some(a), next),
-                    _ => (None, next),
-                }
-            };
-            if let Some(aref) = aref {
-                let id = aref.id();
-                let stopping = aref.context().stopping();
-                let world = self.world.clone();
-                drop(rt::spawn(async move {
-                    stopping.await;
-                    world.lock().exit_began.entry(id).or_insert_with(now);
-                }));
-            }
-            owner = next;
-        }
     }
 
     fn pick(&mut self, index: u8) -> Option<ActorRef<Worker>> {
@@ -961,17 +944,15 @@ impl Driver {
                 // saw is still the recorded one, so it is not overwritten.
                 // On one whose exit began it may or may not decide a later
                 // signal (one that arrives during `stopped()`), so L4 no
-                // longer knows which flag that signal saw. Only L4 reads
-                // `trap_unknown`; the run is cooperative, so nothing runs
+                // longer knows which flag that signal saw: the call records
+                // the flag as unknown (`None`) until a later known value
+                // replaces it. The run is cooperative, so nothing runs
                 // between these checks and the call.
                 if aref.child_handle().exit_reason().is_some() {
                     aref.context().trap_exit(on);
                     return;
                 }
                 let pending = aref.context().exit_pending();
-                if pending {
-                    self.trap_unknown.insert(aref.id());
-                }
                 // A `started()` that sets the flag itself (`InitHooks::trap`)
                 // and has not run yet overrides this call later: the flag is
                 // then not the driver's to know.
@@ -1275,9 +1256,6 @@ impl Driver {
                 s.insts[instance].owner = parent_inst;
             }
         }
-        if owned && slot.is_some() {
-            self.watch_owners(parent_inst);
-        }
         {
             let mut s = self.world.lock();
             s.insts[instance].name = name.clone();
@@ -1354,6 +1332,7 @@ impl Driver {
                 quiet: None,
                 closable: owned && slot.is_some(),
                 gate_closed: false,
+                killed: false,
             });
             s.starts.len() - 1
         };
@@ -1528,6 +1507,7 @@ impl Driver {
         let Ok(mut builder) = system.supervisor(cfg) else {
             return;
         };
+        self.world.lock().sups[inst].trace = sup_trace(&builder);
         let groups: Vec<ExecutionGroup> = self.all_groups().into_iter().map(|(_, g)| g).collect();
         if groups.is_empty() {
             return;
@@ -1545,6 +1525,7 @@ impl Driver {
                     let spec = worker_spec(self.world.clone(), inst, path.clone(), *w, group);
                     if let Ok(child) = builder.add(spec) {
                         slots.push(Slot::Worker(child));
+                        self.world.lock().decl.insert(path.clone(), slots.len());
                         paths.push((path, 0));
                         if let Some(m) = &mut modes {
                             m.push(restart_mode(w.restart));
@@ -1583,6 +1564,7 @@ impl Driver {
                         .restart(restart_mode(*restart));
                     if let Ok(child) = builder.add_supervisor(spec) {
                         slots.push(Slot::Nested(child));
+                        self.world.lock().decl.insert(path.clone(), slots.len());
                         paths.push((path, count));
                     }
                 }
@@ -1613,16 +1595,6 @@ impl Driver {
             let mut s = self.world.lock();
             s.sups[inst].flat = model.is_some() && sup.is_some();
             s.sups[inst].children = paths.len();
-            if let Some(sup) = &sup {
-                s.root_sups.insert(root, sup.clone());
-            }
-            for ((path, _), slot) in paths.iter().zip(&slots) {
-                let slot = match slot {
-                    Slot::Worker(c) => SlotRef::Worker(c.clone()),
-                    Slot::Nested(n) => SlotRef::Nested(n.clone()),
-                };
-                s.slot_refs.insert(path.clone(), slot);
-            }
         }
         self.roots.push(Root {
             sup,
@@ -1817,11 +1789,10 @@ impl Driver {
     /// `verification/tla/trace_check.py` (to `SPAWNED_FUZZ_TLA_DIR`).
     #[cfg(feature = "lifecycle-trace")]
     fn export_trace(&self, root: usize) {
-        use spawned_concurrency::lifecycle_trace;
         let Some(sup) = &self.roots[root].sup else {
             return;
         };
-        let events = lifecycle_trace::take(sup.trace_id());
+        let events = crate::evidence::events(sup.trace_id());
         let (Some(dir), Some((strategy, max_restarts, modes))) = (
             std::env::var_os("SPAWNED_FUZZ_TLA_DIR"),
             self.roots[root].model.as_ref(),
@@ -2067,40 +2038,26 @@ impl Driver {
         // A member stops early on its own when a panic was injected on one
         // of its turns (a `Down` handler, a handler, or a job's `done`
         // callback still running while the coordinator waits for a later
-        // unit), and so do the siblings its supervisor's restart round stops
-        // with it (OneForAll: all; RestForOne: those declared after it).
-        // Only those members are excused from stopping in order; they still
-        // witness when their unit finished, and every other member of the
-        // unit is checked.
+        // unit), and so does a sibling a restart round of its supervisor,
+        // begun at another slot, was recorded stopping (`CStop` for its
+        // generation's slot, [`crate::evidence::collateral`]). Only those
+        // members are excused from stopping in order; they still witness
+        // when their unit finished, and every other member of the unit is
+        // checked.
+        crate::evidence::drain();
         let early: std::collections::HashSet<usize> = {
             let s = self.world.lock();
-            let slot_of = |i: usize| s.insts[i].call.map(|c| (s.calls[c].inst, s.calls[c].index));
-            let panicked: Vec<(usize, Option<(usize, usize)>)> = units
-                .iter()
-                .flatten()
-                .filter(|&&i| s.insts[i].turn_panicked)
-                .map(|&i| (i, slot_of(i)))
-                .collect();
-            let collateral = |i: usize| {
-                let Some((sup, index)) = slot_of(i) else {
-                    return false;
-                };
-                panicked.iter().any(|&(_, p)| {
-                    p.is_some_and(|(psup, pindex)| {
-                        psup == sup
-                            && match s.sups[sup].strategy {
-                                SupervisorStrategy::OneForAll => true,
-                                SupervisorStrategy::RestForOne => index > pindex,
-                                _ => false,
-                            }
-                    })
+            let round_stopped = |i: usize| {
+                s.insts[i].call.is_some_and(|c| {
+                    let c = &s.calls[c];
+                    crate::evidence::collateral(s.sups[c.inst].trace, c.decl, c.mark, true)
                 })
             };
             units
                 .iter()
                 .flatten()
                 .copied()
-                .filter(|&i| s.insts[i].turn_panicked || collateral(i))
+                .filter(|&i| s.insts[i].turn_panicked || round_stopped(i))
                 .collect()
         };
         let units: Vec<Vec<usize>> = {
@@ -2275,75 +2232,76 @@ impl Driver {
         // A slot still `Running` an instance whose exit began is not settled
         // either: a restart is pending (its supervisor has not handled the
         // exit yet; it may wait for the instance's owned members, S8, then
-        // back off). If at the bound nothing is busy and the only pending
+        // back off). If at the bound nothing is busy and every pending
         // restart is of an instance that already published its exit, the
         // tree counts as settled, so V5 still reports a supervisor that
-        // never handles it.
-        let (mut busy, mut dying, mut stale) = (false, false, false);
-        for _ in 0..300 {
-            let mut snapshots: Vec<ChildSnapshot> = Vec::new();
-            for root in &self.roots {
-                for slot in &root.slots {
-                    snapshots.push(match slot {
-                        Slot::Worker(c) => c.snapshot(),
-                        Slot::Nested(n) => n.snapshot(),
-                    });
-                }
-            }
-            let nested: Vec<SupervisedChild<Worker>> =
-                self.world.lock().nested.values().cloned().collect();
-            snapshots.extend(nested.iter().map(|c| c.snapshot()));
-            busy = snapshots.iter().any(|c| {
-                !matches!(
-                    c.state,
-                    ChildState::Running
-                        | ChildState::Stopped
-                        | ChildState::Failed
-                        | ChildState::Ignored
-                )
-            });
-            (dying, stale) = {
-                let s = self.world.lock();
-                let running = |c: &&ChildSnapshot| c.state == ChildState::Running;
-                let inst = |c: &ChildSnapshot| c.actor_id.and_then(|id| s.instance_of(id));
-                let published = |i: usize| {
-                    s.insts[i]
-                        .handle
-                        .as_ref()
-                        .is_some_and(|h| h.exit_reason().is_some())
-                };
-                let began = |i: usize| {
-                    let x = &s.insts[i];
-                    published(i)
-                        || x.stopped_begin.is_some()
-                        || x.dropped.is_some()
-                        || s.refs
-                            .iter()
-                            .any(|(j, a)| *j == i && a.context().exit_pending())
-                };
-                (
-                    snapshots
-                        .iter()
-                        .filter(running)
-                        .any(|c| inst(c).is_some_and(began)),
-                    snapshots
-                        .iter()
-                        .filter(running)
-                        .any(|c| inst(c).is_some_and(published)),
-                )
-            };
-            if !busy && !dying {
+        // never handles it. Each attempt decides on one observation, taken
+        // with no yield in between.
+        for attempt in 1..=300 {
+            let (busy, dying, unpublished) = self.slot_states();
+            if !busy && (!dying || (attempt == 300 && !unpublished)) {
                 self.settled_at = Some(self.world.lock().tick());
                 return true;
             }
-            rt::sleep(Duration::from_millis(50)).await;
-        }
-        // Only a published, unhandled exit may remain at the bound.
-        if !busy && stale && dying == stale {
-            self.settled_at = Some(self.world.lock().tick());
-            return true;
+            if attempt < 300 {
+                rt::sleep(Duration::from_millis(50)).await;
+            }
         }
         false
+    }
+
+    /// One observation of every supervised slot: one is starting, backing
+    /// off or stopping (`busy`); one still `Running` an instance whose exit
+    /// began (`dying`); and one of those has not published its exit
+    /// (`unpublished`).
+    fn slot_states(&self) -> (bool, bool, bool) {
+        let mut snapshots: Vec<ChildSnapshot> = Vec::new();
+        for root in &self.roots {
+            for slot in &root.slots {
+                snapshots.push(match slot {
+                    Slot::Worker(c) => c.snapshot(),
+                    Slot::Nested(n) => n.snapshot(),
+                });
+            }
+        }
+        let nested: Vec<SupervisedChild<Worker>> =
+            self.world.lock().nested.values().cloned().collect();
+        snapshots.extend(nested.iter().map(|c| c.snapshot()));
+        let busy = snapshots.iter().any(|c| {
+            !matches!(
+                c.state,
+                ChildState::Running
+                    | ChildState::Stopped
+                    | ChildState::Failed
+                    | ChildState::Ignored
+            )
+        });
+        let s = self.world.lock();
+        let published = |i: usize| {
+            s.insts[i]
+                .handle
+                .as_ref()
+                .is_some_and(|h| h.exit_reason().is_some())
+        };
+        let began = |i: usize| {
+            let x = &s.insts[i];
+            published(i)
+                || x.stopped_begin.is_some()
+                || x.dropped.is_some()
+                || s.refs
+                    .iter()
+                    .any(|(j, a)| *j == i && a.context().exit_pending())
+        };
+        let (mut dying, mut unpublished) = (false, false);
+        for c in snapshots.iter().filter(|c| c.state == ChildState::Running) {
+            if let Some(i) = c.actor_id.and_then(|id| s.instance_of(id)) {
+                if began(i) {
+                    dying = true;
+                    unpublished |= !published(i);
+                }
+            }
+        }
+        (busy, dying, unpublished)
     }
 
     /// Cancel timers, collect detached requests, and fence every actor
@@ -2604,11 +2562,11 @@ impl Driver {
             // non-abnormal reason a signal can carry is `Shutdown`.
             // The flag that counts is the last one known before the exit:
             // `started()`'s, a handler's (`Cmd::Trap`) or a driver
-            // `trap_exit` on the live actor, whichever came last (no handler
-            // runs once the exit began). A driver call that raced the exit
-            // leaves it unknown, which counts as not trapping: it only
+            // `trap_exit` on the live actor, whichever came last. A driver
+            // call that raced the exit leaves it unknown until a later known
+            // value replaces it; unknown counts as not trapping: it only
             // excuses a `Shutdown`, the one reason either flag allows.
-            let trapping = trap_flag == Some(Some(true)) && !self.trap_unknown.contains(&id);
+            let trapping = trap_flag == Some(Some(true));
             let late_shutdown = exit == ExitReason::Shutdown(None) && !trapping;
             // L5: a handler panic (not one in `started()`) whose only cause
             // was the panic itself (no kill, signal or link could skip the
@@ -3208,7 +3166,6 @@ impl Driver {
                 continue;
             };
             trace(|| format!("teardown: shutdown r{root}"));
-            self.world.lock().roots_closing.insert(root);
             let report = sup.shutdown(LONG).await;
             if report.complete {
                 self.root_done(root, &report.children);
@@ -3418,11 +3375,12 @@ fn planned(r: &StartRec) -> Option<StartAns> {
 
 /// An owned start under a supervised generation (`StartRec::closable`) whose
 /// answer the supervisor, an ancestor the driver does not count as a stop
-/// cause, explains (design 4.1), with observed evidence for the one reason
-/// it implies: the generation's scope gate had closed when a ready
-/// `started()` returned (row 9, `Shutdown`), or an owner's scope deadline
-/// had come when the child died (row 2, `Killed`). Anything else, a start
-/// whose gate was open included, is judged against the plan.
+/// cause, explains (design 4.1), with the recorded event that implies it:
+/// an ancestor supervisor's gate close or a recovery round over the
+/// generation's slot, recorded before the readiness decision (row 9,
+/// `Shutdown`), or a kill of the child recorded before it (row 2, `Killed`:
+/// a scope deadline's, the driver's own kills being stop causes). Anything
+/// else, a start with no such event included, is judged against the plan.
 fn closed_by_supervisor(s: &State, r: &StartRec, answer: &StartAns, expected: &StartAns) -> bool {
     if !r.closable {
         return false;
@@ -3431,7 +3389,19 @@ fn closed_by_supervisor(s: &State, r: &StartRec, answer: &StartAns, expected: &S
         StartAns::Exited {
             reason: ExitReason::Killed,
             ..
-        } => deadline_evidence(s, r.instance),
+        } => {
+            // Recorded before the decision ([`crate::world::start_evidence`]),
+            // or `started()` was cut short: only the child's death drops it,
+            // so a kill recorded since then came first.
+            r.killed
+                || r.id.is_some_and(|id| {
+                    let x = &s.insts[r.instance];
+                    crate::evidence::drain();
+                    x.started_begin.is_some()
+                        && x.started_end.is_none()
+                        && crate::evidence::killed(id)
+                })
+        }
         StartAns::Exited {
             reason: ExitReason::Shutdown(None),
             ..
@@ -3569,13 +3539,18 @@ fn nested_configure(
             crate::fault::inject_panic(&world, 0, "fuzz: injected configure panic");
         }
         let inst = new_sup_inst(&world, root, &cfg);
+        {
+            let trace = sup_trace(builder);
+            let mut s = world.lock();
+            s.sups[inst].trace = trace;
+            s.sups[inst].call = Some(call);
+        }
         for (j, w) in children.iter().enumerate() {
             let p = format!("{path}/c{j}");
             let group = &groups[w.group as usize % groups.len()];
             let child = builder.add(worker_spec(world.clone(), inst, p.clone(), *w, group))?;
             let mut s = world.lock();
-            s.slot_refs
-                .insert(p.clone(), SlotRef::Worker(child.clone()));
+            s.decl.insert(p.clone(), j + 1);
             s.nested.insert(p, child);
         }
         Ok(())
