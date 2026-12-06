@@ -7,7 +7,7 @@ use crate::fault::{Answer, Bomb, Fx};
 use crate::scenario::*;
 use crate::world::{
     factory_call, factory_outcome, holder, now, reason, start_prefix, Act, Do, Outcome, Sites,
-    StartAns, StartRec, State, SupInst, TimerRec, TimerTag, Worker, World,
+    StartAns, StartRec, SupInst, TimerRec, TimerTag, Worker, World,
 };
 use spawned_concurrency::{
     introspection::Placement as Placed,
@@ -1335,7 +1335,6 @@ impl Driver {
                 quiet: None,
                 closable: owned && slot.is_some(),
                 gate_closed: false,
-                killed: false,
             });
             s.starts.len() - 1
         };
@@ -2053,7 +2052,7 @@ impl Driver {
             let round_stopped = |i: usize| {
                 s.insts[i].call.is_some_and(|c| {
                     let c = &s.calls[c];
-                    crate::evidence::collateral(s.sups[c.inst].trace, c.decl, c.mark, true)
+                    crate::evidence::collateral(s.sups[c.inst].trace, c.decl, c.mark)
                 })
             };
             units
@@ -2835,9 +2834,7 @@ impl Driver {
         // or (for a link) its parent while it started.
         if self.undisturbed(r, id) {
             if let Some(expected) = planned(r) {
-                if !resolves_as(answer, &expected)
-                    && !closed_by_supervisor(&self.world.lock(), r, answer, &expected)
-                {
+                if !resolves_as(answer, &expected) && !closed_by_supervisor(r, answer, &expected) {
                     self.violate(
                         "L8: a start's answer differs from its plan's (design 2.3)",
                         format!(
@@ -3379,12 +3376,12 @@ fn planned(r: &StartRec) -> Option<StartAns> {
 /// An owned start under a supervised generation (`StartRec::closable`) whose
 /// answer the supervisor, an ancestor the driver does not count as a stop
 /// cause, explains (design 4.1), with the recorded event that implies it:
-/// an ancestor supervisor's gate close or a recovery round over the
-/// generation's slot, recorded before the readiness decision (row 9,
-/// `Shutdown`), or a kill of the child recorded before it (row 2, `Killed`:
-/// a scope deadline's, the driver's own kills being stop causes). Anything
-/// else, a start with no such event included, is judged against the plan.
-fn closed_by_supervisor(s: &State, r: &StartRec, answer: &StartAns, expected: &StartAns) -> bool {
+/// the gate close of the supervisor it is admitted through, recorded before
+/// the readiness decision (row 9, `Shutdown`), or its decision recording
+/// row 2 after its kill (`Killed`: a scope deadline's, the driver's own
+/// kills being stop causes). Anything else, a start with no such event
+/// included, is judged against the plan.
+fn closed_by_supervisor(r: &StartRec, answer: &StartAns, expected: &StartAns) -> bool {
     if !r.closable {
         return false;
     }
@@ -3392,19 +3389,10 @@ fn closed_by_supervisor(s: &State, r: &StartRec, answer: &StartAns, expected: &S
         StartAns::Exited {
             reason: ExitReason::Killed,
             ..
-        } => {
-            // Recorded before the decision ([`crate::world::start_evidence`]),
-            // or `started()` was cut short: only the child's death drops it,
-            // so a kill recorded since then came first.
-            r.killed
-                || r.id.is_some_and(|id| {
-                    let x = &s.insts[r.instance];
-                    crate::evidence::drain();
-                    x.started_begin.is_some()
-                        && x.started_end.is_none()
-                        && crate::evidence::killed(id)
-                })
-        }
+        } => r.id.is_some_and(|id| {
+            crate::evidence::drain();
+            crate::evidence::killed_before_decision(id)
+        }),
         StartAns::Exited {
             reason: ExitReason::Shutdown(None),
             ..
@@ -3792,7 +3780,7 @@ async fn startup_checks(world: &World) {
             if r.quiet == Some(true) && certain {
                 if let Some(expected) = planned(&r) {
                     if !resolves_as(&answer, &expected)
-                        && !closed_by_supervisor(&s, &r, &answer, &expected)
+                        && !closed_by_supervisor(&r, &answer, &expected)
                     {
                         s.violate(
                             "L8: ready() differs from the start's plan (design 2.3)",

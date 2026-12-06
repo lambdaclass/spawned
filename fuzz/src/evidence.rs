@@ -1,8 +1,7 @@
 //! Observed causes the plan check (L8) and the shutdown order check (S2)
 //! cannot predict, read from the library's own lifecycle trace (feature
 //! `lifecycle-trace`, on by default): the supervisors' admission-gate
-//! closes (`TClose`), their recovery rounds (`CSelect`, `CAssign`, `CStop`)
-//! and the
+//! closes (`TClose`), their recovery rounds (`CSelect`, `CStop`) and the
 //! kills of the starts (`SKill` in the unified-start trace). Each event is
 //! recorded in the step that performs it. Recording neither awaits nor
 //! yields, so it does not change a schedule: a run makes the same decisions
@@ -21,9 +20,11 @@ mod imp {
 
     #[derive(Default)]
     struct Store {
-        /// Actors with a recorded `SKill` (an untrappable kill received
-        /// while their start was undecided).
+        /// Per start (its `ActorId` number): an `SKill` was recorded before
+        /// its `SResolve`, and the row that `SResolve` recorded. The
+        /// unified-start trace is one stream, in the order of its steps.
         killed: BTreeSet<u64>,
+        resolved: HashMap<u64, (&'static str, bool)>,
         /// Supervisors whose admission gate closed (`TClose`).
         closed: BTreeSet<u64>,
         /// Each supervisor's recorded events, in order.
@@ -34,8 +35,17 @@ mod imp {
 
     static RUN: Mutex<()> = Mutex::new(());
     static STORE: Mutex<Option<Store>> = Mutex::new(None);
-    /// Trace ids up to this one were taken out of the library's buffers.
-    static SWEPT: Mutex<u64> = Mutex::new(0);
+    /// The trace ids taken out of the library's buffers after the last
+    /// run, from the first one not swept before it.
+    static SWEPT: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
+    /// Take every buffered event of trace ids `lo..=hi`.
+    fn sweep(lo: u64, hi: u64) {
+        for id in lo..=hi {
+            let _ = lt::take_tree(id);
+            let _ = lt::take(id);
+        }
+    }
 
     fn lock<T>(m: &'static Mutex<T>) -> MutexGuard<'static, T> {
         m.lock().unwrap_or_else(|p| p.into_inner())
@@ -50,6 +60,10 @@ mod imp {
     /// Start a run: a fresh store, and every start recorded from now on.
     pub fn begin() -> RunGuard {
         let guard = RunGuard(lock(&RUN));
+        // The last run's tasks dropped after its guard (an aborted run) may
+        // have recorded more events for its ids.
+        let (lo, hi) = *lock(&SWEPT);
+        sweep(lo, hi);
         *lock(&STORE) = Some(Store::default());
         lt::record_start(0);
         guard
@@ -63,11 +77,11 @@ mod imp {
             let _ = lt::take_start();
             let last = with(|s| s.ids.last().copied()).unwrap_or(0);
             let mut swept = lock(&SWEPT);
-            for id in *swept + 1..=last {
-                let _ = lt::take_tree(id);
-                let _ = lt::take(id);
+            let lo = swept.1 + 1;
+            sweep(lo, last);
+            if last >= lo {
+                *swept = (lo, last);
             }
-            *swept = (*swept).max(last);
             *lock(&STORE) = None;
         }
     }
@@ -86,8 +100,15 @@ mod imp {
         lt::record_start(0);
         with(|s| {
             for e in start {
-                if e.action == "SKill" {
-                    s.killed.insert(e.c);
+                match e.action {
+                    "SKill" => {
+                        s.killed.insert(e.c);
+                    }
+                    "SResolve" => {
+                        let killed = s.killed.contains(&e.c);
+                        s.resolved.entry(e.c).or_insert((e.y, killed));
+                    }
+                    _ => {}
                 }
             }
             let ids: Vec<u64> = s.ids.iter().copied().collect();
@@ -125,12 +146,14 @@ mod imp {
     }
 
     /// A recovery round of supervisor `id` that began at another slot (its
-    /// `CSelect` origin) took over slot `child` (1-based declaration index)
-    /// after event `since`: the supervisor stops that generation as
-    /// collateral, not because it exited. `CAssign` (accepted) closes the
-    /// generation's admission, `CStop` stops it; with `stopped`, only the
-    /// latter counts.
-    pub fn collateral(id: u64, child: usize, since: usize, stopped: bool) -> bool {
+    /// `CSelect` origin) stopped slot `child`'s generation (1-based
+    /// declaration index) after event `since` (`CStop`): the supervisor
+    /// stopped it as collateral, not because it exited. A round records
+    /// `CStop` only while the supervisor's gate is open
+    /// (`run_recoveries`), and a supervisor's shutdown closes the gate
+    /// before it stops any child, so no `CStop` follows the shutdown's stop
+    /// of that generation.
+    pub fn collateral(id: u64, child: usize, since: usize) -> bool {
         with(|s| {
             let Some(events) = s.events.get(&id) else {
                 return false;
@@ -143,18 +166,19 @@ mod imp {
             };
             events.iter().skip(since).any(|e| {
                 e.child == child
-                    && (e.action == "CStop"
-                        || (!stopped && e.action == "CAssign" && e.arg == "true"))
+                    && e.action == "CStop"
                     && origin(e.round).is_some_and(|o| o != child)
             })
         })
     }
 
-    /// Actor `id` received an untrappable kill (`SKill`; the trace numbers
-    /// a start by its `ActorId`, which displays as that number).
-    pub fn killed(id: spawned_concurrency::ActorId) -> bool {
+    /// Start `id`'s readiness decision recorded row 2 (`kill`), and its
+    /// kill (`SKill`) was recorded before that decision (`SResolve`): the
+    /// init timer did not win (row 1), and the kill came first. The trace
+    /// numbers a start by its `ActorId`, which displays as that number.
+    pub fn killed_before_decision(id: spawned_concurrency::ActorId) -> bool {
         let id: u64 = id.to_string().parse().unwrap_or(0);
-        with(|s| s.killed.contains(&id))
+        with(|s| s.resolved.get(&id) == Some(&("kill", true)))
     }
 
     /// Supervisor `id`'s events so far (the TLA+ trace export).
@@ -178,10 +202,10 @@ mod imp {
     pub fn gate_closed(_: u64) -> bool {
         false
     }
-    pub fn collateral(_: u64, _: usize, _: usize, _: bool) -> bool {
+    pub fn collateral(_: u64, _: usize, _: usize) -> bool {
         false
     }
-    pub fn killed(_: spawned_concurrency::ActorId) -> bool {
+    pub fn killed_before_decision(_: spawned_concurrency::ActorId) -> bool {
         false
     }
 }

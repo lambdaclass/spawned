@@ -239,16 +239,13 @@ pub struct StartRec {
     /// row 9 (`Shutdown`), and the scope deadline kills the members
     /// transitively (row 2, `Killed`). Neither is a stop cause the driver
     /// records (design 4.1): the plan check accepts either answer only with
-    /// the recorded event ([`start_evidence`]).
+    /// the recorded event ([`start_evidence`],
+    /// [`crate::evidence::killed_before_decision`]).
     pub closable: bool,
     /// When the child's `started()` returned (the decision follows in the
-    /// same poll), an ancestor supervisor's gate close or a collateral
-    /// recovery round over a slot in its chain had been recorded (row 9
-    /// evidence, [`start_evidence`]).
+    /// same poll), the gate close of the supervisor it is admitted through
+    /// had been recorded (row 9 evidence, [`start_evidence`]).
     pub gate_closed: bool,
-    /// When the child's `started()` returned, a kill of the child had been
-    /// recorded (`SKill`, row 2 evidence).
-    pub killed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -792,7 +789,7 @@ impl Actor for Worker {
             inject_panic(&self.world, self.faults, "fuzz: injected started() panic");
         }
         let outcome = self.hooks.init.0.outcome;
-        let (gate_closed, killed) = start_evidence(&self.world, self.instance, ctx.id());
+        let gate_closed = start_evidence(&self.world, self.instance);
         let mut s = self.world.lock();
         let seq = s.tick();
         let inst = &mut s.insts[self.instance];
@@ -810,7 +807,6 @@ impl Actor for Worker {
                 });
             s.starts[i].quiet = Some(quiet);
             s.starts[i].gate_closed = gate_closed;
-            s.starts[i].killed = killed;
         }
         drop(s);
         match outcome {
@@ -1179,19 +1175,16 @@ impl Handler<Note> for Worker {
     }
 }
 
-/// L8 evidence for an owned start under a supervised generation
+/// L8 row 9 evidence for an owned start under a supervised generation
 /// (`StartRec::closable`), taken when its `started()` returns: the readiness
-/// decision follows in the same poll, so what is recorded by then happened
-/// before it, and nothing can be recorded in between. Row 9: from the
-/// generation at the top of the owner chain up to the root, a supervisor
-/// whose admission gate closed (`TClose`: its shutdown, its system's, or its
-/// failure), or a recovery round begun at another slot that took over the
-/// slot of a generation in the chain (`CAssign`, `CStop`: a collateral
-/// stop, not the generation's own exit); the owner's scope gate closes only
-/// on such an ancestor's or the system's shutdown (design 4.1). Row 2: the
-/// child itself received an untrappable kill (`SKill`); an owned member the
-/// driver did not kill is killed only by a scope deadline (S8).
-pub fn start_evidence(world: &World, instance: usize, id: ActorId) -> (bool, bool) {
+/// decision follows in the same poll, so an event recorded by then came
+/// before it, and nothing can be recorded in between. An owned child is
+/// admitted through the gate of the supervisor whose slot holds the
+/// generation at the top of its owner chain (design 4.1: only an ancestor's
+/// or the system's shutdown closes it, never the parent's own exit), so the
+/// evidence is that supervisor's recorded gate close (`TClose`: its
+/// shutdown, its system's, or its failure).
+pub fn start_evidence(world: &World, instance: usize) -> bool {
     crate::evidence::drain();
     let s = world.lock();
     if !s
@@ -1199,26 +1192,15 @@ pub fn start_evidence(world: &World, instance: usize, id: ActorId) -> (bool, boo
         .iter()
         .any(|r| r.instance == instance && r.closable)
     {
-        return (false, false);
+        return false;
     }
     let mut top = instance;
     while let Some(o) = s.insts[top].owner {
         top = o;
     }
-    let mut closed = false;
-    let mut call = s.insts[top].call;
-    while let Some(c) = call {
-        let c = &s.calls[c];
-        let sup = &s.sups[c.inst];
-        if crate::evidence::gate_closed(sup.trace)
-            || crate::evidence::collateral(sup.trace, c.decl, c.mark, false)
-        {
-            closed = true;
-            break;
-        }
-        call = sup.call;
-    }
-    (closed, crate::evidence::killed(id))
+    s.insts[top]
+        .call
+        .is_some_and(|c| crate::evidence::gate_closed(s.sups[s.calls[c].inst].trace))
 }
 
 /// Virtual time now.
