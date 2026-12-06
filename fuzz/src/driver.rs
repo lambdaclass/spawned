@@ -6,8 +6,8 @@
 use crate::fault::{Answer, Bomb, Fx};
 use crate::scenario::*;
 use crate::world::{
-    factory_call, factory_outcome, holder, now, reason, start_prefix, Act, Do, Outcome, Sites,
-    StartAns, StartRec, SupInst, TimerRec, TimerTag, Worker, World,
+    deadline_evidence, factory_call, factory_outcome, holder, now, reason, start_prefix, Act, Do,
+    Outcome, Sites, SlotRef, StartAns, StartRec, State, SupInst, TimerRec, TimerTag, Worker, World,
 };
 use spawned_concurrency::{
     introspection::Placement as Placed,
@@ -471,6 +471,10 @@ fn worker_spec(
     group: &ExecutionGroup,
 ) -> ChildSpec<Worker> {
     let mode = restart_mode(def.restart);
+    world.lock().slot_shutdown.insert(
+        path.clone(),
+        Duration::from_millis(limit_ms(def.shutdown_timeout)),
+    );
     let name = path.clone();
     // `ChildSpec::options` (unified start 9): a start-time name registered
     // with each generation and released at each death (S9), an
@@ -651,7 +655,37 @@ impl Driver {
     /// The driver closed root `root` (stop, shutdown or its system's).
     fn closing(&self, root: usize) {
         let inst = self.roots[root].inst;
-        self.world.lock().sups[inst].closed_at.get_or_insert(now());
+        let mut s = self.world.lock();
+        s.sups[inst].closed_at.get_or_insert(now());
+        s.roots_closing.insert(root);
+    }
+
+    /// Record when each owner in an owned start's chain begins its exit:
+    /// the anchor of its S8 scope deadline (L8, row 2). An owner whose exit
+    /// already began is recorded at once, later than it began, so the
+    /// evidence stays conservative.
+    fn watch_owners(&self, mut owner: Option<usize>) {
+        while let Some(i) = owner {
+            let (aref, next) = {
+                let mut s = self.world.lock();
+                let next = s.insts[i].owner;
+                let aref = s.refs.iter().find(|(j, _)| *j == i).map(|(_, a)| a.clone());
+                match aref {
+                    Some(a) if s.watched.insert(a.id()) => (Some(a), next),
+                    _ => (None, next),
+                }
+            };
+            if let Some(aref) = aref {
+                let id = aref.id();
+                let stopping = aref.context().stopping();
+                let world = self.world.clone();
+                drop(rt::spawn(async move {
+                    stopping.await;
+                    world.lock().exit_began.entry(id).or_insert_with(now);
+                }));
+            }
+            owner = next;
+        }
     }
 
     fn pick(&mut self, index: u8) -> Option<ActorRef<Worker>> {
@@ -934,7 +968,8 @@ impl Driver {
                     aref.context().trap_exit(on);
                     return;
                 }
-                if aref.context().exit_pending() {
+                let pending = aref.context().exit_pending();
+                if pending {
                     self.trap_unknown.insert(aref.id());
                 }
                 // A `started()` that sets the flag itself (`InitHooks::trap`)
@@ -955,6 +990,12 @@ impl Driver {
                     self.world.lock().uncertain.insert(aref.id());
                 }
                 aref.context().trap_exit(on);
+                {
+                    let mut s = self.world.lock();
+                    let tick = s.tick();
+                    s.trap_flag
+                        .insert(aref.id(), ((!pending).then_some(on), tick));
+                }
                 self.traps.insert(aref.id(), (on, self.op));
                 self.trap_log.push((aref.id(), on, self.op));
             }
@@ -1233,6 +1274,12 @@ impl Driver {
                 // A committed member only: a refused start owns nothing.
                 s.insts[instance].owner = parent_inst;
             }
+        }
+        if owned && slot.is_some() {
+            self.watch_owners(parent_inst);
+        }
+        {
+            let mut s = self.world.lock();
             s.insts[instance].name = name.clone();
             if let Some(n) = &name {
                 s.names.insert(id, n.clone());
@@ -1306,6 +1353,7 @@ impl Driver {
                 answer_op: None,
                 quiet: None,
                 closable: owned && slot.is_some(),
+                gate_closed: false,
             });
             s.starts.len() - 1
         };
@@ -1565,6 +1613,16 @@ impl Driver {
             let mut s = self.world.lock();
             s.sups[inst].flat = model.is_some() && sup.is_some();
             s.sups[inst].children = paths.len();
+            if let Some(sup) = &sup {
+                s.root_sups.insert(root, sup.clone());
+            }
+            for ((path, _), slot) in paths.iter().zip(&slots) {
+                let slot = match slot {
+                    Slot::Worker(c) => SlotRef::Worker(c.clone()),
+                    Slot::Nested(n) => SlotRef::Nested(n.clone()),
+                };
+                s.slot_refs.insert(path.clone(), slot);
+            }
         }
         self.roots.push(Root {
             sup,
@@ -2006,16 +2064,43 @@ impl Driver {
                 .chain(s.uncertain.iter().copied())
                 .collect()
         };
-        // A unit stops early on its own when a panic was injected on one of
-        // its turns: a `Down` handler (a later unit's exit, say), a handler,
-        // or a job's `done` callback still running while the coordinator
-        // waits for a later unit. Such a unit is excused from stopping in
-        // order, and still witnesses when it finished.
-        let excused: Vec<bool> = {
+        // A member stops early on its own when a panic was injected on one
+        // of its turns (a `Down` handler, a handler, or a job's `done`
+        // callback still running while the coordinator waits for a later
+        // unit), and so do the siblings its supervisor's restart round stops
+        // with it (OneForAll: all; RestForOne: those declared after it).
+        // Only those members are excused from stopping in order; they still
+        // witness when their unit finished, and every other member of the
+        // unit is checked.
+        let early: std::collections::HashSet<usize> = {
             let s = self.world.lock();
+            let slot_of = |i: usize| s.insts[i].call.map(|c| (s.calls[c].inst, s.calls[c].index));
+            let panicked: Vec<(usize, Option<(usize, usize)>)> = units
+                .iter()
+                .flatten()
+                .filter(|&&i| s.insts[i].turn_panicked)
+                .map(|&i| (i, slot_of(i)))
+                .collect();
+            let collateral = |i: usize| {
+                let Some((sup, index)) = slot_of(i) else {
+                    return false;
+                };
+                panicked.iter().any(|&(_, p)| {
+                    p.is_some_and(|(psup, pindex)| {
+                        psup == sup
+                            && match s.sups[sup].strategy {
+                                SupervisorStrategy::OneForAll => true,
+                                SupervisorStrategy::RestForOne => index > pindex,
+                                _ => false,
+                            }
+                    })
+                })
+            };
             units
                 .iter()
-                .map(|u| u.iter().any(|&i| s.insts[i].turn_panicked))
+                .flatten()
+                .copied()
+                .filter(|&i| s.insts[i].turn_panicked || collateral(i))
                 .collect()
         };
         let units: Vec<Vec<usize>> = {
@@ -2038,6 +2123,7 @@ impl Driver {
             let s = self.world.lock();
             let first_stop = |u: &Vec<usize>| {
                 u.iter()
+                    .filter(|i| !early.contains(i))
                     .filter_map(|&i| s.insts[i].stopped_begin.or(s.insts[i].dropped))
                     .min()
             };
@@ -2050,9 +2136,6 @@ impl Driver {
             };
             let mut found = None;
             'outer: for i in 0..units.len() {
-                if excused[i] {
-                    continue;
-                }
                 for j in i + 1..units.len() {
                     if let (Some(stop), Some(drop)) = (first_stop(&units[i]), last_drop(&units[j]))
                     {
@@ -2189,12 +2272,14 @@ impl Driver {
     /// Supervisors not mid-transition (no child starting, backing off or
     /// stopping) within 15 s of virtual time.
     async fn settle_supervisors(&mut self) -> bool {
-        // A slot still `Running` an instance that already published its
-        // exit is not settled either: its supervisor has not handled the
-        // exit yet (it may wait for the instance's owned members, S8, then
-        // back off). If only that is left at the bound, the tree counts as
-        // settled, so V5 still reports a supervisor that never handles it.
-        let mut stale = false;
+        // A slot still `Running` an instance whose exit began is not settled
+        // either: a restart is pending (its supervisor has not handled the
+        // exit yet; it may wait for the instance's owned members, S8, then
+        // back off). If at the bound nothing is busy and the only pending
+        // restart is of an instance that already published its exit, the
+        // tree counts as settled, so V5 still reports a supervisor that
+        // never handles it.
+        let (mut busy, mut dying, mut stale) = (false, false, false);
         for _ in 0..300 {
             let mut snapshots: Vec<ChildSnapshot> = Vec::new();
             for root in &self.roots {
@@ -2208,7 +2293,7 @@ impl Driver {
             let nested: Vec<SupervisedChild<Worker>> =
                 self.world.lock().nested.values().cloned().collect();
             snapshots.extend(nested.iter().map(|c| c.snapshot()));
-            let busy = snapshots.iter().any(|c| {
+            busy = snapshots.iter().any(|c| {
                 !matches!(
                     c.state,
                     ChildState::Running
@@ -2217,27 +2302,44 @@ impl Driver {
                         | ChildState::Ignored
                 )
             });
-            stale = {
+            (dying, stale) = {
                 let s = self.world.lock();
-                snapshots.iter().any(|c| {
-                    c.state == ChildState::Running
-                        && c.actor_id.is_some_and(|id| {
-                            s.instance_of(id).is_some_and(|i| {
-                                s.insts[i]
-                                    .handle
-                                    .as_ref()
-                                    .is_some_and(|h| h.exit_reason().is_some())
-                            })
-                        })
-                })
+                let running = |c: &&ChildSnapshot| c.state == ChildState::Running;
+                let inst = |c: &ChildSnapshot| c.actor_id.and_then(|id| s.instance_of(id));
+                let published = |i: usize| {
+                    s.insts[i]
+                        .handle
+                        .as_ref()
+                        .is_some_and(|h| h.exit_reason().is_some())
+                };
+                let began = |i: usize| {
+                    let x = &s.insts[i];
+                    published(i)
+                        || x.stopped_begin.is_some()
+                        || x.dropped.is_some()
+                        || s.refs
+                            .iter()
+                            .any(|(j, a)| *j == i && a.context().exit_pending())
+                };
+                (
+                    snapshots
+                        .iter()
+                        .filter(running)
+                        .any(|c| inst(c).is_some_and(began)),
+                    snapshots
+                        .iter()
+                        .filter(running)
+                        .any(|c| inst(c).is_some_and(published)),
+                )
             };
-            if !busy && !stale {
+            if !busy && !dying {
                 self.settled_at = Some(self.world.lock().tick());
                 return true;
             }
             rt::sleep(Duration::from_millis(50)).await;
         }
-        if stale {
+        // Only a published, unhandled exit may remain at the bound.
+        if !busy && stale && dying == stale {
             self.settled_at = Some(self.world.lock().tick());
             return true;
         }
@@ -2274,7 +2376,9 @@ impl Driver {
         for aref in self.targets() {
             self.fence(&aref).await;
         }
-        true
+        // The settled stamp V5 judges by comes after every fence: a child
+        // that died during them is restarted (or its tree failed) first.
+        self.settle_supervisors().await
     }
 
     fn find(&mut self, id: ActorId) -> Option<ActorRef<Worker>> {
@@ -2477,13 +2581,13 @@ impl Driver {
             .map(|a| (a.aref.id(), a.instance, a.aref.child_handle().exit_reason()))
             .collect();
         for (id, instance, exit) in standalone {
-            let (may_stop, panicked, started_panicked, handler_trap) = {
+            let (may_stop, panicked, started_panicked, trap_flag) = {
                 let s = self.world.lock();
                 (
                     s.may_stop.contains(&id),
                     s.insts[instance].panicked,
                     s.insts[instance].started_panicked,
-                    s.handler_trap.contains(&id),
+                    s.trap_flag.get(&id).map(|f| f.0),
                 )
             };
             let Some(exit) = exit else { continue };
@@ -2495,18 +2599,16 @@ impl Driver {
             }
             // A panic sets the reason, but until the death point an
             // untrapped exit signal or link notice still replaces it
-            // (semantics.md L4, `Lifecycle!LateSignalWins`; OTP: a signal
+            // (semantics.md L3, `Lifecycle!LateSignalWins`; OTP: a signal
             // during `terminate` kills with its own reason). The only
             // non-abnormal reason a signal can carry is `Shutdown`.
-            // Only a trap flag the driver set while the actor ran is known
-            // (a call on an exiting actor is not, nor is the flag once a
-            // handler changed it: a `Cmd::Trap` after a recorded
-            // `InitHooks::trap` or `TrapExit` leaves the record stale).
-            // Unknown counts as not trapping: it only excuses a
-            // `Shutdown`, the one reason either flag allows.
-            let trapping = self.traps.get(&id).is_some_and(|t| t.0)
-                && !self.trap_unknown.contains(&id)
-                && !handler_trap;
+            // The flag that counts is the last one known before the exit:
+            // `started()`'s, a handler's (`Cmd::Trap`) or a driver
+            // `trap_exit` on the live actor, whichever came last (no handler
+            // runs once the exit began). A driver call that raced the exit
+            // leaves it unknown, which counts as not trapping: it only
+            // excuses a `Shutdown`, the one reason either flag allows.
+            let trapping = trap_flag == Some(Some(true)) && !self.trap_unknown.contains(&id);
             let late_shutdown = exit == ExitReason::Shutdown(None) && !trapping;
             // L5: a handler panic (not one in `started()`) whose only cause
             // was the panic itself (no kill, signal or link could skip the
@@ -2772,7 +2874,9 @@ impl Driver {
         // or (for a link) its parent while it started.
         if self.undisturbed(r, id) {
             if let Some(expected) = planned(r) {
-                if !resolves_as(answer, &expected) {
+                if !resolves_as(answer, &expected)
+                    && !closed_by_supervisor(&self.world.lock(), r, answer, &expected)
+                {
                     self.violate(
                         "L8: a start's answer differs from its plan's (design 2.3)",
                         format!(
@@ -2799,7 +2903,7 @@ impl Driver {
             || r.parent
                 .as_ref()
                 .is_some_and(|p| s.uncertain.contains(&p.id()));
-        if uncertain || r.closable {
+        if uncertain {
             return false;
         }
         if let Some(quiet) = r.quiet {
@@ -3080,9 +3184,10 @@ impl Driver {
         if self.quiesce().await {
             // Every tree the driver never closed is settled: a restart the
             // contract requires has happened by now (V1, V2, V5 oracles).
-            // The tick of the last settled observation, not a later one: a
-            // child that exits during the fences after it (a job callback's
-            // panic, say) is restarted after it, and judged in a later run.
+            // The tick of quiesce's last settled observation, taken after
+            // its final fences: a child that died during them (a job
+            // callback's panic, say) has been restarted by then, or its
+            // tree has failed.
             let tick = self.settled_at.expect("quiesce settled the supervisors");
             for root in &self.roots {
                 let failure = root.sup.as_ref().and_then(|s| s.failure());
@@ -3103,6 +3208,7 @@ impl Driver {
                 continue;
             };
             trace(|| format!("teardown: shutdown r{root}"));
+            self.world.lock().roots_closing.insert(root);
             let report = sup.shutdown(LONG).await;
             if report.complete {
                 self.root_done(root, &report.children);
@@ -3310,6 +3416,30 @@ fn planned(r: &StartRec) -> Option<StartAns> {
     })
 }
 
+/// An owned start under a supervised generation (`StartRec::closable`) whose
+/// answer the supervisor, an ancestor the driver does not count as a stop
+/// cause, explains (design 4.1), with observed evidence for the one reason
+/// it implies: the generation's scope gate had closed when a ready
+/// `started()` returned (row 9, `Shutdown`), or an owner's scope deadline
+/// had come when the child died (row 2, `Killed`). Anything else, a start
+/// whose gate was open included, is judged against the plan.
+fn closed_by_supervisor(s: &State, r: &StartRec, answer: &StartAns, expected: &StartAns) -> bool {
+    if !r.closable {
+        return false;
+    }
+    match answer {
+        StartAns::Exited {
+            reason: ExitReason::Killed,
+            ..
+        } => deadline_evidence(s, r.instance),
+        StartAns::Exited {
+            reason: ExitReason::Shutdown(None),
+            ..
+        } => r.gate_closed && *expected == StartAns::Started,
+        _ => false,
+    }
+}
+
 /// `answer` is `expected` (a panic's message aside).
 fn resolves_as(answer: &StartAns, expected: &StartAns) -> bool {
     match (answer, expected) {
@@ -3443,7 +3573,10 @@ fn nested_configure(
             let p = format!("{path}/c{j}");
             let group = &groups[w.group as usize % groups.len()];
             let child = builder.add(worker_spec(world.clone(), inst, p.clone(), *w, group))?;
-            world.lock().nested.insert(p, child);
+            let mut s = world.lock();
+            s.slot_refs
+                .insert(p.clone(), SlotRef::Worker(child.clone()));
+            s.nested.insert(p, child);
         }
         Ok(())
     }
@@ -3680,7 +3813,9 @@ async fn startup_checks(world: &World) {
                     .is_none_or(|p| !s.uncertain.contains(&p.id()));
             if r.quiet == Some(true) && certain {
                 if let Some(expected) = planned(&r) {
-                    if !resolves_as(&answer, &expected) {
+                    if !resolves_as(&answer, &expected)
+                        && !closed_by_supervisor(&s, &r, &answer, &expected)
+                    {
                         s.violate(
                             "L8: ready() differs from the start's plan (design 2.3)",
                             format!("w{instance} {:?}: {answer:?}, plan {expected:?}", r.verb),

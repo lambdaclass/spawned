@@ -6,7 +6,10 @@
 
 use spawned_concurrency::{
     message::Message,
-    supervision::{Backoff, RestartMode, SupervisedChild, SupervisorStrategy},
+    supervision::{
+        Backoff, ChildState, RestartMode, SupervisedChild, SupervisedSupervisor, Supervisor,
+        SupervisorStrategy,
+    },
     tasks::{Actor, ActorRef, Context, Handler, Init, Name, Recipient},
     ActorId, ChildHandle, Down, Exit, ExitReason, MonitorRef, StartError,
 };
@@ -125,6 +128,13 @@ pub struct Inst {
     pub turn_panicked: bool,
 }
 
+/// A supervised slot: a worker's or a nested subtree's.
+#[derive(Clone)]
+pub enum SlotRef {
+    Worker(SupervisedChild<Worker>),
+    Nested(SupervisedSupervisor),
+}
+
 /// A start's answer, by the waiter or `ready()` (design 2.5, 5.5).
 #[derive(Debug, Clone, PartialEq)]
 pub enum StartAns {
@@ -238,8 +248,14 @@ pub struct StartRec {
     /// generation's scope gate when it stops or replaces the generation, so
     /// a ready commit fails as row 9 (`Shutdown`), and the scope deadline
     /// kills the members transitively (row 2, `Killed`). Neither is a stop
-    /// cause the driver records (design 4.1), so no plan predicts the result.
+    /// cause the driver records (design 4.1): the plan check accepts either
+    /// answer only with observed evidence (`gate_closed`, the owners' exit
+    /// times in `State::exit_began`).
     pub closable: bool,
+    /// When the child's `started()` returned (the decision follows with no
+    /// yield), an observed cause had closed its generation's scope gate
+    /// ([`gate_closed_evidence`]).
+    pub gate_closed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -332,9 +348,24 @@ pub struct State {
     /// Actors whose trap flag or links changed inside a handler: their
     /// propagation is not predicted.
     pub uncertain: HashSet<ActorId>,
-    /// Actors whose trap flag a handler changed (`Cmd::Trap`): the driver's
-    /// record of the flag is stale from then on (L4).
-    pub handler_trap: HashSet<ActorId>,
+    /// Last known trap flag of each actor and the tick it was set at, from
+    /// whichever came last: `started()`'s `InitHooks::trap`, a handler's
+    /// `Cmd::Trap`, or a driver `trap_exit` on a live actor; `None` once a
+    /// driver call raced the actor's exit (L4).
+    pub trap_flag: HashMap<ActorId, (Option<bool>, u64)>,
+    /// Roots whose admission a driver request closed: a stop, a shutdown,
+    /// its system's, or teardown's (L8, row 9 evidence).
+    pub roots_closing: HashSet<usize>,
+    /// Root supervisors, and every supervised slot by path, for the L8
+    /// evidence that a generation's scope gate closed.
+    pub root_sups: HashMap<usize, Supervisor>,
+    pub slot_refs: BTreeMap<String, SlotRef>,
+    /// A supervised worker slot's spec `shutdown_timeout`, by path.
+    pub slot_shutdown: HashMap<String, Duration>,
+    /// When a watched owner's exit began (`Context::stopping`, observed as
+    /// it happened): the anchor of its S8 scope deadline (L8, row 2).
+    pub exit_began: HashMap<ActorId, Duration>,
+    pub watched: HashSet<ActorId>,
     /// Actors something may have stopped (direct stop, injected panic,
     /// link, system shutdown).
     pub may_stop: HashSet<ActorId>,
@@ -746,6 +777,11 @@ impl Actor for Worker {
         // The trap flag `started()` leaves decides its held signals (2.3).
         if let Some(on) = self.hooks.init.0.trap {
             ctx.trap_exit(on);
+            {
+                let mut s = self.world.lock();
+                let tick = s.tick();
+                s.trap_flag.insert(ctx.id(), (Some(on), tick));
+            }
             // The driver records a standalone start's planned trap (owned
             // children's slots end in `/o<op>`); a factory's is unknown to
             // it, so its link propagation is not predicted.
@@ -765,6 +801,7 @@ impl Actor for Worker {
             inject_panic(&self.world, self.faults, "fuzz: injected started() panic");
         }
         let outcome = self.hooks.init.0.outcome;
+        let gate_closed = gate_closed_evidence(&self.world, self.instance);
         let mut s = self.world.lock();
         let seq = s.tick();
         let inst = &mut s.insts[self.instance];
@@ -776,12 +813,12 @@ impl Actor for Worker {
         let causes = |s: &State, id: ActorId| s.causes.get(&id).copied().unwrap_or(0);
         if let Some(i) = s.starts.iter().position(|r| r.instance == self.instance) {
             let r = &s.starts[i];
-            let quiet = !r.closable
-                && causes(&s, id) == r.causes
+            let quiet = causes(&s, id) == r.causes
                 && r.parent.as_ref().is_none_or(|p| {
                     causes(&s, p.id()) == r.parent_causes && p.exit_reason().is_none()
                 });
             s.starts[i].quiet = Some(quiet);
+            s.starts[i].gate_closed = gate_closed;
         }
         drop(s);
         match outcome {
@@ -1002,8 +1039,10 @@ impl Handler<Do> for Worker {
                 }
                 Act::Trap(on) => {
                     self.uncertain(ctx.id(), None);
-                    self.world.lock().handler_trap.insert(ctx.id());
                     ctx.trap_exit(on);
+                    let mut s = self.world.lock();
+                    let tick = s.tick();
+                    s.trap_flag.insert(ctx.id(), (Some(on), tick));
                 }
                 Act::Register(name) => {
                     let _ = ctx.register_name(&name);
@@ -1146,6 +1185,96 @@ impl Handler<Note> for Worker {
         self.handler_fault(site::NOTE_PANIC, _ctx, "fuzz: injected Note handler panic");
         __reply.reply(__value);
     }
+}
+
+/// L8, row 9 evidence for an owned start under a supervised generation
+/// (`StartRec::closable`), read when its `started()` returns: an observed
+/// cause has closed the generation's scope gate. The driver closed its root
+/// (a stop, a shutdown, its system's, teardown); the root or a nested
+/// ancestor failed (a failing tree records it before it closes); or a
+/// nested ancestor's slot, or the generation's own slot, no longer runs
+/// that generation (a restart round marks the slot `Stopping` as it closes
+/// the gate).
+pub fn gate_closed_evidence(world: &World, instance: usize) -> bool {
+    let (generation, sup, slots) = {
+        let s = world.lock();
+        if !s
+            .starts
+            .iter()
+            .any(|r| r.instance == instance && r.closable)
+        {
+            return false;
+        }
+        let mut top = instance;
+        while let Some(o) = s.insts[top].owner {
+            top = o;
+        }
+        let Some(path) = s.insts[top].slot.clone() else {
+            return false;
+        };
+        let Some(root) = path
+            .strip_prefix('r')
+            .and_then(|p| p.split('/').next())
+            .and_then(|r| r.parse::<usize>().ok())
+        else {
+            return false;
+        };
+        if s.roots_closing.contains(&root) {
+            return true;
+        }
+        let parts: Vec<&str> = path.split('/').collect();
+        let slots: Vec<SlotRef> = (2..=parts.len())
+            .filter_map(|k| s.slot_refs.get(&parts[..k].join("/")).cloned())
+            .collect();
+        (s.insts[top].id, s.root_sups.get(&root).cloned(), slots)
+    };
+    // Outside the world lock: a snapshot takes the slot's own lock.
+    if sup.is_some_and(|s| s.failure().is_some()) {
+        return true;
+    }
+    slots.iter().any(|slot| match slot {
+        SlotRef::Nested(n) => {
+            n.snapshot().state != ChildState::Running
+                || n.current().map_or(true, |s| s.failure().is_some())
+        }
+        SlotRef::Worker(c) => {
+            let snap = c.snapshot();
+            snap.state != ChildState::Running || snap.actor_id != generation
+        }
+    })
+}
+
+/// L8, row 2 evidence: an owner in the start's chain began its exit (as
+/// observed when it happened) at least its shortest possible S8 cleanup
+/// timeout before the child's state was dropped, so its scope deadline can
+/// have fired. A generation's scope uses min(5 s, the spec's
+/// `shutdown_timeout`) once its supervisor observed the stop, else the 5 s
+/// default; an owned member's scope the 5 s default.
+pub fn deadline_evidence(s: &State, instance: usize) -> bool {
+    const DEFAULT: Duration = Duration::from_secs(5);
+    let Some(died) = s.insts[instance].dropped_at else {
+        return false;
+    };
+    let mut owner = s.insts[instance].owner;
+    while let Some(i) = owner {
+        let x = &s.insts[i];
+        if let Some(began) = x.id.and_then(|id| s.exit_began.get(&id)) {
+            let timeout = match x.slot.as_deref() {
+                Some(p) if !p.contains("/o") => s
+                    .slot_shutdown
+                    .get(p)
+                    .copied()
+                    .unwrap_or(DEFAULT)
+                    .min(DEFAULT),
+                _ => DEFAULT,
+            };
+            if died >= *began + timeout {
+                return true;
+            }
+        }
+        owner = x.owner;
+    }
+    false
 }
 
 /// Virtual time now.

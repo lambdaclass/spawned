@@ -6,19 +6,23 @@
   seven distinct failures, all oracle false positives; no framework bug.
   Every artifact was an oracle verdict followed by the harness's deliberate
   `abort()` (libFuzzer's "deadly signal"). Fixed in the harness, each with a
-  regression in `fuzz/tests/`: L4 read a trap flag a handler had since
-  changed (`handler_trap_then_late_shutdown`); L8 judged the plan of an
-  owned start whose supervised generation was stopped or killed at its scope
-  deadline (`owned_start_gate_closed_by_supervisor`,
-  `owned_start_killed_at_scope_deadline`) and missed a supervised parent's
-  kill when checking `ParentExited`
-  (`supervised_parent_killed_while_child_starts`); X8 took the first fence
-  after publication as conclusive for an abandoned monitor's `Down`
-  (`abandoned_monitor_down_after_fence`); S2 did not excuse a unit that
-  crashed on its own during ordered shutdown
-  (`job_panic_during_ordered_shutdown`); V5 judged restarts from a settle
-  stamp taken after a death the supervisor had not handled
-  (`exit_after_settled_stamp`). Test-only.
+  regression in `fuzz/tests/`:
+  - L4 read a stale trap flag; it now uses the flag's last known value
+    (`handler_trap_then_late_shutdown`).
+  - L8 rejected the `Shutdown` (gate closed) or `Killed` (scope deadline)
+    answer of an owned start whose supervised generation was stopped; each
+    is now accepted only with observed evidence for it
+    (`owned_start_gate_closed_by_supervisor`,
+    `owned_start_killed_at_scope_deadline`).
+  - L8 missed a supervised parent's kill when checking `ParentExited`
+    (`supervised_parent_killed_while_child_starts`).
+  - X8 took the first fence after publication as conclusive for an
+    abandoned monitor's `Down` (`abandoned_monitor_down_after_fence`).
+  - S2 did not excuse a member that crashed on its own during ordered
+    shutdown; only that member (and its cohort siblings) is excused now
+    (`job_panic_during_ordered_shutdown`).
+  - V5 stamped settlement before a death in the final fences; the stamp now
+    follows them (`exit_after_settled_stamp`). Test-only.
 
 - Test fix: `supervision_trace::trace_unpublished_generation_killed_or_stuck`
   waited for `generation == 2` before shutting the supervisor down, but the

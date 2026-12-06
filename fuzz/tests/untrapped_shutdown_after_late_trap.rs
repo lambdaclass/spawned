@@ -2,7 +2,7 @@
 //! executions): all 9 failing inputs were this one, oracle L4, a harness
 //! false positive. An actor panicked in a handler; during its `stopped()` an
 //! untrapped `Shutdown` signal (its system's shutdown) replaced the reason
-//! (semantics.md L4, `Lifecycle!LateSignalWins`), so it published
+//! (semantics.md L3, `Lifecycle!LateSignalWins`), so it published
 //! `Shutdown(None)`. The oracle excuses exactly that for a non-trapping
 //! actor, but it read the trap flag from the driver's later
 //! `trap_exit(true)` on the already-exited actor, an inert call. A trap flag
