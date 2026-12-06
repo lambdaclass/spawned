@@ -52,10 +52,10 @@ class Analysis(unittest.TestCase):
     """A 4 h paired run: soak from t=1800, stop at 4 h, 30 s samples."""
 
     def make_run(self, cand_rss_slope=0.0, cand_fd_slope=0.0, rejected=0, panic_line=False,
-                 timed_out=False, outcome="complete"):
+                 timed_out=False, outcome="complete", ctrl_rejected=0, paired=True):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(d))
-        cfg = dict(qualify.DEFAULTS, CLIENT="ethlambda", NETWORK="mainnet", PAIRED="1", PRESET="")
+        cfg = dict(qualify.DEFAULTS, CLIENT="ethlambda", NETWORK="mainnet", PAIRED="1" if paired else "0", PRESET="")
         (d / "config.json").write_text(json.dumps(cfg))
         (d / "manifest.json").write_text(json.dumps({"labels": {"candidate": {"spawned": {
             "binary": ["crates.io 0.8.0"], "ok": True, "problems": []}}}}))
@@ -81,7 +81,7 @@ class Analysis(unittest.TestCase):
                                 "rss_mb": 2000 + (cand_rss_slope * h if cand else 0) + (i % 7),
                                 "fds": 500 + (cand_fd_slope * h if cand else 0), "threads": 50, "head": i // 12,
                                 "sync_distance": 0, "peers": 50, "sp_messages_handled_total": i * 10,
-                                "sp_messages_rejected_total": rejected if cand and i > 7200 else 0,
+                                "sp_messages_rejected_total": (rejected if cand else ctrl_rejected) if i > 7200 else 0,
                                 "sp_requests_timed_out_total": 0, "sp_handlers_panicked_total": 0,
                                 "sp_actors_active": 5, "sp_mailbox_depth": 0})
         stops = [{"utc": "x", "label": "candidate", "pid": 20, "signal": "TERM", "elapsed_s": 41 if timed_out else 0.3,
@@ -111,9 +111,30 @@ class Analysis(unittest.TestCase):
         _, _, checks = self.verdict(self.make_run(cand_fd_slope=12))
         self.assertEqual(checks["fd slope"], "FAIL")
 
-    def test_rejected_messages_fail(self):
-        _, _, checks = self.verdict(self.make_run(rejected=3))
-        self.assertEqual(checks["spawned counters"], "FAIL")
+    def counters(self, **kw):
+        return self.verdict(self.make_run(**kw))[2]["spawned counters"]
+
+    def test_rejected_messages_unpaired_fail(self):
+        # Alone there is no baseline: any rejection fails (compare with a paired run).
+        self.assertEqual(self.counters(rejected=3, paired=False), "FAIL")
+        self.assertEqual(self.counters(rejected=0, paired=False), "PASS")
+
+    def test_rejected_messages_against_the_control(self):
+        # Both nodes handle the same number of messages here, so p = 0.5.
+        self.assertEqual(self.counters(rejected=0, ctrl_rejected=0), "PASS")
+        self.assertEqual(self.counters(rejected=3, ctrl_rejected=3), "PASS")
+        self.assertEqual(self.counters(rejected=0, ctrl_rejected=7), "PASS")
+        # Few events: 3 vs 0 is 0.5^3 = 12.5% likely at equal rates, not evidence either way.
+        self.assertEqual(self.counters(rejected=3, ctrl_rejected=0), "PASS")
+        # A clearly higher candidate rate fails, with or without control rejections.
+        self.assertEqual(self.counters(rejected=5, ctrl_rejected=0), "FAIL")
+        self.assertEqual(self.counters(rejected=12, ctrl_rejected=3), "FAIL")
+        self.assertEqual(self.counters(rejected=100, ctrl_rejected=60), "FAIL")
+
+    def test_rejection_tail_probability(self):
+        self.assertAlmostEqual(analyze.binomial_tail(3, 3, 0.5), 0.125)
+        self.assertAlmostEqual(analyze.binomial_tail(0, 4, 0.3), 1.0)
+        self.assertAlmostEqual(analyze.binomial_tail(2, 2, 0.25), 0.0625)
 
     def test_panic_and_unbounded_stop_fail(self):
         _, _, checks = self.verdict(self.make_run(panic_line=True, timed_out=True))

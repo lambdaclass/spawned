@@ -11,6 +11,7 @@ at least MIN_TREND_S and only on the process that ran the whole window.
 """
 import csv
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,11 @@ def num(v):
         return float(v)
     except Exception:
         return None
+
+
+def binomial_tail(k, n, p):
+    """P(X >= k) for X ~ Binomial(n, p)."""
+    return sum(math.comb(n, i) * p ** i * (1 - p) ** (n - i) for i in range(k, n + 1))
 
 
 def read_jsonl(p):
@@ -197,6 +203,36 @@ class Analysis:
             if v is not None and r["pid"] != exclude_pid:
                 last[r["pid"]] = max(v, last.get(r["pid"], 0))
         return sum(last.values()) if last else None
+
+    def rejections_ok(self, rej):
+        """Judge `messages_rejected` (sends refused with `NoProc`: the target was past its death point).
+
+        A client that sends to actors dying concurrently (a peer connection closing while a
+        broadcaster still holds its handle) produces these at a low rate on any spawned, so the
+        count is judged against the control when there is one: given the rejections of both nodes,
+        the candidate's share is binomial with p = its share of handled messages if both reject at
+        the same per-message rate. FAIL when the candidate's count is above TH_REJECTED and that
+        share is improbable (P(X >= candidate) < TH_REJECTED_P). Unpaired: above TH_REJECTED fails.
+        A handful of events cannot separate the rates (3 vs 0 at p = 0.5 is 12.5% likely), so every
+        rejection must still be explained (docs/TESTING.md, "Rejected messages").
+        """
+        if rej is None:
+            return True, "n/a"
+        floor = self.th("TH_REJECTED")
+        krej = self.per_pid_counter("control", "sp_messages_rejected_total") if self.paired else None
+        ch = self.per_pid_counter("candidate", "sp_messages_handled_total")
+        kh = self.per_pid_counter("control", "sp_messages_handled_total") if self.paired else None
+        if krej is None or not ch or not kh:
+            why = "unpaired: compare with a paired run" if not self.paired else "no control counters"
+            return rej <= floor, f"{rej:.0f} (whole run; {why}; TH_REJECTED={self.cfg['TH_REJECTED']})"
+        share = ch / (ch + kh)
+        n, k = int(rej + krej), int(rej)
+        tail = binomial_tail(k, n, share)
+        alpha = float(self.cfg.get("TH_REJECTED_P", "0.05"))
+        ok = rej <= floor or tail >= alpha
+        return ok, (f"candidate {k} ({rej / ch * 1e8:.2f} per 1e8 handled), control {krej:.0f} "
+                    f"({krej / kh * 1e8:.2f} per 1e8); P(candidate >= {k} | same rate) = {tail:.3f}, "
+                    f"TH_REJECTED_P={alpha}")
 
     # ---- logs
     def panics(self):
@@ -453,14 +489,15 @@ class Analysis:
             hp = self.per_pid_counter("candidate", "sp_handlers_panicked_total", exclude_pid=fp)
             to = cand.get("sp_requests_timed_out_total")
             bad = []
-            if rej is not None and rej > self.th("TH_REJECTED"):
+            rej_ok, rej_detail = self.rejections_ok(rej)
+            if not rej_ok:
                 bad.append("rejected")
             if hp is not None and hp > self.th("TH_HANDLER_PANICS"):
                 bad.append("handler panics")
             if to is not None and to > self.th("TH_TIMEOUTS"):
                 bad.append("timeouts")
             self.check("spawned counters", "FAIL" if bad else "PASS",
-                       f"messages_rejected {fmt(rej, 0)} (whole run), handlers_panicked {fmt(hp, 0)} (whole run, "
+                       f"messages_rejected {rej_detail}, handlers_panicked {fmt(hp, 0)} (whole run, "
                        f"fault process excluded), requests_timed_out {fmt(to, 0)} (soak window)")
         # 10. completion
         complete = self.outcome == "complete"

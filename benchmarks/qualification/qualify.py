@@ -100,13 +100,16 @@ DEFAULTS = {
     "TH_SYNCED_PCT": "99", "TH_SYNCED_MARGIN_PCT": "1",
     "TH_API_OK_PCT": "99",
     "TH_PANICS": "0", "TH_REJECTED": "0", "TH_TIMEOUTS": "0", "TH_HANDLER_PANICS": "0",
+    # paired: candidate rejections above TH_REJECTED fail only if improbable at the control's rate
+    "TH_REJECTED_P": "0.05",
 }
 
 PRESETS = {
     # Release gate: 24 h ethlambda candidate next to ethlambda main.
     "ethlambda-paired-24h": {"CLIENT": "ethlambda", "PAIRED": "1", "DURATION_S": "86400"},
-    # Release gate: 48 h after sync, one ethrex node, jemalloc heap profiles every 4 h.
-    "ethrex-memory-48h": {"CLIENT": "ethrex", "PAIRED": "0", "HEAP_PROFILE": "1", "WAIT_SYNC": "1",
+    # Release gate: 48 h after sync, the ethrex port next to ethrex main (each with its
+    # Lighthouse), jemalloc heap profiles every 4 h. Paired so rejections have a baseline.
+    "ethrex-memory-48h": {"CLIENT": "ethrex", "PAIRED": "1", "HEAP_PROFILE": "1", "WAIT_SYNC": "1",
                           "SOAK_ANCHOR": "sync", "DURATION_S": "172800", "SAMPLE_S": "60",
                           "SHUTDOWN_SIGNALS": "", "FAULTS": "0", "SETTLE_S": "1800", "DISK_MIN_GB": "30"},
     # Every phase, shortened: a harness check, not a qualification.
