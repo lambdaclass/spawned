@@ -9,6 +9,9 @@
 //!
 //! The recorders are process-wide, so a run holds [`RunGuard`] (one run at a
 //! time per process; libFuzzer runs one anyway, the corpus tests queue).
+//! The simulator drops a run's remaining tasks after its body, so after the
+//! guard, and they may record more events for the run's ids: the thread's
+//! next run, or its exit, takes them (a thread's runs are sequential).
 //! Events are moved into this module's store by [`drain`]: a query after a
 //! drain sees every event recorded up to that point.
 
@@ -35,9 +38,21 @@ mod imp {
 
     static RUN: Mutex<()> = Mutex::new(());
     static STORE: Mutex<Option<Store>> = Mutex::new(None);
-    /// The trace ids taken out of the library's buffers after the last
-    /// run, from the first one not swept before it.
-    static SWEPT: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    /// The highest trace id swept so far.
+    static SWEPT: Mutex<u64> = Mutex::new(0);
+
+    /// The ids of this thread's last run, swept again once its teardown is
+    /// over: at the thread's next run or at its exit.
+    struct Pending(std::cell::Cell<(u64, u64)>);
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            let (lo, hi) = self.0.get();
+            sweep(lo, hi);
+        }
+    }
+    thread_local! {
+        static PENDING: Pending = const { Pending(std::cell::Cell::new((1, 0))) };
+    }
 
     /// Take every buffered event of trace ids `lo..=hi`.
     fn sweep(lo: u64, hi: u64) {
@@ -60,9 +75,8 @@ mod imp {
     /// Start a run: a fresh store, and every start recorded from now on.
     pub fn begin() -> RunGuard {
         let guard = RunGuard(lock(&RUN));
-        // The last run's tasks dropped after its guard (an aborted run) may
-        // have recorded more events for its ids.
-        let (lo, hi) = *lock(&SWEPT);
+        // This thread's last run is over, its teardown included.
+        let (lo, hi) = PENDING.with(|p| p.0.get());
         sweep(lo, hi);
         *lock(&STORE) = Some(Store::default());
         lt::record_start(0);
@@ -77,10 +91,11 @@ mod imp {
             let _ = lt::take_start();
             let last = with(|s| s.ids.last().copied()).unwrap_or(0);
             let mut swept = lock(&SWEPT);
-            let lo = swept.1 + 1;
+            let lo = *swept + 1;
             sweep(lo, last);
             if last >= lo {
-                *swept = (lo, last);
+                *swept = last;
+                let _ = PENDING.try_with(|p| p.0.set((lo, last)));
             }
             *lock(&STORE) = None;
         }

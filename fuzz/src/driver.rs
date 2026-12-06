@@ -683,6 +683,11 @@ impl Driver {
         self.world.lock().stoppable(id);
     }
 
+    /// A stop cause that may reach `id` as a signal (`State::signalled`).
+    fn may_signal(&self, id: ActorId) {
+        self.world.lock().signal(id);
+    }
+
     /// Resolve a command's operands against the current population.
     fn act(&mut self, cmd: Cmd, to: &ActorRef<Worker>) -> Act {
         match cmd {
@@ -723,7 +728,7 @@ impl Driver {
             Cmd::Register(v) => Act::Register(format!("{REGISTERED_PREFIX}{}", v % 4)),
             Cmd::Stop(i, r) => match self.pick(i) {
                 Some(peer) => {
-                    self.may_stop(peer.id());
+                    self.may_signal(peer.id());
                     Act::Stop(peer.child_handle(), reason(r))
                 }
                 None => Act::Noop,
@@ -857,8 +862,8 @@ impl Driver {
                 let (Some(pa), Some(pb)) = (self.pick(a), self.pick(b)) else {
                     return;
                 };
-                self.may_stop(pa.id());
-                self.may_stop(pb.id());
+                self.may_signal(pa.id());
+                self.may_signal(pb.id());
                 // A context whose actor already exited, or whose exit began,
                 // cannot link (0.8, as in OTP: an exiting process cannot call
                 // link): the call is inert, so nothing is predicted for the
@@ -985,7 +990,7 @@ impl Driver {
             }
             Op::Stop { who, reason: r } => {
                 let Some(aref) = self.pick(who) else { return };
-                self.may_stop(aref.id());
+                self.may_signal(aref.id());
                 let handle = aref.child_handle();
                 if handle.is_alive() {
                     self.requested.entry(aref.id()).or_insert(reason(r));
@@ -1340,8 +1345,8 @@ impl Driver {
         };
         // Stop causes the start itself brings.
         if let (Verb::Link, Some(p)) = (verb, &parent) {
-            self.may_stop(p.id());
-            self.may_stop(id);
+            self.may_signal(p.id());
+            self.may_signal(id);
             if owned {
                 self.owners.insert(id, p.id());
             }
@@ -1370,7 +1375,7 @@ impl Driver {
         self.handles.insert(id, aref.child_handle());
         if let Some(sys) = sys {
             if self.systems[sys].shut || self.systems[sys].system.is_none() {
-                self.may_stop(id);
+                self.may_signal(id);
             }
             self.units.push((sys, Unit::Actor(self.actors.len())));
         }
@@ -1904,7 +1909,7 @@ impl Driver {
             .map(|a| a.aref.id())
             .collect();
         for id in ids {
-            self.may_stop(id);
+            self.may_signal(id);
         }
     }
 
@@ -2541,13 +2546,14 @@ impl Driver {
             .map(|a| (a.aref.id(), a.instance, a.aref.child_handle().exit_reason()))
             .collect();
         for (id, instance, exit) in standalone {
-            let (may_stop, panicked, started_panicked, trap_flag) = {
+            let (may_stop, panicked, started_panicked, trap_flag, signalled) = {
                 let s = self.world.lock();
                 (
                     s.may_stop.contains(&id),
                     s.insts[instance].panicked,
                     s.insts[instance].started_panicked,
                     s.trap_flag.get(&id).map(|f| f.0),
+                    s.signalled.contains(&id),
                 )
             };
             let Some(exit) = exit else { continue };
@@ -2567,9 +2573,11 @@ impl Driver {
             // `trap_exit` on the live actor, whichever came last. A driver
             // call that raced the exit leaves it unknown until a later known
             // value replaces it; unknown counts as not trapping: it only
-            // excuses a `Shutdown`, the one reason either flag allows.
+            // excuses a `Shutdown`, the one reason either flag allows. The
+            // flag only says how a signal would be handled: the excuse also
+            // needs a cause that could have sent one (`State::signalled`).
             let trapping = trap_flag == Some(Some(true));
-            let late_shutdown = exit == ExitReason::Shutdown(None) && !trapping;
+            let late_shutdown = exit == ExitReason::Shutdown(None) && !trapping && signalled;
             // L5: a handler panic (not one in `started()`) whose only cause
             // was the panic itself (no kill, signal or link could skip the
             // hook) still runs `stopped()`.
@@ -2834,7 +2842,7 @@ impl Driver {
         // or (for a link) its parent while it started.
         if self.undisturbed(r, id) {
             if let Some(expected) = planned(r) {
-                if !resolves_as(answer, &expected) && !closed_by_supervisor(r, answer, &expected) {
+                if !plan_holds(r, answer, &expected) {
                     self.violate(
                         "L8: a start's answer differs from its plan's (design 2.3)",
                         format!(
@@ -3401,6 +3409,22 @@ fn closed_by_supervisor(r: &StartRec, answer: &StartAns, expected: &StartAns) ->
     }
 }
 
+/// A start's `answer` agrees with its plan's `expected` one. When the
+/// admitting supervisor's gate closed before a ready decision, row 9 decides
+/// it (`Shutdown`), unless its kill came first (row 2).
+fn plan_holds(r: &StartRec, answer: &StartAns, expected: &StartAns) -> bool {
+    if r.gate_closed && *expected == StartAns::Started {
+        return matches!(
+            answer,
+            StartAns::Exited {
+                reason: ExitReason::Shutdown(None) | ExitReason::Killed,
+                ..
+            }
+        ) && closed_by_supervisor(r, answer, expected);
+    }
+    resolves_as(answer, expected) || closed_by_supervisor(r, answer, expected)
+}
+
 /// `answer` is `expected` (a panic's message aside).
 fn resolves_as(answer: &StartAns, expected: &StartAns) -> bool {
     match (answer, expected) {
@@ -3779,9 +3803,7 @@ async fn startup_checks(world: &World) {
                     .is_none_or(|p| !s.uncertain.contains(&p.id()));
             if r.quiet == Some(true) && certain {
                 if let Some(expected) = planned(&r) {
-                    if !resolves_as(&answer, &expected)
-                        && !closed_by_supervisor(&r, &answer, &expected)
-                    {
+                    if !plan_holds(&r, &answer, &expected) {
                         s.violate(
                             "L8: ready() differs from the start's plan (design 2.3)",
                             format!("w{instance} {:?}: {answer:?}, plan {expected:?}", r.verb),

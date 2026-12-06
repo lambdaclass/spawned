@@ -360,6 +360,11 @@ pub struct State {
     /// How many separate causes could have stopped each actor (every
     /// `stoppable` call): X8 predicts the reason only when there was one.
     pub causes: HashMap<ActorId, u32>,
+    /// Actors a cause other than their own turns may have sent an exit
+    /// signal or stop: a link (a peer's exit), a stop or exit request, or
+    /// their system's shutdown or drop. L4 excuses a late `Shutdown` only
+    /// for these.
+    pub signalled: HashSet<ActorId>,
     pub live: BTreeMap<String, i64>,
     pub live_total: i64,
     pub sups: Vec<SupInst>,
@@ -544,6 +549,11 @@ impl State {
     pub fn stoppable(&mut self, id: ActorId) {
         self.may_stop.insert(id);
         *self.causes.entry(id).or_default() += 1;
+    }
+    /// Record a cause that may stop `id` with a signal (see `signalled`).
+    pub fn signal(&mut self, id: ActorId) {
+        self.stoppable(id);
+        self.signalled.insert(id);
     }
     pub fn tick(&mut self) -> u64 {
         self.seq += 1;
@@ -1009,6 +1019,7 @@ impl Handler<Do> for Worker {
                 }
                 Act::Link(peer) => {
                     self.uncertain(ctx.id(), Some(peer.id()));
+                    self.world.lock().signalled.extend([ctx.id(), peer.id()]);
                     ctx.link(&peer);
                 }
                 Act::Unlink(peer) => {
@@ -1045,7 +1056,7 @@ impl Handler<Do> for Worker {
                     });
                 }
                 Act::Stop(target, reason) => {
-                    self.world.lock().stoppable(target.id());
+                    self.world.lock().signal(target.id());
                     target.stop_with_reason(reason);
                 }
             }
