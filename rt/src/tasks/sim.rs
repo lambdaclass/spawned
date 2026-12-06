@@ -666,6 +666,10 @@ pub const SHARED_IDS: u64 = 1 << 32;
 /// among everything alive in the process, which the process-global tables
 /// keyed by id (actor and system listings, reply-registry keys, the name
 /// registry) rely on.
+///
+/// Ids are unique within a world and among worlds alive together, not across
+/// worlds that ran one after another: an id kept past its world (an
+/// `ActorId` stored in a static, say) may name an actor of a later world.
 pub fn next_id(counter: &'static AtomicU64) -> u64 {
     if let Some(shared) = world_with_ids() {
         if let Some(ids) = &shared.ids {
@@ -673,6 +677,7 @@ pub fn next_id(counter: &'static AtomicU64) -> u64 {
             let next = ids.entry(counter as *const AtomicU64 as usize).or_insert(1);
             let id = *next;
             *next += 1;
+            debug_assert!(id < SHARED_IDS, "a world drew 2^32 ids from one counter");
             return id;
         }
     }

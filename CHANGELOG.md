@@ -4,8 +4,7 @@
 
 - Simulator determinism D5: same-seed reruns now write byte-identical
   lifecycle traces. Under `--cfg spawned_sim` a world that is the only one
-  alive in the process draws actor, monitor, link-edge, registration,
-  admission, system, reply-registry and trace ids (supervisor traces, job,
+  alive in the process draws actor, monitor, link-edge, admission, system, reply-registry and trace ids (supervisor traces, job,
   disposal and disposal-worker numbers) from its own counters, starting at
   1, instead of process-global ones; concurrent worlds (libtest's parallel
   threads) and threads without a world keep process-global ids, offset by

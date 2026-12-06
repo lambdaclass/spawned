@@ -25,8 +25,16 @@ Usage (docs/TESTING.md, "Same-seed reruns (S2)"):
     python3 scripts/check-sim-rerun.py --jobs 4 \\
       --test supervision_trace --test cohort_trace ...
 
-`--skip TARGET::TEST` leaves a test out of both runs. `--out DIR` keeps both runs' traces (default: a temporary
-directory, removed on success).
+Each target writes to a directory of its own in each run, and every target
+must list at least one test and write at least one trace file, so a suite
+that stops running or recording fails the check instead of dropping out of
+the comparison. `--no-traces TARGET` exempts a target that only runs tests.
+Variables that pick a different world for one run than for the other
+(`SPAWNED_SIM_SEED`, a tape, an iteration count, a strategy, shrinking) are
+refused; `SPAWNED_SIM_SEEDS` sets the sweep of both runs.
+
+`--skip TARGET::TEST` leaves a test out of both runs. `--out DIR` keeps both
+runs' traces (default: a temporary directory, removed on success).
 """
 import argparse
 import filecmp
@@ -46,9 +54,19 @@ sim = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(sim)
 
 
-def trace_env(directory):
+# Each changes which world a run ends on, or replays one, so the two runs
+# would not compare the same world.
+REFUSED_ENV = ("SPAWNED_SIM_SEED", "SPAWNED_SIM_TAPE", "SPAWNED_SIM_ITERATIONS",
+               "SPAWNED_SIM_STRATEGY", "SPAWNED_SIM_SHRINK")
+
+
+def trace_env(directory, **extra):
     os.makedirs(directory, exist_ok=True)
-    return dict(os.environ, LIFECYCLE_TRACE_DIR=os.path.abspath(directory))
+    return dict(os.environ, LIFECYCLE_TRACE_DIR=os.path.abspath(directory), **extra)
+
+
+def count_files(directory):
+    return sum(len(f) for _, _, f in os.walk(directory))
 
 
 def run_binary(target, exe, cwd, skip, timeout, env):
@@ -88,11 +106,17 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--test", action="append", required=True)
     ap.add_argument("--skip", action="append", default=[])
+    ap.add_argument("--no-traces", action="append", default=[],
+                    help="a target that writes no traces (still must list tests)")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=120)
     ap.add_argument("--out")
     ap.add_argument("--no-locked", action="store_true")
     args = ap.parse_args()
+    refused = [v for v in REFUSED_ENV if v in os.environ]
+    if refused:
+        sys.exit(f"check-sim-rerun: unset {', '.join(refused)}: the two runs must "
+                 "run the same seeds (use SPAWNED_SIM_SEEDS for the sweep)")
 
     bins = sim.build([("spawned-concurrency", False)], args.test,
                      not args.no_locked, "lifecycle-trace,failpoints")
@@ -104,13 +128,12 @@ def main():
     failed = []
 
     # 1. One process per binary, its tests in sequence.
-    env = trace_env(first)
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for target, status, secs, text in pool.map(
             lambda b: run_binary(
                 b[0], b[1], b[2],
                 [s.split("::", 1)[1] for s in args.skip if s.startswith(b[0] + "::")],
-                args.timeout * 10, env),
+                args.timeout * 10, trace_env(os.path.join(first, b[0]))),
             bins,
         ):
             print(f"{status}: {target}, one process ({secs:.1f}s)", flush=True)
@@ -120,14 +143,19 @@ def main():
 
     # 2. One process per test, the last seed only.
     seeds = int(os.environ.get("SPAWNED_SIM_SEEDS", "8"))
-    env = dict(trace_env(second), SPAWNED_SIM_SEED=str(seeds - 1))
     jobs = []
     for target, exe, cwd in bins:
-        jobs += [(target, exe, cwd, t) for t in sim.list_tests(exe, cwd)
+        tests = [t for t in sim.list_tests(exe, cwd)
                  if f"{target}::{t}" not in args.skip]
+        if not tests:
+            failed.append(f"{target} (no tests)")
+            print(f"FAILED: {target} lists no tests to run", flush=True)
+        jobs += [(target, exe, cwd, t) for t in tests]
     with ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for target, test, status, secs, text in pool.map(
-            lambda j: sim.run_one(j, args.timeout, env), jobs
+            lambda j: sim.run_one(j, args.timeout, trace_env(
+                os.path.join(second, j[0]), SPAWNED_SIM_SEED=str(seeds - 1))),
+            jobs,
         ):
             if status != "ok":
                 failed.append(f"{target}::{test}")
@@ -137,11 +165,14 @@ def main():
     if failed:
         sys.exit(f"check-sim-rerun: {len(failed)} failed: {', '.join(failed)}")
 
-    files = sum(len(f) for _, _, f in os.walk(first))
+    silent = [t for t, _, _ in bins if t not in args.no_traces
+              and not count_files(os.path.join(first, t))]
+    if silent:
+        sys.exit(f"check-sim-rerun: wrote no traces: {', '.join(silent)} "
+                 "(pass --no-traces TARGET for a suite that records none)")
+    files = count_files(first)
     diff = differences(first, second)
     secs = time.monotonic() - start
-    if not files:
-        sys.exit("check-sim-rerun: the tests wrote no traces")
     if diff:
         print(f"\n{len(diff)} of {files} trace files differ between the two runs:")
         for path in diff[:40]:

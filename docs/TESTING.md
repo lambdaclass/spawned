@@ -743,7 +743,7 @@ these limits:
   return at once or stall until the poll watchdog fires. Blocking the
   simulated thread is outside the model either way.
 - Remaining nondeterminism between runs in one process: ids (actor, monitor,
-  link edge, registration, admission, system, reply registry, trace, job and
+  link edge, admission, system, reply registry, trace, job and
   disposal numbers) come from the world's own counters, starting at 1, only
   while the world is the only one alive in the process (D5; one test per
   process, `--test-threads 1`, or a `sim_test` seed sweep). A world created
@@ -751,7 +751,11 @@ these limits:
   no world draw from the process-global counters, offset by
   `sim::SHARED_IDS` (2^32) so they never collide with a world's ids:
   their order within a run is fixed, their values depend on what else runs.
-  `sim::ids_are_per_world()` says which applies. The name registry,
+  `sim::ids_are_per_world()` says which applies. Ids are unique within a
+  world and among worlds alive together, not across worlds run one after
+  another: an id kept past its world may name an actor of a later world.
+  Name-registration generations stay process-global, so a guard kept past
+  its world never removes a later world's registration. The name registry,
   failpoint configuration and their counters are process-global state
   shared by every world. `spawned_rt::time::Instant` read on a thread
   with no live simulation falls back to wall-clock time. The poll watchdog is
@@ -936,9 +940,18 @@ simulated suites and hang or fail under the cfg; `start_trace` and
 RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" CARGO_TARGET_DIR=target/sim-rerun \
   python3 scripts/check-sim-rerun.py --jobs 4 --timeout 120 \
     --test supervision_trace --test cohort_trace --test tree_trace \
-    --test coordinator_trace --test nested_supervision
+    --test coordinator_trace --test nested_supervision \
+    --no-traces nested_supervision
 ```
 
+Each suite writes to a directory of its own in each run, and each must list
+at least one test and write at least one trace (`--no-traces TARGET` exempts
+a suite that records none: `nested_supervision` only runs its tests), so a suite that stops running or recording fails
+the check rather than leaving the comparison. The script refuses
+`SPAWNED_SIM_SEED`, `SPAWNED_SIM_TAPE`, `SPAWNED_SIM_ITERATIONS`,
+`SPAWNED_SIM_STRATEGY` and `SPAWNED_SIM_SHRINK`, which would run a different
+world in one of the runs; `SPAWNED_SIM_SEEDS` sets the sweep of both. A
+failing seed's decision tape is uploaded as the `sim-rerun-tapes` artifact.
 `--out DIR` keeps both runs' traces; on a difference the script prints the
 first lines of each differing file's diff.
 

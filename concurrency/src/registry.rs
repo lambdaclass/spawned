@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 mod sync {
@@ -20,6 +20,10 @@ struct Entry {
     _alive: crate::instrumentation::Live<crate::instrumentation::gauge::Names>,
 }
 type Store = RwLock<HashMap<String, Entry>>;
+/// Registration generations stay process-global under the simulator too
+/// (unlike actor ids, D5): a guard kept past its world must never match a
+/// later world's registration of the same name by the same actor id. They
+/// appear in no trace, so they cost no determinism.
 static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 
 fn global_store() -> &'static Store {
@@ -134,7 +138,7 @@ pub fn register_owned<T: Clone + Send + Sync + 'static>(
     match store.entry(name.to_string()) {
         MapEntry::Occupied(_) => Err(RegistryError::AlreadyRegistered(name.into())),
         MapEntry::Vacant(slot) => {
-            let owner = (owner, spawned_rt::ids::next(&NEXT_REGISTRATION));
+            let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
             slot.insert(Entry {
                 value: std::sync::Arc::new(value),
                 owner: Some(owner),
@@ -176,7 +180,7 @@ pub(crate) fn register_start<T: Clone + Send + Sync + 'static, E>(
         admit,
         || {
             crate::lifecycle_trace::commit_point(None);
-            let owner = (owner, spawned_rt::ids::next(&NEXT_REGISTRATION));
+            let owner = (owner, NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed));
             let entry = Entry {
                 value: std::sync::Arc::new(value),
                 owner: Some(owner),

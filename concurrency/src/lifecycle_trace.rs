@@ -432,10 +432,13 @@ mod imp {
             // Under the simulator each world numbers from 1 (D5): a trace an
             // earlier world left untaken must not run into this one.
             #[cfg(spawned_sim)]
-            {
+            atomic(|| {
                 drop(lock(&TRACES).remove(&id));
                 drop(lock(&META).remove(&id));
-            }
+                // Its tree events too, or `take_tree` would return them
+                // with this world's and follow their `TAttach` edges.
+                lock(&TREES).retain(|event| event.node != id);
+            });
             Self(id)
         }
     }
