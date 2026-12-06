@@ -728,7 +728,7 @@ impl Driver {
             Cmd::Register(v) => Act::Register(format!("{REGISTERED_PREFIX}{}", v % 4)),
             Cmd::Stop(i, r) => match self.pick(i) {
                 Some(peer) => {
-                    self.may_signal(peer.id());
+                    self.may_stop(peer.id());
                     Act::Stop(peer.child_handle(), reason(r))
                 }
                 None => Act::Noop,
@@ -990,7 +990,9 @@ impl Driver {
             }
             Op::Stop { who, reason: r } => {
                 let Some(aref) = self.pick(who) else { return };
-                self.may_signal(aref.id());
+                // An administrative stop, not a signal: it cannot replace a
+                // panic's reason (L4).
+                self.may_stop(aref.id());
                 let handle = aref.child_handle();
                 if handle.is_alive() {
                     self.requested.entry(aref.id()).or_insert(reason(r));
@@ -1340,6 +1342,7 @@ impl Driver {
                 quiet: None,
                 closable: owned && slot.is_some(),
                 gate_closed: false,
+                parent_began: false,
             });
             s.starts.len() - 1
         };
@@ -2599,8 +2602,9 @@ impl Driver {
             // ran outranks its panic (row 3 over row 4: in OTP the signal
             // kills the initialising process first). The trap flag that
             // counts is the one read when started() returned, which a later
-            // TrapExit op may have changed, so any shutdown is accepted here.
-            let held_signal_wins = started_panicked && exit.is_shutdown();
+            // TrapExit op may have changed, so any shutdown is accepted here,
+            // if something could have sent the signal.
+            let held_signal_wins = started_panicked && exit.is_shutdown() && signalled;
             if panicked && !exit.is_abnormal() && !late_shutdown && !held_signal_wins {
                 self.violate(
                     "L4: an actor that panicked exited with a non-abnormal reason",
@@ -2822,21 +2826,22 @@ impl Driver {
             // The parent's own ref, not `find`: a supervised generation
             // whose supervisor or system is shutting down is no longer a
             // target, yet the kill of that shutdown begins its exit.
-            let began = r.parent.as_ref().is_some_and(|p| {
-                let s = self.world.lock();
-                p.exit_reason().is_some()
-                    || s.refs
-                        .iter()
-                        .any(|(_, a)| a.id() == p.id() && a.context().exit_pending())
-                    || s.may_stop.contains(&p.id())
-            });
-            if !began {
+            // Read when the answer arrived: a later exit does not count.
+            if !r.parent_began {
                 self.violate(
                     "L8: a waiter answered ParentExited while its parent's exit had not begun",
                     format!("w{w} {:?}", r.verb),
                 );
             }
             return;
+        }
+        // Row 9: once the admitting gate's close was recorded before the
+        // decision, no row gives `Started`, whatever else could intervene.
+        if r.gate_closed && *answer == StartAns::Started {
+            self.violate(
+                "L8: a start answered Started after its admitting gate closed (row 9)",
+                format!("w{w} {:?}", r.verb),
+            );
         }
         // The answer the plan gives, when nothing else could stop the child
         // or (for a link) its parent while it started.
@@ -3348,6 +3353,13 @@ fn answered(
             outside: true,
         });
     }
+    let parent_began = s.starts[index].parent.as_ref().is_some_and(|p| {
+        p.exit_reason().is_some()
+            || s.refs
+                .iter()
+                .any(|(_, a)| a.id() == p.id() && a.context().exit_pending())
+    });
+    s.starts[index].parent_began = parent_began;
     s.starts[index].answer = Some(answer);
 }
 
@@ -3404,7 +3416,14 @@ fn closed_by_supervisor(r: &StartRec, answer: &StartAns, expected: &StartAns) ->
         StartAns::Exited {
             reason: ExitReason::Shutdown(None),
             ..
-        } => r.gate_closed && *expected == StartAns::Started,
+        } => {
+            r.gate_closed
+                && *expected == StartAns::Started
+                && !r.id.is_some_and(|id| {
+                    crate::evidence::drain();
+                    crate::evidence::killed_first(id)
+                })
+        }
         _ => false,
     }
 }
@@ -3796,6 +3815,15 @@ async fn startup_checks(world: &World) {
             }
         }
         let start = s.starts.iter().find(|r| r.instance == instance).cloned();
+        if start
+            .as_ref()
+            .is_some_and(|r| r.gate_closed && answer == StartAns::Started)
+        {
+            s.violate(
+                "L8: ready() answered Started after the admitting gate closed (row 9)",
+                format!("w{instance}"),
+            );
+        }
         if let Some(r) = start {
             let certain = !s.uncertain.contains(&aref.id())
                 && r.parent

@@ -196,6 +196,14 @@ mod imp {
         with(|s| s.resolved.get(&id) == Some(&("kill", true)))
     }
 
+    /// Start `id`'s kill (`SKill`) was recorded before its readiness
+    /// decision (`SResolve`): only the init timer (row 1) outranks it, so
+    /// the decision is not row 9.
+    pub fn killed_first(id: spawned_concurrency::ActorId) -> bool {
+        let id: u64 = id.to_string().parse().unwrap_or(0);
+        with(|s| s.resolved.get(&id).is_some_and(|r| r.1))
+    }
+
     /// Supervisor `id`'s events so far (the TLA+ trace export).
     pub fn events(id: u64) -> Vec<Event> {
         drain();
@@ -221,6 +229,9 @@ mod imp {
         false
     }
     pub fn killed_before_decision(_: spawned_concurrency::ActorId) -> bool {
+        false
+    }
+    pub fn killed_first(_: spawned_concurrency::ActorId) -> bool {
         false
     }
 }

@@ -246,6 +246,9 @@ pub struct StartRec {
     /// same poll), the gate close of the supervisor it is admitted through
     /// had been recorded (row 9 evidence, [`start_evidence`]).
     pub gate_closed: bool,
+    /// The parent's exit had begun when the waiter's answer arrived
+    /// (published, or pending on its own ref): `ParentExited` needs it.
+    pub parent_began: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -361,9 +364,9 @@ pub struct State {
     /// `stoppable` call): X8 predicts the reason only when there was one.
     pub causes: HashMap<ActorId, u32>,
     /// Actors a cause other than their own turns may have sent an exit
-    /// signal or stop: a link (a peer's exit), a stop or exit request, or
-    /// their system's shutdown or drop. L4 excuses a late `Shutdown` only
-    /// for these.
+    /// signal: a link (a peer's or the `start_link` parent's exit), or their
+    /// system's shutdown or drop. An administrative stop is not one. L4
+    /// excuses a `Shutdown` after a panic only for these.
     pub signalled: HashSet<ActorId>,
     pub live: BTreeMap<String, i64>,
     pub live_total: i64,
@@ -1056,7 +1059,7 @@ impl Handler<Do> for Worker {
                     });
                 }
                 Act::Stop(target, reason) => {
-                    self.world.lock().signal(target.id());
+                    self.world.lock().stoppable(target.id());
                     target.stop_with_reason(reason);
                 }
             }

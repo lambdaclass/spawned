@@ -9,8 +9,8 @@
   regression in `fuzz/tests/`:
   - L4 read a stale trap flag; it now uses the last recorded value, a
     later known one replacing an unknown one, and excuses a late
-    `Shutdown` only when a link, a stop request or the system's shutdown
-    could have sent it (`handler_trap_then_late_shutdown`).
+    `Shutdown` only when a link or the system's shutdown could have sent
+    it (an administrative stop cannot) (`handler_trap_then_late_shutdown`).
   - L8 rejected the `Shutdown` (gate closed) or `Killed` (scope deadline)
     answer of an owned start whose supervised generation was being shut
     down; each is now accepted only with the recorded event for it, taken
@@ -21,7 +21,8 @@
     `owned_start_killed_at_scope_deadline`). The fuzz harness now builds
     with `lifecycle-trace` (default feature); recording does not change a
     schedule.
-  - L8 missed a supervised parent's kill when checking `ParentExited`
+  - L8 missed a supervised parent's kill when checking `ParentExited`;
+    the parent's exit is now read when the answer arrives
     (`supervised_parent_killed_while_child_starts`).
   - X8 took the first fence after publication as conclusive for an
     abandoned monitor's `Down` (`abandoned_monitor_down_after_fence`).
