@@ -21,11 +21,15 @@ impl spawned_concurrency::message::Message for Ping {
 /// A connection-like actor: its start may fail after a gate (a handshake), and its first
 /// message stops it (a disconnect).
 struct Conn {
+    entered: Option<oneshot::Sender<()>>,
     gate: Option<oneshot::Receiver<()>>,
     fail: bool,
 }
 impl Actor for Conn {
     async fn started(&mut self, _: &Context<Self>) -> Init<Self> {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
         if let Some(gate) = self.gate.take() {
             let _ = gate.await;
         }
@@ -66,13 +70,17 @@ fn sends_racing_a_death_are_discarded_before_the_death_point_and_rejected_after(
         .build()
         .unwrap()
         .block_on(async {
-            // Failed start: a send while started() runs is admitted, then discarded.
+            // Failed start: a send while started() is suspended (a handshake in flight) is
+            // admitted, then discarded.
+            let (entered_tx, entered) = oneshot::channel();
             let (release, gate) = oneshot::channel();
             let failed = Conn {
+                entered: Some(entered_tx),
                 gate: Some(gate),
                 fail: true,
             }
             .spawn();
+            entered.await.unwrap();
             let before = counts();
             failed.send(Ping).unwrap();
             release.send(()).unwrap();
@@ -85,6 +93,7 @@ fn sends_racing_a_death_are_discarded_before_the_death_point_and_rejected_after(
 
             // Handler stop: a message queued behind the stop is discarded ...
             let stopped = Conn {
+                entered: None,
                 gate: None,
                 fail: false,
             }

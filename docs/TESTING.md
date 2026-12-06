@@ -2638,7 +2638,7 @@ the soak began, on the process that ran the whole window. The run FAILs on:
 | fd slope | paired: candidate fd slope more than 5/h (or 10% of the control's) above the control's; alone: above 5/h |
 | sync distance | under 99% of samples within 2 slots (ethlambda) or 2 blocks behind the CL (ethrex), unless within 1 point of the control |
 | API answers | under 99% of samples |
-| spawned counters | `messages_rejected` above `TH_REJECTED` (0) that is not explained by the control (paired: the candidate's count is improbable at the control's per-message rate, binomial P < `TH_REJECTED_P` = 0.05; alone: any); any `handlers_panicked` (fault process excluded); any `requests_timed_out` in the soak window; missing spawned metrics fail too |
+| spawned counters | `messages_rejected` not explained by the control (paired: the candidate's count is improbable at the control's per-message rate, binomial P < `TH_REJECTED_P` = 0.05; alone, or a control without usable counters: above `TH_REJECTED`, 0); any `handlers_panicked` (fault process excluded); any `requests_timed_out` in the soak window; missing spawned metrics fail too |
 
 Trends on windows shorter than `MIN_TREND_S` (1 h) are reported but not
 judged. Every threshold is a `TH_*` setting. A run stopped early (STOP file,
