@@ -1954,7 +1954,7 @@ from 1.0): `actor_id`, `system`, `actor_type`, `label`, `name`, `reason`,
 Enable the optional `metrics` feature on `spawned-concurrency` (available in v0.6.0):
 
 ```toml
-spawned-concurrency = { version = "0.8", features = ["metrics"] }
+spawned-concurrency = { version = "0.9", features = ["metrics"] }
 ```
 
 The default build compiles out collection, timing metadata and response observers.
@@ -2138,7 +2138,7 @@ feature; with `default-features = false` it builds Tokio-free with the
 
 ```toml
 [dev-dependencies]
-spawned-test = "0.8"
+spawned-test = "0.9"
 ```
 
 ### Mock a dependency

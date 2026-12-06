@@ -292,6 +292,47 @@ results. Earlier reports and backend studies are in the [archived `legacy/` dire
 
 Run `cargo test --workspace`.
 
+### How Spawned is verified
+
+An actor runtime sits under every message, restart and shutdown in the
+programs built on it, so Spawned is checked in layers. Each layer catches bugs
+the others miss:
+
+- **Design:** TLA+ models of supervision, restart cohorts, supervisor trees,
+  ordered shutdown and the start lifecycle, model-checked with TLC (deep
+  safety and liveness runs before every release). Apalache proves the safety
+  invariants inductive. Every model has deliberately broken variants that
+  must fail.
+- **Code against design:** lifecycle traces recorded from the real Rust code
+  must be behaviours the TLA+ model allows. CI also fails if modelled code
+  changes without a model change (model sync).
+- **Interleavings:** Loom explores every thread interleaving of the core
+  primitives. The deterministic simulator runs whole programs on a seeded
+  executor with virtual time, so any failure replays exactly from its seed.
+- **Faults:** failpoints in the lifecycle code, plus panic- and
+  cancellation-safety suites that panic in every callback and drop every
+  future at every await point.
+- **Generated programs:** proptest supervision scripts, a linearizability
+  checker, and a libFuzzer campaign that generates whole actor programs on
+  the simulator and checks the semantics contract after every run.
+- **Planted bugs:** a library of real and synthetic bugs, each of which the
+  test suite must catch, so a passing suite means something.
+- **Functions and tests:** Kani proofs for the supervisor arithmetic,
+  mutation testing, and size and stack budgets. Every crate is
+  `#![forbid(unsafe_code)]`.
+- **Real clients:** CI builds and tests [Ethrex](https://github.com/lambdaclass/ethrex)
+  and [Ethlambda](https://github.com/lambdaclass/ethlambda) against every
+  change, and each release is qualified by running both clients on it next
+  to their main branches.
+
+Every release must also pass a gate checklist: CI including client
+compatibility and the perf gate, a 4-hour soak, the deep TLA+ runs, a
+wall-clock A/B against the previous release, a 24-hour Ethlambda and a
+48-hour Ethrex qualification run, and a 4-hour fuzz campaign with every
+finding triaged. [docs/TESTING.md](docs/TESTING.md#how-spawned-is-verified)
+has the details of every layer, and the
+[release checklist](docs/TESTING.md#release-checklist).
+
 ### Testing your own actors deterministically
 
 Mark async tests with `#[spawned_concurrency::sim_test]` (the attribute needs no
