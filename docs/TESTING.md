@@ -2638,7 +2638,7 @@ the soak began, on the process that ran the whole window. The run FAILs on:
 | fd slope | paired: candidate fd slope more than 5/h (or 10% of the control's) above the control's; alone: above 5/h |
 | sync distance | under 99% of samples within 2 slots (ethlambda) or 2 blocks behind the CL (ethrex), unless within 1 point of the control |
 | API answers | under 99% of samples |
-| spawned counters | any `messages_rejected` or `handlers_panicked` (fault process excluded), or any `requests_timed_out` in the soak window; missing spawned metrics fail too |
+| spawned counters | `messages_rejected` not explained by the control (paired: the candidate's count is improbable at the control's per-message rate, binomial P < `TH_REJECTED_P` = 0.05; alone, or a control without usable counters: above `TH_REJECTED`, 0); any `handlers_panicked` (fault process excluded); any `requests_timed_out` in the soak window; missing spawned metrics fail too |
 
 Trends on windows shorter than `MIN_TREND_S` (1 h) are reported but not
 judged. Every threshold is a `TH_*` setting. A run stopped early (STOP file,
@@ -2648,6 +2648,33 @@ change as well as spawned's; a failure is investigated, never waved through by
 raising a threshold. Calibration on the 0.8.0 ethlambda canary: both nodes had
 an fd slope of about +19/h (the client's own growth) and RSS slopes of -1.5 and
 -5.9 MB/h, which pass the paired checks.
+
+**Rejected messages.** `messages_rejected` counts sends refused with `NoProc`:
+the target was already past its death point (or its mailbox closed). It is not
+a lost reply or a framework fault: a send admitted before the death point and
+dropped there is counted as `messages_discarded`, one after it as rejected, on
+0.8.0 and 0.9 alike (`concurrency/tests/metrics_send_after_death.rs`). A client
+that sends to actors which die concurrently produces rejections at a low rate
+on any spawned. ethrex does: it spawns one RLPx `PeerConnectionServer` per
+dial or inbound connection (about 20 k an hour on hoodi), and its senders take
+the connection's handle from the peer table and send later. The tx
+broadcaster sends `Transactions` / `NewPooledTransactionHashes` to a snapshot
+of connected peers, and the tx refetch path sends `enqueue_tx_requests` to an
+alternate peer's connection; a connection that closed in between refuses the
+send, and ethrex logs it at `debug` and drops that best-effort gossip. The
+same race exists on ethrex `main` with spawned 0.8.0. The 0.9.0 ethrex 48 h unpaired run had 3 rejections in
+137 M handled messages (966 k connection actors spawned) and failed the old
+absolute-zero rule. So the count is judged against the control: with both
+nodes' rejections, the candidate's share is binomial with p its share of
+handled messages if both reject at the same per-message rate; a share that
+improbable (P < `TH_REJECTED_P`) fails. A handful of events cannot tell the
+rates apart (3 against 0 at equal shares is 12.5% likely; 5 against 0 fails),
+which is why each rejection must still be explained. An unpaired run keeps the absolute
+rule; a failure there is resolved by a paired run of the same candidate, never
+by raising `TH_REJECTED`. A rejection still has to be explained: name the
+message and the target (a temporary log in `admit()` with
+`std::any::type_name` of the actor and message, as used for the 0.9.0 ethrex
+investigation, does it without changing behaviour).
 
 ```sh
 H=benchmarks/qualification        # a spawned checkout on the qualification host
@@ -2661,9 +2688,14 @@ python3 $H/qualify.py status $D   # any time
 python3 $H/qualify.py stop $D     # bounded early stop (or: touch $D/STOP)
 ```
 
-Presets: `ethlambda-paired-24h`; `ethrex-memory-48h` (one ethrex node with
-its Lighthouse, fresh datadirs, 48 h after sync, heap profiles every 4 h, no
-cycles or faults; needs `LIGHTHOUSE_BIN` and disk for a hoodi node pair); and
+Presets: `ethlambda-paired-24h`; `ethrex-memory-48h` (the ethrex port next to
+ethrex `main`, each with its Lighthouse, 48 h after sync, heap profiles every
+4 h, no cycles or faults; needs `LIGHTHOUSE_BIN` and disk for two hoodi node
+pairs, about 110 GB each: a synced pair can be copied for the second node and
+passed in `DATA_CONTROL` / `DATA_CANDIDATE`, after deleting the copy's
+`ethrex/<network>/node.key` and `lighthouse/beacon/network/{key,enr.dat}` so
+the two nodes have different identities; paired since 0.9.0, so rejected
+messages are judged against the control); and
 `smoke` (every phase shortened to 45 minutes; a harness check, not a
 qualification). Run `qualify.py --help` and see `DEFAULTS` in `qualify.py` for
 every setting. Host-specific values (`BUILD_ENV` with `LIBCLANG_PATH` or
@@ -2826,7 +2858,7 @@ publishes to crates.io):
 5. [Client qualification](#client-qualification) for both clients on the
    release commit (`SPAWNED_REV`), each a PASS: a 24 h paired ethlambda run
    (`PRESET=ethlambda-paired-24h`, the client's port PR against its `main`)
-   and a 48 h ethrex memory run (`PRESET=ethrex-memory-48h`, heap profiles
+   and a 48 h paired ethrex memory run (`PRESET=ethrex-memory-48h`, heap profiles
    attributed by owner). Link both `SUMMARY.md` files in the release PR. Start
    them by hand; the two runs use different ports and can share a host if the
    disk allows.

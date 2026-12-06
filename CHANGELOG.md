@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Client qualification judges `messages_rejected` against the paired control
+  (binomial test on the candidate's share of handled messages,
+  `TH_REJECTED_P`, 0.05) instead of requiring zero; unpaired runs keep the
+  absolute rule and point to a paired comparison. `ethrex-memory-48h` is now
+  paired. A rejection is a send after its target's death point (`NoProc`),
+  counted the same on 0.8.0 and 0.9 (`tests/metrics_send_after_death.rs`);
+  the 0.9.0 ethrex 48 h run had 3 in 137 M messages, from sends to RLPx
+  peer connections that closed concurrently.
 - 0.9.0 release fuzz campaign (4 h, 8 workers on fede): 27 failing inputs,
   seven distinct failures, all oracle false positives; no framework bug.
   Every artifact was an oracle verdict followed by the harness's deliberate
