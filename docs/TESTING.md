@@ -1087,8 +1087,27 @@ fixed harness false positive) with its own tape; `fuzz/tests/` holds them.
 `SPAWNED_FUZZ_TRACE=1` prints each operation with virtual time and poll
 count; `SPAWNED_FUZZ_VERBOSE=1` keeps panic output.
 
-TLA+ trace validation of a sample: with the `lifecycle-trace` feature the
-harness writes the lifecycle trace of every finished flat tree (OneForOne
+The harness builds with the `lifecycle-trace` feature (a default feature
+of `fuzz/`), and a few oracles take the causes they cannot predict from the
+recorded events (`fuzz/src/evidence.rs`): a supervisor's admission gate
+close (`TClose`), a recovery round that stops a slot as collateral
+(`CSelect`, `CStop`), and a start's kill and readiness decision (`SKill`,
+`SResolve`, ordered in the one unified-start stream).
+Recording only appends to buffers inside the step it describes, with no
+await or yield, so a run's schedule is the same with the feature on or off:
+of 3,053 inputs (the 0.9.0 campaign's artifacts, the regressions and a
+corpus sample), the 3,034 that pass both ways have identical polls and
+tapes, and the other 19 are the campaign's L8 cases, which
+`--no-default-features` (evidence off: no such answer is accepted)
+reports at the check. The recorders are
+process-wide, so a run holds a lock for its duration: one run at a time per
+process (libFuzzer runs one anyway; the corpus tests queue). The simulator
+drops a run's remaining tasks after the lock is released, and they may
+record more events for the run's ids; the thread's next run (or its exit)
+takes those, since one thread's runs never overlap.
+
+TLA+ trace validation of a sample: the harness writes the lifecycle trace
+of every finished flat tree (OneForOne
 for `Supervision.tla`, OneForAll and RestForOne, cohort actions only, for
 `Cohorts.tla`; nested trees are not exported), and
 `fuzz/tla-sample.sh CORPUS [MAX] [OUT]` replays a corpus and runs
@@ -1296,6 +1315,21 @@ harness false positive (regression `untrapped_shutdown_after_late_trap`, the
 script's 51-byte minimization; see the table below). No framework bug. With
 the oracle fixed, a re-triage (`-T`) of all nine reproduces none.
 
+**0.9.0 release campaign** (2026-12-04, fede, 4 h, 8 workers pinned to
+eight cores, at `9d9e97f1`; its library code is identical to the 0.9.0
+gate commit `8a9ace9d`): 59.8 million executions (a median of 530 exec/s;
+220-820 exec/s in 90% of the one-minute samples), edge coverage
+18,561 at the end (feature count 106,366), corpus 10,011 inputs reduced to
+7,136 (29 MB). 27 failing inputs, seven distinct failures, all oracle false
+positives, mostly in the unified-start oracles of #338 on their first long
+run; no framework bug. libFuzzer logged each one as "deadly signal" with no
+panic message: `fuzz_one` prints the verdict and calls `abort()` (SIGABRT),
+the panic hook is silenced, and fork mode drops the child's output. Replay
+an artifact with `repro` (or the fuzz binary with `-runs=1`) to see the
+verdict. None reproduces on v0.8.0's target, whose input format differs.
+With the oracles fixed (rows "0.9.0 campaign" below, each with the script's
+minimized regression), a re-triage (`-T`) of all 27 reproduces none.
+
 The script exits non-zero when any failure reproduces, or when a replay is
 unresolved: `repro` hung past `REPRO_TIMEOUT` (900 s) or died without an
 oracle verdict (a crash outside the oracles is a failure too). Triage each one as a
@@ -1335,6 +1369,12 @@ input and, for random schedules, its tape:
 | livelock | a nested subtree that restarts more slowly than its parent's budget refills retries forever; the start is now bounded at 30 s |
 | V5 exhaustion | the oracle measured the window at the end of the exhausting child's last attempt, but a collateral OneForAll child reserves only after its round's cleanup, and a superseding round (a sibling's failed rebuild) makes it reserve again later; the oracle now takes the most grants at any moment up to the tree's last grant (`budget_reserved_after_round`) |
 | L4 (release campaign) | an actor panicked, then an untrapped `Shutdown` replaced the reason during `stopped()` (allowed for a non-trapping actor), but the oracle took the driver's later `trap_exit(true)` on the exited actor as its flag; a trap flag set on an exiting or exited actor is now unknown (`untrapped_shutdown_after_late_trap`) |
+| L4 (0.9.0 campaign) | a handler cleared the trap flag that `started()` had set; a handler panic, then the dropped system's untrapped `Shutdown` replaced the reason before D (allowed: semantics.md L3, `Lifecycle!LateSignalWins`), but the oracle read the stale `InitHooks::trap` record. L4 now uses the last recorded flag (from `started()`, a handler, or a driver `trap_exit`, whichever came last); a driver call that raced the exit records it as unknown (not trapping) until a later known value replaces it. The flag only says how a signal would be handled, so the excuse also needs a cause that could have sent one: a link (to a peer or a `start_link` parent) or its system's shutdown or drop; an administrative stop is not a signal and cannot replace a panic's reason. The same holds for a signal held while `started()` panicked (`handler_trap_then_late_shutdown`) |
+| L8 plan (0.9.0 campaign) | an owned (S8) child of a supervised generation was still in `started()` when an ancestor supervisor's shutdown closed the owner's scope gate (row 9, `Shutdown`), or the scope deadline killed it (row 2, `Killed`), as design 4.1 says; supervisor stops are not counted causes, so the plan predicted `Started`. The plan check takes the evidence from the lifecycle trace: `Shutdown` is accepted for a ready plan only if the supervisor whose gate admits the child (the one holding the generation at the top of its owner chain) had recorded its gate close (`TClose`) when the child's `started()` returned (the readiness decision follows in the same poll); `Killed` only if the child's decision recorded row 2 after its kill (`SKill` before `SResolve` in the unified-start stream, so the init timer did not win), which for an owned member the driver did not kill is the scope deadline's. When that gate close was recorded, no row gives `Started`, whatever else could intervene (checked for every waiter answer and every `ready()`); with a ready plan, row 9 is required: `Shutdown`, unless the kill was recorded before the decision (`Killed` with its evidence, row 2 first). A start whose `started()` was skipped because admission had already closed is not excused when a waiter answered it (a possible false positive, not a hidden bug); an abandoned one has no waiter answer and no `started()` cut, so its `ready()` is not compared with the plan (its kind and its reported reason still are) (`owned_start_gate_closed_by_supervisor`, `owned_start_killed_at_scope_deadline`) |
+| L8 `ParentExited` (0.9.0 campaign) | the system's shutdown killed a supervised parent waiting on a `start_monitor`, which abandons the wait (design 5.3); the oracle found the parent through `targets()`, which drops a generation once its system shuts down, and saw no exit begun. It now reads the parent's own ref, when the answer arrives: published or exit pending then (a later exit, or the start's own link counted as a stop cause, is no evidence) (`supervised_parent_killed_while_child_starts`) |
+| X8 (0.9.0 campaign) | an abandoned `start_monitor`'s `Down` is built after publication and delivered after the cell lock is released (design 5.2 step 6); the parent answered the first fence just before handling it. The `Down` stays owed for up to five fences 10 ms apart, as X1 waits (`abandoned_monitor_down_after_fence`) |
+| S2 (0.9.0 campaign) | during ordered shutdown an earlier unit's job finished and its injected `done` panic ended it on its own while the coordinator waited on a later unit. Only the member with an injected panic on its own turn (handler, job callback, `Down`), and a sibling whose stop by a restart round begun at another slot was recorded (`CStop`, only ever recorded while the supervisor's gate is open, so never after its shutdown stopped that generation), are excused from the order; every other member is still checked (`job_panic_during_ordered_shutdown`) |
+| V5 (0.9.0 campaign) | a Permanent child died during quiesce's final fences, after the trees had been found settled; the supervisor restarted it after backoff, after V5 judged. The settled stamp is now taken after the final fences, and a slot still running an instance whose exit began is a pending restart. Each attempt decides on one observation of every slot, the last one included: settled with no slot busy and no restart pending, or, at the bound, with no slot busy and every pending restart's instance already published (an unhandled exit, which V5 then reports) (`exit_after_settled_stamp`) |
 
 ## Scope
 

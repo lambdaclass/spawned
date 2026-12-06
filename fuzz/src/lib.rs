@@ -18,6 +18,7 @@ compile_error!(
 );
 
 mod driver;
+mod evidence;
 mod fault;
 mod oracles;
 pub mod scenario;

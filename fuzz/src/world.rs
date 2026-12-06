@@ -119,9 +119,10 @@ pub struct Inst {
     pub init_trap: bool,
     /// The instance whose scope owns it (S8, a `start_link` child).
     pub owner: Option<usize>,
-    /// A `Down` handler of it panicked (an armed `DOWN_PANIC`): a stop
-    /// out of the shutdown order (S2, V9).
-    pub down_panicked: bool,
+    /// A panic was injected on one of its turns (a handler, a `Down`
+    /// handler, a job's `done` callback): it stops on its own, out of the
+    /// shutdown order (S2, V9).
+    pub turn_panicked: bool,
 }
 
 /// A start's answer, by the waiter or `ready()` (design 2.5, 5.5).
@@ -233,6 +234,21 @@ pub struct StartRec {
     /// commit's had been recorded for it or its parent, and the parent had
     /// not published its exit (its plan then decides the result).
     pub quiet: Option<bool>,
+    /// Owned (S8) under a supervised generation: an ancestor supervisor's
+    /// shutdown closes the owner's scope gate, so a ready commit fails as
+    /// row 9 (`Shutdown`), and the scope deadline kills the members
+    /// transitively (row 2, `Killed`). Neither is a stop cause the driver
+    /// records (design 4.1): the plan check accepts either answer only with
+    /// the recorded event ([`start_evidence`],
+    /// [`crate::evidence::killed_before_decision`]).
+    pub closable: bool,
+    /// When the child's `started()` returned (the decision follows in the
+    /// same poll), the gate close of the supervisor it is admitted through
+    /// had been recorded (row 9 evidence, [`start_evidence`]).
+    pub gate_closed: bool,
+    /// The parent's exit had begun when the waiter's answer arrived
+    /// (published, or pending on its own ref): `ParentExited` needs it.
+    pub parent_began: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -261,6 +277,10 @@ pub struct SupInst {
     pub flat: bool,
     /// Children declared (slot paths `r{root}/c{i}`).
     pub children: usize,
+    /// Its lifecycle trace id (0 without the `lifecycle-trace` feature).
+    pub trace: u64,
+    /// A nested generation: the factory call of its slot in the parent.
+    pub call: Option<usize>,
     /// Virtual time of the first stop, shutdown or system close the driver
     /// requested before teardown.
     pub closed_at: Option<Duration>,
@@ -290,6 +310,11 @@ pub struct Call {
     pub slot: String,
     /// Declaration index of the slot in its supervisor.
     pub index: usize,
+    /// The slot's 1-based declaration index in the trace (`decl`), and how
+    /// many events its supervisor had recorded at the call: later round
+    /// events (`CAssign`, `CStop`) for the slot are about this generation.
+    pub decl: usize,
+    pub mark: usize,
     pub at: Duration,
     pub seq: u64,
     pub mode: RestartMode,
@@ -325,12 +350,24 @@ pub struct State {
     /// Actors whose trap flag or links changed inside a handler: their
     /// propagation is not predicted.
     pub uncertain: HashSet<ActorId>,
+    /// Last known trap flag of each actor and the tick it was set at, from
+    /// whichever came last: `started()`'s `InitHooks::trap`, a handler's
+    /// `Cmd::Trap`, or a driver `trap_exit` on a live actor; `None` once a
+    /// driver call raced the actor's exit (L4).
+    pub trap_flag: HashMap<ActorId, (Option<bool>, u64)>,
+    /// Each supervised slot's 1-based declaration index, by path.
+    pub decl: HashMap<String, usize>,
     /// Actors something may have stopped (direct stop, injected panic,
     /// link, system shutdown).
     pub may_stop: HashSet<ActorId>,
     /// How many separate causes could have stopped each actor (every
     /// `stoppable` call): X8 predicts the reason only when there was one.
     pub causes: HashMap<ActorId, u32>,
+    /// Actors a cause other than their own turns may have sent an exit
+    /// signal: a link (a peer's or the `start_link` parent's exit), or their
+    /// system's shutdown or drop. An administrative stop is not one. L4
+    /// excuses a `Shutdown` after a panic only for these.
+    pub signalled: HashSet<ActorId>,
     pub live: BTreeMap<String, i64>,
     pub live_total: i64,
     pub sups: Vec<SupInst>,
@@ -515,6 +552,11 @@ impl State {
     pub fn stoppable(&mut self, id: ActorId) {
         self.may_stop.insert(id);
         *self.causes.entry(id).or_default() += 1;
+    }
+    /// Record a cause that may stop `id` with a signal (see `signalled`).
+    pub fn signal(&mut self, id: ActorId) {
+        self.stoppable(id);
+        self.signalled.insert(id);
     }
     pub fn tick(&mut self) -> u64 {
         self.seq += 1;
@@ -736,6 +778,11 @@ impl Actor for Worker {
         // The trap flag `started()` leaves decides its held signals (2.3).
         if let Some(on) = self.hooks.init.0.trap {
             ctx.trap_exit(on);
+            {
+                let mut s = self.world.lock();
+                let tick = s.tick();
+                s.trap_flag.insert(ctx.id(), (Some(on), tick));
+            }
             // The driver records a standalone start's planned trap (owned
             // children's slots end in `/o<op>`); a factory's is unknown to
             // it, so its link propagation is not predicted.
@@ -755,6 +802,7 @@ impl Actor for Worker {
             inject_panic(&self.world, self.faults, "fuzz: injected started() panic");
         }
         let outcome = self.hooks.init.0.outcome;
+        let gate_closed = start_evidence(&self.world, self.instance);
         let mut s = self.world.lock();
         let seq = s.tick();
         let inst = &mut s.insts[self.instance];
@@ -771,6 +819,7 @@ impl Actor for Worker {
                     causes(&s, p.id()) == r.parent_causes && p.exit_reason().is_none()
                 });
             s.starts[i].quiet = Some(quiet);
+            s.starts[i].gate_closed = gate_closed;
         }
         drop(s);
         match outcome {
@@ -851,6 +900,7 @@ impl Worker {
         {
             let mut s = self.world.lock();
             s.insts[self.instance].panicked = true;
+            s.insts[self.instance].turn_panicked = true;
             s.stoppable(ctx.id());
         }
         inject_panic(&self.world, self.faults, what);
@@ -958,7 +1008,11 @@ impl Handler<Do> for Worker {
             match msg.act {
                 Act::Noop => {}
                 Act::Panic => {
-                    self.world.lock().insts[self.instance].panicked = true;
+                    {
+                        let mut s = self.world.lock();
+                        s.insts[self.instance].panicked = true;
+                        s.insts[self.instance].turn_panicked = true;
+                    }
                     inject_panic(&self.world, self.faults, "fuzz: injected handler panic");
                 }
                 Act::Sleep(d) => rt::sleep(d).await,
@@ -968,6 +1022,7 @@ impl Handler<Do> for Worker {
                 }
                 Act::Link(peer) => {
                     self.uncertain(ctx.id(), Some(peer.id()));
+                    self.world.lock().signalled.extend([ctx.id(), peer.id()]);
                     ctx.link(&peer);
                 }
                 Act::Unlink(peer) => {
@@ -987,6 +1042,9 @@ impl Handler<Do> for Worker {
                 Act::Trap(on) => {
                     self.uncertain(ctx.id(), None);
                     ctx.trap_exit(on);
+                    let mut s = self.world.lock();
+                    let tick = s.tick();
+                    s.trap_flag.insert(ctx.id(), (Some(on), tick));
                 }
                 Act::Register(name) => {
                     let _ = ctx.register_name(&name);
@@ -1038,9 +1096,6 @@ impl Handler<Down> for Worker {
             s.names.get(&down.actor).cloned()
         };
         self.released_before_notice(down.actor, name);
-        if self.faults & site::DOWN_PANIC != 0 {
-            self.world.lock().insts[self.instance].down_panicked = true;
-        }
         self.handler_fault(site::DOWN_PANIC, ctx, "fuzz: injected Down handler panic");
         __reply.reply(());
     }
@@ -1134,6 +1189,34 @@ impl Handler<Note> for Worker {
     }
 }
 
+/// L8 row 9 evidence for an owned start under a supervised generation
+/// (`StartRec::closable`), taken when its `started()` returns: the readiness
+/// decision follows in the same poll, so an event recorded by then came
+/// before it, and nothing can be recorded in between. An owned child is
+/// admitted through the gate of the supervisor whose slot holds the
+/// generation at the top of its owner chain (design 4.1: only an ancestor's
+/// or the system's shutdown closes it, never the parent's own exit), so the
+/// evidence is that supervisor's recorded gate close (`TClose`: its
+/// shutdown, its system's, or its failure).
+pub fn start_evidence(world: &World, instance: usize) -> bool {
+    crate::evidence::drain();
+    let s = world.lock();
+    if !s
+        .starts
+        .iter()
+        .any(|r| r.instance == instance && r.closable)
+    {
+        return false;
+    }
+    let mut top = instance;
+    while let Some(o) = s.insts[top].owner {
+        top = o;
+    }
+    s.insts[top]
+        .call
+        .is_some_and(|c| crate::evidence::gate_closed(s.sups[s.calls[c].inst].trace))
+}
+
 /// Virtual time now.
 pub fn now() -> Duration {
     sim::now()
@@ -1170,10 +1253,17 @@ pub fn factory_call(world: &World, inst: usize, slot: &str, mode: RestartMode) -
         .rsplit_once("/c")
         .and_then(|(_, i)| i.parse().ok())
         .unwrap_or(0);
+    let decl = s.decl.get(slot).copied().unwrap_or(0);
+    let trace = s.sups[inst].trace;
+    // The rounds recorded so far are about earlier generations of the slot.
+    crate::evidence::drain();
+    let mark = crate::evidence::mark(trace);
     s.calls.push(Call {
         inst,
         slot: slot.to_string(),
         index,
+        decl,
+        mark,
         at,
         seq,
         mode,

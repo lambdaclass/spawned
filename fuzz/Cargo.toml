@@ -28,8 +28,10 @@ spawned-macros = { path = "../macros" }
 tracing = "0.1"
 
 [features]
-# Record supervisor lifecycle traces of finished flat trees for TLA+ trace
-# validation (`repro --features lifecycle-trace`, SPAWNED_FUZZ_TLA_DIR).
+default = ["lifecycle-trace"]
+# The oracles read observed causes from the library lifecycle trace (L8, S2;
+# src/evidence.rs). Recording does not change a schedule. Finished flat
+# trees traces also go to SPAWNED_FUZZ_TLA_DIR for TLA+ trace validation.
 lifecycle-trace = ["spawned-concurrency/lifecycle-trace"]
 
 [[bin]]
