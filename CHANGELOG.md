@@ -10,6 +10,9 @@
   counted the same on 0.8.0 and 0.9 (`tests/metrics_send_after_death.rs`);
   the 0.9.0 ethrex 48 h run had 3 in 137 M messages, from sends to RLPx
   peer connections that closed concurrently.
+- README: a "How Spawned is verified" section summarising the verification
+  layers and the release gates.
+
 - 0.9.0 release fuzz campaign (4 h, 8 workers on fede): 27 failing inputs,
   seven distinct failures, all oracle false positives; no framework bug.
   Every artifact was an oracle verdict followed by the harness's deliberate
