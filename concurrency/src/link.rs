@@ -620,7 +620,7 @@ pub(crate) fn commit_start_edge(
     exited: impl FnOnce(&ExitRequest) -> bool,
     register: impl FnOnce() -> bool,
 ) -> bool {
-    let gen = NEXT_EDGE.fetch_add(1, Ordering::Relaxed);
+    let gen = spawned_rt::ids::next(&NEXT_EDGE);
     table::commit_start_edge(
         parent,
         parent_links,
@@ -673,7 +673,7 @@ fn link_in_section(
         return (LinkOutcome::Unchanged, DeliveryCleanup::default());
     }
     fail_point!("link.before_install");
-    let gen = NEXT_EDGE.fetch_add(1, Ordering::Relaxed);
+    let gen = spawned_rt::ids::next(&NEXT_EDGE);
     let outcome = table::install(own, own_links, peer, peer_links, gen, try_only);
     if outcome != LinkOutcome::Unchanged {
         trace::life_emit(own.id.raw(), || {

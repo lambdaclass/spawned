@@ -28,7 +28,7 @@
 use super::deadline::{self, DeadlineHeap, Expirable};
 use super::slot::{CreditPool, Slot, Terminal, Wake, NEVER};
 use crate::{ActorId, ExitReason};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// Default `Actor::MAX_OUTSTANDING`: deferred credits per actor instance.
@@ -198,7 +198,7 @@ impl Registry {
         static NEXT_KEY: AtomicU64 = AtomicU64::new(1);
         let registry = Arc::new(Self {
             owner,
-            key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
+            key: spawned_rt::ids::next(&NEXT_KEY),
             pool: Arc::new(CreditPool::new(max)),
             turn: TurnPhase::default(),
             lists: Mutex::new(Lists {

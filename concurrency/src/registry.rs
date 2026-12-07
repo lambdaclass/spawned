@@ -20,6 +20,10 @@ struct Entry {
     _alive: crate::instrumentation::Live<crate::instrumentation::gauge::Names>,
 }
 type Store = RwLock<HashMap<String, Entry>>;
+/// Registration generations stay process-global under the simulator too
+/// (unlike actor ids, D5): a guard kept past its world must never match a
+/// later world's registration of the same name by the same actor id. They
+/// appear in no trace, so they cost no determinism.
 static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
 
 fn global_store() -> &'static Store {

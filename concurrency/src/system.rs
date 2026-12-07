@@ -76,6 +76,12 @@ impl ExecutionProfile {
 }
 
 static NEXT_ADMISSION: AtomicU64 = AtomicU64::new(1);
+/// Per world under the simulator (D5), where 2^64 admissions cannot happen.
+#[cfg(all(spawned_sim, feature = "async"))]
+fn next_admission() -> Result<u64, SystemError> {
+    Ok(spawned_rt::ids::next(&NEXT_ADMISSION))
+}
+#[cfg(not(all(spawned_sim, feature = "async")))]
 fn next_admission() -> Result<u64, SystemError> {
     let mut current = NEXT_ADMISSION.load(Ordering::Relaxed);
     loop {

@@ -103,15 +103,6 @@ jobs:
         run: cargo test --locked -p spawned-concurrency --lib reply::registry::tests::deadline_service_ -- --test-threads=1
       - name: Simulated suites, one test per process
         run: python3 scripts/run-sim-tests.py -p spawned-concurrency -p spawned-rt:lib --jobs 4 --timeout 120
-      # The simulated trace suites again with lifecycle-trace, which the
-      # step above compiles out: recording changes no schedule, but a test
-      # can assume what its trace shows (each binary in one process, tests
-      # in sequence: recordings are process-wide).
-      - name: Simulated trace suites with lifecycle-trace
-        run: |
-          for t in supervision_trace cohort_trace tree_trace coordinator_trace nested_supervision; do
-            cargo test --locked -p spawned-concurrency --features lifecycle-trace,failpoints --test "$t" -- --test-threads 1
-          done
       - name: Simulated example test (deterministic_simulation)
         run: python3 scripts/run-sim-tests.py -p spawned-capability-examples --test deterministic_simulation --jobs 4 --timeout 120
       - name: Upload decision tapes
@@ -119,6 +110,41 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: sim-tapes
+          path: sim-tapes
+          if-no-files-found: ignore
+
+  # Same-seed reruns (S2, determinism D5; docs/TESTING.md, "Same-seed reruns
+  # (S2)"): the simulated lifecycle-trace suites run twice, once each binary
+  # in one process and once each test alone with its last seed, and must
+  # write byte-identical traces. A world that depends on what ran earlier in
+  # the process (a process-global id counter), the wall clock or OS entropy
+  # fails it. Its first run is also the simulated trace suites built with
+  # lifecycle-trace (each binary in one process, seeds 0-7), which the sim
+  # job's run compiles out (#342).
+  sim-rerun:
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: --cfg spawned_sim --cfg tokio_unstable
+      SPAWNED_SIM_TAPE_DIR: ${{ github.workspace }}/sim-tapes
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sim-rerun
+      - name: Same-seed reruns write byte-identical traces
+        run: >-
+          python3 scripts/check-sim-rerun.py --jobs 4 --timeout 120
+          --test supervision_trace --test cohort_trace --test tree_trace
+          --test coordinator_trace --test nested_supervision
+          --no-traces nested_supervision
+      - name: Upload decision tapes
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-rerun-tapes
           path: sim-tapes
           if-no-files-found: ignore
 
