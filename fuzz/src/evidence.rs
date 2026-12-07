@@ -38,8 +38,22 @@ mod imp {
 
     static RUN: Mutex<()> = Mutex::new(());
     static STORE: Mutex<Option<Store>> = Mutex::new(None);
-    /// The highest trace id swept so far.
+    /// The highest process-global trace id swept so far.
     static SWEPT: Mutex<u64> = Mutex::new(0);
+
+    /// The ids a run's buffers can hold, given the highest id it registered.
+    /// Under the simulator (D5) a world alone in the process numbers its
+    /// trace ids from 1, so its run sweeps `1..=last`; a world created
+    /// beside another draws from the process-global counter above
+    /// `SHARED_IDS`, swept from the last one swept, never across the gap.
+    fn run_range(last: u64, swept: u64) -> (u64, u64) {
+        let shared = spawned_rt::tasks::sim::SHARED_IDS;
+        if last < shared {
+            (1, last)
+        } else {
+            (swept.max(shared - 1) + 1, last)
+        }
+    }
 
     /// The ids of this thread's last run, swept again once its teardown is
     /// over: at the thread's next run or at its exit.
@@ -85,17 +99,20 @@ mod imp {
 
     impl Drop for RunGuard {
         /// End the run: stop recording and take every buffered event of the
-        /// trace ids allocated so far (they are allocated in order, and runs
-        /// do not overlap), so nothing accumulates across runs.
+        /// trace ids it allocated (they are allocated in order, and runs do
+        /// not overlap; see [`run_range`]), so nothing accumulates across
+        /// runs.
         fn drop(&mut self) {
             let _ = lt::take_start();
             let last = with(|s| s.ids.last().copied()).unwrap_or(0);
             let mut swept = lock(&SWEPT);
-            let lo = *swept + 1;
-            sweep(lo, last);
-            if last >= lo {
-                *swept = last;
-                let _ = PENDING.try_with(|p| p.0.set((lo, last)));
+            let (lo, hi) = run_range(last, *swept);
+            sweep(lo, hi);
+            if hi >= lo {
+                if hi >= spawned_rt::tasks::sim::SHARED_IDS {
+                    *swept = hi;
+                }
+                let _ = PENDING.try_with(|p| p.0.set((lo, hi)));
             }
             *lock(&STORE) = None;
         }
