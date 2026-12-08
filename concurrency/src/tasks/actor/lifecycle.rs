@@ -880,13 +880,17 @@ async fn message_loop<A: Actor, C: Fn()>(
         }};
     }
     {
-        // The continuation is the first turn, before any mailbox entry; one
-        // copy of the turn body keeps the message loop as compact as 0.8's.
-        let mut continuation = continuation;
+        // The continuation is the first turn, before any mailbox entry. It
+        // runs before the loop, not as a `take()` inside it: a check in the
+        // loop costs every message (0.9.0's loop ran 2-3% more instructions
+        // per message than 0.8's; benchmarks/hotpath).
+        if let Some(envelope) = continuation {
+            if turn!(envelope) {
+                return;
+            }
+        }
         loop {
-            let msg = if let Some(envelope) = continuation.take() {
-                Some(envelope)
-            } else {
+            let msg = {
                 let recv = pin!(future::poll_fn(|cx| {
                     // Stop and closed-mailbox both take the normal lifecycle exit,
                     // just like the cancellation arm below. Check after the
