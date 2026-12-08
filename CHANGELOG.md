@@ -1,7 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.9.1 — 2026-12-08
 
+- Performance: the `tasks` message loop no longer checks for a pending
+  `started()` continuation on every message. The continuation still runs as
+  the first turn, before any mailbox entry, but outside the loop (#348).
+  0.9.0's check added about 16 instructions per message: request and send
+  hot paths were 1-3% slower than 0.8.0 on Zen 5 (up to 5-6% on a Zen 4
+  host). With this change every hot-path benchmark is within 0.9% of 0.8.0
+  on Zen 5; `async_request_seq` keeps about 1% from the actor task's poll
+  layout.
+- Security: bump `serde_json` to 1.0.157 in all lockfiles
+  (RUSTSEC-2026-0649, `RawValue` deserialized from a `Map` skips JSON
+  validation). Lockfiles only; spawned does not use `RawValue`.
 - Simulator determinism D5: same-seed reruns now write byte-identical
   lifecycle traces. Under `--cfg spawned_sim` a world that is the only one
   alive in the process draws actor, monitor, link-edge, admission, system, reply-registry and trace ids (supervisor traces, job,
