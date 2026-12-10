@@ -640,6 +640,8 @@ struct Shared {
     /// This world's id counters ([`next_id`], D5), by counter address; `None`
     /// when another world was alive at its creation.
     ids: Option<Mutex<BTreeMap<usize, u64>>>,
+    /// Labels passed to [`sometimes`] in this world, and whether each held.
+    sometimes: Mutex<BTreeMap<&'static str, bool>>,
 }
 
 impl Drop for Shared {
@@ -716,6 +718,7 @@ impl Shared {
         let alone = LIVE_WORLDS.fetch_add(1, Ordering::SeqCst) == 0;
         Arc::new(Self {
             ids: alone.then(|| Mutex::new(BTreeMap::new())),
+            sometimes: Mutex::new(BTreeMap::new()),
             owner: std::thread::current().id(),
             max_steps,
             seed,
@@ -2183,6 +2186,16 @@ pub struct Outcome {
     pub failure: Option<String>,
     pub tape: Tape,
     pub stats: Stats,
+    /// Every label the run passed to `sometimes`, and whether it ever held.
+    pub sometimes: BTreeMap<&'static str, bool>,
+}
+
+/// Record `label` in the running world (see `spawned_rt::tasks::sometimes`).
+/// Ignored on a thread with no world.
+pub(super) fn sometimes(condition: bool, label: &'static str) {
+    if let Some(shared) = running_world() {
+        *lock(&shared.sometimes).entry(label).or_default() |= condition;
+    }
 }
 
 fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
@@ -2282,10 +2295,14 @@ where
     // otherwise keep the world (and every parked task) alive.
     let plan = lock(&rt.handle.shared.state).plan.take();
     let shared = rt.handle.shared.clone();
+    let world = shared.clone();
     let dropped = catch_unwind(AssertUnwindSafe(move || {
         shared.drain();
         drop(rt)
     }));
+    // After the drain: destructors may record labels too.
+    let sometimes = std::mem::take(&mut *lock(&world.sometimes));
+    drop(world);
     let failure = match (result, dropped) {
         (Err(payload), _) | (Ok(()), Err(payload)) => Some(panic_message(&*payload)),
         (Ok(()), Ok(())) => None,
@@ -2307,6 +2324,7 @@ where
             failure,
             tape,
             stats,
+            sometimes,
         },
         plan,
     )

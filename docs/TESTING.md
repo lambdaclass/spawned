@@ -955,6 +955,36 @@ failing seed's decision tape is uploaded as the `sim-rerun-tapes` artifact.
 `--out DIR` keeps both runs' traces; on a difference the script prints the
 first lines of each differing file's diff.
 
+### Reaching the race (`sometimes`)
+
+A race test that never reaches its race passes. `sometimes(condition, "label")`
+(`spawned_concurrency::sometimes`) states that a condition must hold in at
+least one run of the sweep, where `assert!` states that it holds in every run:
+
+```rust
+#[spawned_concurrency::sim_test(explore = "pct:d=3", iterations = 200)]
+async fn kill_races_startup() {
+    // ...
+    sometimes(kill < ready, "killed during startup");
+    sometimes(kill > ready, "killed after startup");
+}
+```
+
+If every run passes but a label held in none, the test fails and names it. A
+call no run reaches records nothing, so evaluate labels at the end of the body,
+or declare those inside a branch or a handler:
+`#[sim_test(sometimes = ["label"])]`. Labels are printed but not enforced when
+`SPAWNED_SIM_SEED`, `SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_STRATEGY` or
+`SPAWNED_SIM_ITERATIONS` changes the runs; a tape replay, a Tokio run and a
+thread outside the simulated world ignore them. Tests that call
+`sim::explore` directly read `Report::sometimes` (runs per label) and
+`Report::never`.
+
+`exit_signals_sim` and `deferred_sim` require every ordering their assertions
+distinguish. `start_sim` does not use it: each of its races has a planted bug
+that fails only if the race is reached. `sim_explore` checks `sometimes`
+itself, including a test that fails once its race window is removed.
+
 ### Exploration strategies (`sim::explore`)
 
 The random walk can be swapped for a systematic strategy with

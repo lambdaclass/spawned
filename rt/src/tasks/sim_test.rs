@@ -36,6 +36,29 @@ pub struct SimTest {
     workers: Option<usize>,
     explore: Option<String>,
     iterations: Option<usize>,
+    sometimes: Vec<&'static str>,
+}
+
+/// Expect `condition` to hold in at least one run of a seeded test, not in
+/// every run: evidence that the sweep reaches the race it is about.
+///
+/// ```ignore
+/// sometimes(kill < ready, "killed during startup");
+/// sometimes(kill > ready, "killed after startup");
+/// ```
+///
+/// Under `--cfg spawned_sim`, a [`SimTest`] whose runs all pass still fails if
+/// a label was evaluated and held in none of them. A call that no run reaches
+/// records nothing, so a label used inside a branch or a handler must also be
+/// declared with [`SimTest::sometimes`]. Not enforced, only printed, when the
+/// environment changes which runs are made (`SPAWNED_SIM_SEED`, `_SEEDS`,
+/// `_STRATEGY` or `_ITERATIONS`), and ignored in a tape replay, on Tokio, and
+/// on threads outside the simulated world.
+pub fn sometimes(condition: bool, label: &'static str) {
+    #[cfg(spawned_sim)]
+    super::sim::sometimes(condition, label);
+    #[cfg(not(spawned_sim))]
+    let _ = (condition, label);
 }
 
 /// Run `body` as a seeded test with the default settings.
@@ -80,6 +103,12 @@ impl SimTest {
     /// overrides it. Ignored on Tokio.
     pub fn iterations(mut self, runs: usize) -> Self {
         self.iterations = Some(runs);
+        self
+    }
+    /// Labels that [`sometimes`] must see hold in at least one run, even if
+    /// no run evaluates them. Ignored on Tokio.
+    pub fn sometimes(mut self, labels: &[&'static str]) -> Self {
+        self.sometimes.extend(labels);
         self
     }
     /// On Tokio, use a multi-thread runtime with `workers` workers (the
@@ -227,6 +256,24 @@ impl SimTest {
                     "spawned_sim: `{name}` passed {} runs of {strategy} ({} distinct schedules{space})",
                     report.runs, report.schedules,
                 );
+            }
+            let never = report.never(&self.sometimes);
+            if !never.is_empty() {
+                let message = format!(
+                    "spawned_sim: `{name}`: no run out of {} ({strategy}) reached {never:?}",
+                    report.runs
+                );
+                // A sweep changed from the environment may be too small.
+                let changed = [
+                    "SPAWNED_SIM_SEED",
+                    "SPAWNED_SIM_SEEDS",
+                    "SPAWNED_SIM_STRATEGY",
+                    "SPAWNED_SIM_ITERATIONS",
+                ]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some());
+                assert!(changed, "{message}");
+                eprintln!("{message} (not enforced: the environment changes the runs)");
             }
             return;
         };

@@ -424,6 +424,9 @@ pub struct Report {
     pub divergences: usize,
     /// The first failing run.
     pub found: Option<Found>,
+    /// Every label some run passed to `spawned_rt::tasks::sometimes`, with
+    /// the number of runs in which it held (0: never).
+    pub sometimes: BTreeMap<&'static str, usize>,
 }
 
 impl Report {
@@ -431,6 +434,15 @@ impl Report {
     /// run diverged, so every schedule with at most `bound` delays ran.
     pub fn complete(&self) -> bool {
         self.exhausted && !self.truncated && self.divergences == 0
+    }
+
+    /// The `sometimes` labels that held in no run: those evaluated but always
+    /// false, and those of `declared` that no run evaluated.
+    pub fn never(&self, declared: &[&'static str]) -> Vec<&'static str> {
+        let mut never: BTreeSet<&'static str> = declared.iter().copied().collect();
+        never.extend(self.sometimes.keys().copied());
+        never.retain(|label| self.sometimes.get(label).is_none_or(|runs| *runs == 0));
+        never.into_iter().collect()
     }
 }
 
@@ -477,6 +489,7 @@ where
         truncated: false,
         divergences: 0,
         found: None,
+        sometimes: BTreeMap::new(),
     };
     let mut hashes = BTreeSet::new();
     let mut estimate = match strategy {
@@ -504,6 +517,9 @@ where
         };
         let (outcome, plan) = quietly(|| run_planned(seed, None, plan, body));
         report.runs += 1;
+        for (label, held) in &outcome.sometimes {
+            *report.sometimes.entry(label).or_default() += usize::from(*held);
+        }
         hashes.insert(outcome.stats.schedule_hash);
         report.schedules = hashes.len();
         report.max_polls = report.max_polls.max(outcome.stats.steps);

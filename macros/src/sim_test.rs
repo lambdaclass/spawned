@@ -2,7 +2,7 @@
 use super::*;
 
 const OPTIONS: &str =
-    "sim_test accepts flavor, worker_threads, seeds, explore, iterations, sim_only and crate";
+    "sim_test accepts flavor, worker_threads, seeds, explore, iterations, sometimes, sim_only and crate";
 
 pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attr with syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated);
@@ -12,6 +12,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut seeds: Option<syn::Expr> = None;
     let mut explore: Option<syn::Expr> = None;
     let mut iterations: Option<syn::Expr> = None;
+    let mut sometimes: Option<syn::Expr> = None;
     let mut sim_only = false;
     let mut krate: syn::Path = syn::parse_quote!(::spawned_concurrency);
     for option in options {
@@ -57,6 +58,17 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
             "seeds" => seeds = Some(option.value),
             "explore" => explore = Some(option.value),
             "iterations" => iterations = Some(option.value),
+            "sometimes" => match option.value {
+                syn::Expr::Array(labels) => sometimes = Some(labels.into()),
+                other => {
+                    return syn::Error::new_spanned(
+                        other,
+                        "expected `sometimes = [\"label\", ...]`",
+                    )
+                    .to_compile_error()
+                    .into()
+                }
+            },
             "crate" => match option.value {
                 syn::Expr::Path(path) => krate = path.path,
                 other => {
@@ -117,6 +129,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     let seeds = seeds.map(|n| quote! { .seeds(0..(#n)) });
     let explore = explore.map(|s| quote! { .explore(#s) });
     let iterations = iterations.map(|n| quote! { .iterations(#n) });
+    let sometimes = sometimes.map(|labels| quote! { .sometimes(&#labels) });
     let test = quote! {
         #(#attrs)*
         #[test]
@@ -127,6 +140,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                 #seeds
                 #explore
                 #iterations
+                #sometimes
                 .run(|#seed: u64| async move #body)
         }
     };
