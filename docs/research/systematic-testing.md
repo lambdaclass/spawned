@@ -207,7 +207,7 @@ column is our inference for Spawned.
   same actors running both under a checker and for real; Spawned gets that
   without a separate runtime because the hooks sit in its own mailboxes.
 - **Rank 22a (environment simulation)** extends phase 6: once delivery is
-  controlled, add turmoil/madsim-style simulated network, disk and clock so a
+  controlled, add a seeded simulated network, disk and clock so a
   test can partition peers, fail a write or jump time from the same seed.
   The simulated network is Spawned's own, behind `spawned::net` (decided
   2026-11-11, [runtime direction](../../ROADMAP.md#runtime-direction)); turmoil
@@ -215,9 +215,9 @@ column is our inference for Spawned.
   references for which faults to model. Handlers that use Tokio I/O directly remain outside
   control unless their I/O goes through the simulated layer.
 - **Search guidance from Moonpool** (planned, in the roadmap's testing layers):
-  a `sometimes!` assertion over a `sim_test` sweep, swarm selection of
+  a `sometimes` assertion over a `sim_test` sweep, swarm selection of
   failpoints and fuzz operations, then an experiment that branches from
-  `sometimes!` points using decision-tape prefixes. Moonpool itself is not
+  `sometimes` points using decision-tape prefixes. Moonpool itself is not
   adopted: Spawned has its own simulator, and the provider traits would mean
   rewriting client code that the libc interposition already covers.
 - **Porcupine-style checker for `request_histories`** (implemented in
