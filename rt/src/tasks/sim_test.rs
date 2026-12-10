@@ -53,7 +53,8 @@ pub struct SimTest {
 /// declared with [`SimTest::sometimes`]. Not enforced, only printed, when the
 /// environment changes which runs are made (`SPAWNED_SIM_SEED`, `_SEEDS`,
 /// `_STRATEGY` or `_ITERATIONS`), and ignored in a tape replay, on Tokio, and
-/// on threads outside the simulated world.
+/// on threads outside the simulated world. Calls with the same label count as
+/// one condition: any of them holding is enough.
 pub fn sometimes(condition: bool, label: &'static str) {
     #[cfg(spawned_sim)]
     super::sim::sometimes(condition, label);
@@ -272,7 +273,9 @@ impl SimTest {
                 ]
                 .iter()
                 .any(|key| std::env::var_os(key).is_some());
-                assert!(changed, "{message}");
+                if !changed {
+                    panic!("{message}");
+                }
                 eprintln!("{message} (not enforced: the environment changes the runs)");
             }
             return;

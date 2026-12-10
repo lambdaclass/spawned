@@ -341,6 +341,7 @@ where
         }
     }
     println!("{name} reached: {reached:?}");
+    assert!(!reached.is_empty(), "{name}: no `sometimes` recorded");
     assert!(
         reached.values().all(|held| *held > 0),
         "{name}: an ordering was never reached: {reached:?}"

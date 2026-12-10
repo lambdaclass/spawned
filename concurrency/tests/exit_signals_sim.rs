@@ -456,6 +456,7 @@ async fn unlink_demonitor_fence(seed: u64) {
 /// true, `exit_received` never sees the parent exit, `stopped()` runs and
 /// sees it pending, and the child ends `Shutdown`.
 async fn supervisor_shutdown_vs_queue(seed: u64) {
+    const PROBES: u32 = 4;
     let log = Log::default();
     let system = ActorSystem::new().unwrap();
     let group = system.async_group("sim-e3", 1).unwrap();
@@ -475,7 +476,7 @@ async fn supervisor_shutdown_vs_queue(seed: u64) {
     let handle = actor.child_handle();
     let gap = seed % 2;
     let sending = spawn(async move {
-        for i in 0..4 {
+        for i in 0..PROBES {
             let _ = actor.send(Probe(i));
             sleep(ms(gap)).await;
         }
@@ -518,7 +519,7 @@ async fn supervisor_shutdown_vs_queue(seed: u64) {
         "parent exit between two handled messages",
     );
     sometimes(
-        probes.len() == 4 && pending == 0,
+        probes.len() == PROBES as usize && pending == 0,
         "parent exit after every message",
     );
     assert!(system.shutdown(Duration::from_secs(10)).await.complete);

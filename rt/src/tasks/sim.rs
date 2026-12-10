@@ -2295,14 +2295,14 @@ where
     // otherwise keep the world (and every parked task) alive.
     let plan = lock(&rt.handle.shared.state).plan.take();
     let shared = rt.handle.shared.clone();
-    let world = shared.clone();
-    let dropped = catch_unwind(AssertUnwindSafe(move || {
+    let mut sometimes = BTreeMap::new();
+    let dropped = catch_unwind(AssertUnwindSafe(|| {
         shared.drain();
+        // After the drain: destructors may record labels too.
+        sometimes = std::mem::take(&mut *lock(&shared.sometimes));
+        drop(shared);
         drop(rt)
     }));
-    // After the drain: destructors may record labels too.
-    let sometimes = std::mem::take(&mut *lock(&world.sometimes));
-    drop(world);
     let failure = match (result, dropped) {
         (Err(payload), _) | (Ok(()), Err(payload)) => Some(panic_message(&*payload)),
         (Ok(()), Ok(())) => None,
