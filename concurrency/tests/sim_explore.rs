@@ -23,6 +23,7 @@ use spawned_rt::tasks::sim::{
     self,
     explore::{explore, sweep, Report, Strategy},
 };
+use spawned_rt::tasks::SimTest;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -706,20 +707,30 @@ async fn sometimes_passes_when_every_label_held_in_some_run() {
     either_order(true).await;
 }
 
-/// The race window is gone: every run passes, the sweep does not.
-#[spawned_macros::sim_test(explore = "dfs:bound=1")]
+/// The race window is gone: every run passes, the sweep does not. The
+/// negative controls ignore `SPAWNED_SIM_SEED` and the other sweep variables,
+/// which can turn enforcement off.
+#[test]
 #[should_panic(expected = "reached [\"second wins\"]")]
-async fn sometimes_fails_when_the_race_window_is_removed() {
-    either_order(false).await;
+fn sometimes_fails_when_the_race_window_is_removed() {
+    SimTest::new()
+        .explore("dfs:bound=1")
+        .ignore_env_overrides()
+        .run(|_| either_order(false));
 }
 
 /// A label inside a branch no run takes is only known if it is declared.
-#[spawned_macros::sim_test(sometimes = ["in the branch"])]
+#[test]
 #[should_panic(expected = "reached [\"in the branch\"]")]
-async fn sometimes_fails_for_a_declared_label_no_run_evaluates(seed: u64) {
-    if seed == u64::MAX {
-        spawned_concurrency::sometimes(true, "in the branch");
-    }
+fn sometimes_fails_for_a_declared_label_no_run_evaluates() {
+    SimTest::new()
+        .sometimes(&["in the branch"])
+        .ignore_env_overrides()
+        .run(|seed| async move {
+            if seed == u64::MAX {
+                spawned_concurrency::sometimes(true, "in the branch");
+            }
+        });
 }
 
 /// Counts are runs, not calls, and a label that held once in a run stays held.

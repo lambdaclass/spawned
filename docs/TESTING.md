@@ -975,7 +975,9 @@ call no run reaches records nothing, so evaluate labels at the end of the body,
 or declare those inside a branch or a handler:
 `#[sim_test(sometimes = ["label"])]`. Labels are printed but not enforced when
 `SPAWNED_SIM_SEED`, `SPAWNED_SIM_SEEDS`, `SPAWNED_SIM_STRATEGY` or
-`SPAWNED_SIM_ITERATIONS` changes the runs; a tape replay, a Tokio run and a
+`SPAWNED_SIM_ITERATIONS` makes the strategy, first seed or number of runs
+differ from the test's own (a variable the strategy ignores, or one equal to
+the default, keeps them enforced); a tape replay, a Tokio run and a
 thread outside the simulated world ignore them. Tests that call
 `sim::explore` directly read `Report::sometimes` (runs per label) and
 `Report::never`.
