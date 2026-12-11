@@ -504,7 +504,7 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 
 [[package]]
 name = "spawned-concurrency"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "futures",
  "parking_lot",
@@ -529,7 +529,7 @@ dependencies = [
 
 [[package]]
 name = "spawned-macros"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "spawned-rt"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "ctrlc",
  "loom",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "spawned-sim-libc"
-version = "0.9.1"
+version = "0.9.2"
 dependencies = [
  "libc",
 ]
