@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.2 — 2026-12-11
 
 - Introspection: the stall watchdog (`introspection` feature, design step
   3). `Watchdog::start(WatchdogConfig)` runs a sampling thread and a
