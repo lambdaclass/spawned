@@ -10,13 +10,14 @@
 //! - **D2 long turn**: the same open activity (turn, `started()`,
 //!   `stopped()`, `exit_received`, status turn) for `long_turn`, every actor.
 //! - **D3 starvation**: a probe task spawned on an async runtime has not run
-//!   after `starvation`. Reported before it runs; one probe per runtime at a
-//!   time.
+//!   after `starvation`. Reported before it runs; one probe and one report
+//!   series per runtime (by runtime identity: groups sharing a runtime and
+//!   `probe_runtime` names of it are one target) at a time.
 //! - **D4 long mailbox**: `len >= enable`, cleared at `len <= disable`.
 //!
 //! Policy: report only (the fenced kill is a later step). Each stall is
-//! reported at its threshold, again at 2x and 4x, and once more (`Ended`)
-//! when it is over. Reads are out of band (I1): activity words and mailbox
+//! reported at its threshold, again at 2x and 4x (for D4, 2x and 4x the
+//! `enable` length), and once more (`Ended`) when it is over. Reads are out of band (I1): activity words and mailbox
 //! counters, in `ActorId` order, with no waker, no user code and no
 //! scheduling decision, so a simulated run's tape is the same with or
 //! without [`Watchdog::check_now`].
@@ -148,7 +149,8 @@ pub enum ReportAction {
     /// The stall passed its threshold (again at 2x and 4x).
     Reported,
     /// A reported stall is over: the activity ended, the poll returned, the
-    /// mailbox drained, the probe ran, or the actor is gone.
+    /// mailbox drained, the probe ran, the actor is gone, or the runtime is
+    /// no longer probed (its group retired, or `remove_probe`).
     Ended,
 }
 
@@ -162,7 +164,7 @@ impl ReportAction {
 }
 
 /// One watchdog finding. Actor fields are `None` for starvation, which names
-/// a runtime in `group`.
+/// a runtime in `group` and, for a system's group, its system in `system`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StallReport {
@@ -184,11 +186,15 @@ pub struct StallReport {
     pub stamp_age: Option<Duration>,
     /// The current poll's age by its stamp (D1).
     pub poll: Option<Duration>,
-    /// The actor's execution group, or the probed runtime's name (D3).
+    /// The actor's execution group, or the probed runtime's names (D3):
+    /// `group`, `group#shard` for a pinned group's shard, or the
+    /// `probe_runtime` name, joined with `", "` when several name one
+    /// runtime. With D3, `system` is set when every group naming the runtime
+    /// is of one system.
     pub group: Option<String>,
     pub mailbox_len: Option<u64>,
-    /// The threshold this report passed (1, 2 or 4 times the limit); 0 for
-    /// `Ended`.
+    /// The threshold this report passed (1, 2 or 4 times the limit; for D4,
+    /// times the `enable` length); 0 for `Ended`.
     pub multiple: u32,
 }
 
@@ -294,8 +300,10 @@ impl Watchdog {
 
     /// Probe `runtime` for starvation (D3) under `name` (replacing an
     /// earlier runtime of that name), besides the async groups of every live
-    /// `ActorSystem`, which are probed automatically. A runtime that shuts
-    /// down must be removed with [`remove_probe`](Self::remove_probe).
+    /// `ActorSystem`, which are probed automatically (until a completed
+    /// shutdown retires them). A runtime that is also a group's, or added
+    /// under several names, is still probed once. A runtime that shuts down
+    /// must be removed with [`remove_probe`](Self::remove_probe).
     #[cfg(all(feature = "async", not(spawned_sim)))]
     pub fn probe_runtime(&self, runtime: spawned_rt::tasks::Handle, name: &str) {
         lock(&self.shared.sampler)
@@ -715,24 +723,12 @@ fn sample_actor(
         }
     }
 
-    // D4: hysteresis between enable and disable.
+    // D4: hysteresis between enable and disable; reported when the length
+    // first reaches `enable`, again at 2x and 4x `enable` (the highest
+    // multiple newly reached, once a pass), ended at `disable`.
     let mailbox = limits.long_mailbox.resolve(config.long_mailbox);
     let len = cx.handle.signal_target().meta.activity().mailbox().len;
     match (seen.mailbox.as_mut(), mailbox) {
-        (None, Some((enable, _))) if len >= enable => {
-            let mut watch = Watch::new((), now);
-            watch.reported = 1;
-            seen.mailbox = Some(watch);
-            let report = report(
-                Detector::LongMailbox,
-                cx,
-                message_kind,
-                Duration::ZERO,
-                1,
-                Some(len),
-            );
-            reports.push(remember(&mut seen.who, report));
-        }
         (Some(watch), limit) if limit.is_none_or(|(_, disable)| len <= disable) => {
             watch.last = now;
             let mut end = ended(Detector::LongMailbox, id, &seen.who, watch.observed(), None);
@@ -740,9 +736,37 @@ fn sample_actor(
             reports.push(end);
             seen.mailbox = None;
         }
+        (_, Some((enable, _))) if len >= enable => {
+            let watch = seen.mailbox.get_or_insert_with(|| Watch::new((), now));
+            watch.last = now;
+            if let Some(multiple) = mailbox_due(watch, enable, len) {
+                let observed = watch.observed();
+                let report = report(
+                    Detector::LongMailbox,
+                    cx,
+                    message_kind,
+                    observed,
+                    multiple,
+                    Some(len),
+                );
+                reports.push(remember(&mut seen.who, report));
+            }
+        }
         (Some(watch), _) => watch.last = now,
         (None, _) => {}
     }
+}
+
+/// The highest of 1x, 2x and 4x `enable` that `len` reaches and `watch` has
+/// not reported, marking it (and the lower ones) reported.
+fn mailbox_due(watch: &mut Watch<()>, enable: u64, len: u64) -> Option<u32> {
+    let reached = (0u8..3)
+        .rev()
+        .find(|&step| enable.checked_mul(1 << step).is_some_and(|at| len >= at))?;
+    (reached >= watch.reported).then(|| {
+        watch.reported = reached + 1;
+        1u32 << reached
+    })
 }
 
 /// Keep who a report is about for the stall's `Ended` report.
@@ -862,48 +886,121 @@ fn ended(
 mod probes {
     use super::*;
     #[cfg(all(feature = "async", not(spawned_sim)))]
+    use spawned_rt::tasks::{Handle, RuntimeId};
+    #[cfg(all(feature = "async", not(spawned_sim)))]
+    use std::collections::HashMap;
+    #[cfg(all(feature = "async", not(spawned_sim)))]
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    /// A probed runtime: a system's group (by system, so equal group names
-    /// in two systems, or a system replaced by a new one, never share a
-    /// target) or one added with `probe_runtime` (`None`).
+    /// One name of a probed runtime: a system's group (by system, so equal
+    /// group names in two systems, or a system replaced by a new one, never
+    /// share a target; a pinned group's shard by index, so no group name can
+    /// collide with another group's shard) or one added with
+    /// `probe_runtime`.
     #[cfg(all(feature = "async", not(spawned_sim)))]
-    type Key = (Option<SystemId>, String);
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum Registration {
+        Group {
+            system: SystemId,
+            name: String,
+            shard: Option<usize>,
+        },
+        Extra(String),
+    }
 
-    /// One probed runtime: at most one probe outstanding.
+    #[cfg(all(feature = "async", not(spawned_sim)))]
+    impl Registration {
+        /// `group`, `group#shard`, or the `probe_runtime` name.
+        fn display(&self) -> String {
+            match self {
+                Registration::Group {
+                    name, shard: None, ..
+                } => name.clone(),
+                Registration::Group {
+                    name,
+                    shard: Some(shard),
+                    ..
+                } => format!("{name}#{shard}"),
+                Registration::Extra(name) => name.clone(),
+            }
+        }
+    }
+
+    /// One probed runtime, by runtime identity (several groups and
+    /// `probe_runtime` names may share one runtime): at most one probe
+    /// outstanding, one report series.
     #[cfg(all(feature = "async", not(spawned_sim)))]
     struct Target {
-        runtime: spawned_rt::tasks::Handle,
+        runtime: Handle,
+        /// Its names this pass, sorted.
+        names: Vec<Registration>,
         outstanding: Option<(Arc<AtomicBool>, Watch<()>)>,
-        /// Still named in this pass.
-        live: bool,
+        /// Who the current series is about, fixed at its first report
+        /// (`group`, `system`), for its repeats and its `Ended`.
+        who: Option<(String, Option<SystemId>)>,
+    }
+
+    #[cfg(all(feature = "async", not(spawned_sim)))]
+    impl Target {
+        /// The names joined, and the system when every group name is of one
+        /// system.
+        fn describe(&self) -> (String, Option<SystemId>) {
+            let group = self
+                .names
+                .iter()
+                .map(Registration::display)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut systems = self.names.iter().filter_map(|name| match name {
+                Registration::Group { system, .. } => Some(*system),
+                Registration::Extra(_) => None,
+            });
+            let first = systems.next();
+            let system = first.filter(|first| systems.all(|other| other == *first));
+            (group, system)
+        }
+
+        /// The current series ends (the probe ran, or the runtime is no
+        /// longer probed).
+        fn end(&mut self, now: Instant, reports: &mut Vec<StallReport>) {
+            if let Some((_, mut watch)) = self.outstanding.take() {
+                watch.last = now;
+                if let Some((group, system)) = self.who.take() {
+                    reports.push(starved(
+                        &group,
+                        system,
+                        ReportAction::Ended,
+                        watch.observed(),
+                        0,
+                    ));
+                }
+            }
+        }
     }
 
     #[derive(Default)]
     pub(super) struct Probes {
         #[cfg(all(feature = "async", not(spawned_sim)))]
-        targets: BTreeMap<Key, Target>,
+        targets: HashMap<RuntimeId, Target>,
         #[cfg(all(feature = "async", not(spawned_sim)))]
-        extra: BTreeMap<String, spawned_rt::tasks::Handle>,
+        extra: BTreeMap<String, Handle>,
         /// Each system's runtimes, kept for a pass that finds its state
         /// locked (sampling never waits on a system lock).
         #[cfg(all(feature = "async", not(spawned_sim)))]
-        known: BTreeMap<SystemId, Vec<(String, spawned_rt::tasks::Handle)>>,
+        known: BTreeMap<SystemId, Vec<(String, Option<usize>, Handle)>>,
     }
 
     impl Probes {
         /// Probe `runtime` as `name`, replacing an earlier runtime of that
-        /// name (and its outstanding probe).
+        /// name.
         #[cfg(all(feature = "async", not(spawned_sim)))]
-        pub(super) fn add_extra(&mut self, name: String, runtime: spawned_rt::tasks::Handle) {
-            self.targets.remove(&(None, name.clone()));
+        pub(super) fn add_extra(&mut self, name: String, runtime: Handle) {
             self.extra.insert(name, runtime);
         }
 
         /// Stop probing `name`; whether it was probed.
         #[cfg(all(feature = "async", not(spawned_sim)))]
         pub(super) fn remove_extra(&mut self, name: &str) -> bool {
-            self.targets.remove(&(None, name.to_string()));
             self.extra.remove(name).is_some()
         }
 
@@ -919,10 +1016,10 @@ mod probes {
             now: Instant,
             reports: &mut Vec<StallReport>,
         ) {
-            let mut named: Vec<(Key, spawned_rt::tasks::Handle)> = self
+            let mut named: Vec<(Registration, Handle)> = self
                 .extra
                 .iter()
-                .map(|(name, runtime)| ((None, name.clone()), runtime.clone()))
+                .map(|(name, runtime)| (Registration::Extra(name.clone()), runtime.clone()))
                 .collect();
             let mut known = BTreeMap::new();
             for system in super::super::table::systems::live() {
@@ -931,43 +1028,72 @@ mod probes {
                     Some(runtimes) => runtimes,
                     None => self.known.remove(&id).unwrap_or_default(),
                 };
-                named.extend(
-                    runtimes
-                        .iter()
-                        .map(|(name, runtime)| ((Some(id), name.clone()), runtime.clone())),
-                );
+                named.extend(runtimes.iter().map(|(name, shard, runtime)| {
+                    let registration = Registration::Group {
+                        system: id,
+                        name: name.clone(),
+                        shard: *shard,
+                    };
+                    (registration, runtime.clone())
+                }));
                 known.insert(id, runtimes);
             }
             self.known = known;
+            named.sort_by(|a, b| a.0.cmp(&b.0));
+
+            // Group the names by runtime.
             for target in self.targets.values_mut() {
-                target.live = false;
+                target.names.clear();
             }
-            for (key, runtime) in named {
+            for (registration, runtime) in named {
                 self.targets
-                    .entry(key)
-                    .and_modify(|t| t.live = true)
-                    .or_insert(Target {
+                    .entry(runtime.id())
+                    .or_insert_with(|| Target {
                         runtime,
+                        names: Vec::new(),
                         outstanding: None,
-                        live: true,
-                    });
+                        who: None,
+                    })
+                    .names
+                    .push(registration);
             }
-            self.targets.retain(|_, t| t.live);
-            for ((_, name), target) in &mut self.targets {
+            // In the order of each runtime's first name.
+            let mut order: Vec<(Registration, RuntimeId)> = Vec::new();
+            let mut gone = Vec::new();
+            for (id, target) in &self.targets {
+                match target.names.first() {
+                    Some(first) => order.push((first.clone(), *id)),
+                    None => gone.push(*id),
+                }
+            }
+            order.sort_by(|a, b| a.0.cmp(&b.0));
+            // A runtime no longer named ends its series.
+            let mut gone: Vec<Target> = gone
+                .into_iter()
+                .filter_map(|id| self.targets.remove(&id))
+                .collect();
+            gone.sort_by(|a, b| a.who.cmp(&b.who));
+            for mut target in gone {
+                target.end(now, reports);
+            }
+            for (_, id) in order {
+                let Some(target) = self.targets.get_mut(&id) else {
+                    continue;
+                };
                 match &mut target.outstanding {
-                    Some((ran, watch)) if ran.load(Ordering::Acquire) => {
-                        watch.last = now;
-                        if watch.reported > 0 {
-                            reports.push(starved(name, ReportAction::Ended, watch.observed(), 0));
-                        }
-                        target.outstanding = None;
-                    }
+                    Some((ran, _)) if ran.load(Ordering::Acquire) => target.end(now, reports),
                     Some((_, watch)) => {
                         if let Some(multiple) = watch.due(limit, now) {
+                            let observed = watch.observed();
+                            if target.who.is_none() {
+                                target.who = Some(target.describe());
+                            }
+                            let (group, system) = target.who.clone().unwrap_or_default();
                             reports.push(starved(
-                                name,
+                                &group,
+                                system,
                                 ReportAction::Reported,
-                                watch.observed(),
+                                observed,
                                 multiple,
                             ));
                         }
@@ -978,7 +1104,7 @@ mod probes {
                     let ran = Arc::new(AtomicBool::new(false));
                     let flag = Arc::clone(&ran);
                     // A runtime shut down meanwhile never runs its probe; it
-                    // leaves the list with its system (or `remove_probe`).
+                    // leaves the list with its group (or `remove_probe`).
                     drop(target.runtime.spawn(async move {
                         flag.store(true, Ordering::Release);
                     }));
@@ -989,12 +1115,18 @@ mod probes {
     }
 
     #[cfg(all(feature = "async", not(spawned_sim)))]
-    fn starved(name: &str, action: ReportAction, observed: Duration, multiple: u32) -> StallReport {
+    fn starved(
+        group: &str,
+        system: Option<SystemId>,
+        action: ReportAction,
+        observed: Duration,
+        multiple: u32,
+    ) -> StallReport {
         StallReport {
             detector: Detector::Starvation,
             action,
             actor_id: None,
-            system: None,
+            system,
             actor_type: None,
             label: None,
             kind: None,
@@ -1003,7 +1135,7 @@ mod probes {
             observed,
             stamp_age: None,
             poll: None,
-            group: Some(name.to_string()),
+            group: Some(group.to_string()),
             mailbox_len: None,
             multiple,
         }
@@ -1210,6 +1342,26 @@ mod tests {
         assert_eq!(watch.due(limit, at(40)), Some(4));
         assert_eq!(watch.due(limit, at(1000)), None);
         assert_eq!(watch.observed(), Duration::from_millis(1000));
+    }
+
+    #[test]
+    fn a_long_mailbox_reports_at_one_two_and_four_times_enable() {
+        let mut watch = Watch::new((), Instant::now());
+        assert_eq!(mailbox_due(&mut watch, 10, 9), None);
+        assert_eq!(mailbox_due(&mut watch, 10, 10), Some(1));
+        assert_eq!(mailbox_due(&mut watch, 10, 19), None);
+        assert_eq!(mailbox_due(&mut watch, 10, 20), Some(2));
+        assert_eq!(mailbox_due(&mut watch, 10, 15), None);
+        assert_eq!(mailbox_due(&mut watch, 10, 40), Some(4));
+        assert_eq!(mailbox_due(&mut watch, 10, 1_000), None);
+        // A jump reports the highest multiple reached, once.
+        let mut watch = Watch::new((), Instant::now());
+        assert_eq!(mailbox_due(&mut watch, 10, 45), Some(4));
+        assert_eq!(mailbox_due(&mut watch, 10, 45), None);
+        // A multiple past `u64::MAX` is never reached.
+        let mut watch = Watch::new((), Instant::now());
+        assert_eq!(mailbox_due(&mut watch, u64::MAX, u64::MAX), Some(1));
+        assert_eq!(mailbox_due(&mut watch, u64::MAX, u64::MAX), None);
     }
 
     #[test]

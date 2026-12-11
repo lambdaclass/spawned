@@ -459,21 +459,17 @@ mod real_time {
             entered.recv_timeout(LIMIT).unwrap();
             let healthy = Worker.with_options(&gb).spawn().unwrap();
             let watchdog = Watchdog::manual(quiet().starvation(Some(Duration::from_millis(30))));
-            let until = Instant::now() + LIMIT;
-            let mut seen: Vec<StallReport> = Vec::new();
-            while !seen.iter().any(|r| r.detector == Detector::Starvation) {
-                seen.extend(watchdog.check_now());
-                assert!(Instant::now() < until, "{seen:#?}");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            // Only one of the two "same" runtimes is starved.
+            let ours = [Some(a.id()), Some(b.id())];
+            let mine =
+                |reports: Vec<StallReport>| starvation_of(reports, |r| ours.contains(&r.system));
+            let mut seen = starved_until(&watchdog, &mine, |seen| !seen.is_empty());
+            // Only one of the two "same" runtimes is starved: system a's.
             std::thread::sleep(Duration::from_millis(100));
-            seen.extend(watchdog.check_now());
-            let starved = seen
-                .iter()
-                .filter(|r| r.detector == Detector::Starvation && r.multiple == 1)
-                .count();
-            assert_eq!(starved, 1, "{seen:#?}");
+            seen.extend(mine(watchdog.check_now()));
+            let starved: Vec<_> = seen.iter().filter(|r| r.multiple == 1).collect();
+            assert_eq!(starved.len(), 1, "{seen:#?}");
+            assert_eq!(starved[0].system, Some(a.id()));
+            assert_eq!(starved[0].group.as_deref(), Some("same"));
             release.send(()).unwrap();
             for actor in [blocker, healthy] {
                 actor.child_handle().stop();
@@ -483,6 +479,224 @@ mod real_time {
                 assert!(a.shutdown(LIMIT).await.complete);
                 assert!(b.shutdown(LIMIT).await.complete);
             });
+        }
+
+        /// The starvation reports among `reports` that `keep` selects.
+        fn starvation_of(
+            reports: Vec<StallReport>,
+            keep: impl Fn(&StallReport) -> bool,
+        ) -> Vec<StallReport> {
+            reports
+                .into_iter()
+                .filter(|r| r.detector == Detector::Starvation && keep(r))
+                .collect()
+        }
+
+        /// Sample every 5 ms until `found` holds for the reports `mine`
+        /// keeps; returns them.
+        fn starved_until(
+            watchdog: &Watchdog,
+            mine: &dyn Fn(Vec<StallReport>) -> Vec<StallReport>,
+            found: impl Fn(&[StallReport]) -> bool,
+        ) -> Vec<StallReport> {
+            let until = Instant::now() + LIMIT;
+            let mut seen = Vec::new();
+            loop {
+                seen.extend(mine(watchdog.check_now()));
+                if found(&seen) {
+                    return seen;
+                }
+                assert!(Instant::now() < until, "timed out; reports: {seen:#?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn reported(reports: &[StallReport]) -> Vec<u32> {
+            reports
+                .iter()
+                .filter(|r| r.action == ReportAction::Reported)
+                .map(|r| r.multiple)
+                .collect()
+        }
+
+        /// D4 repeats while the backlog grows without draining to `disable`:
+        /// at 1x, 2x and 4x `enable`, then nothing more until it ends.
+        #[test]
+        fn long_mailbox_reports_again_at_two_and_four_times_enable() {
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            let actor = rt.block_on(async { Busy.start().await.unwrap() });
+            let watchdog = Watchdog::manual(quiet().long_mailbox(Some((1_000, 1))));
+            let ((entered_tx, entered), (release, release_rx)) = gate();
+            let _ = actor.send(Hold {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            entered.recv_timeout(LIMIT).unwrap();
+            let mut seen = Vec::new();
+            // `Busy` sets (20, 5): 20, 40 and 80 queued.
+            for (sends, multiple) in [(20, 1), (20, 2), (40, 4)] {
+                for _ in 0..sends {
+                    let _ = actor.send(Ping);
+                }
+                seen.extend(watch_until(&watchdog, actor.id(), |rs| {
+                    rs.iter().any(|r| r.multiple == multiple)
+                }));
+            }
+            for _ in 0..100 {
+                let _ = actor.send(Ping);
+            }
+            for _ in 0..5 {
+                seen.extend(of(&watchdog.check_now(), actor.id()));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(reported(&seen), [1, 2, 4], "{seen:#?}");
+            assert_eq!(
+                seen.iter().map(|r| r.mailbox_len).collect::<Vec<_>>(),
+                [Some(20), Some(40), Some(80)]
+            );
+            assert!(seen.iter().all(|r| r.detector == Detector::LongMailbox));
+            release.send(()).unwrap();
+            watch_until(
+                &watchdog,
+                actor.id(),
+                has(Detector::LongMailbox, ReportAction::Ended),
+            );
+            actor.child_handle().stop();
+            rt.block_on(actor.join());
+        }
+
+        /// D3 keys a system's runtimes by group and shard: a group named
+        /// `io#0` and shard 0 of a pinned group `io` are two targets, and the
+        /// report names the system.
+        #[test]
+        fn a_group_named_like_a_pinned_shard_is_probed_apart() {
+            use spawned_concurrency::system::ActorSystem;
+            let cpus = spawned_rt::tasks::affinity::available_cpus().unwrap();
+            if cpus.len() < 2 {
+                eprintln!("skipped: two allowed CPUs required for a two-shard group");
+                return;
+            }
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            let _guard = rt.enter();
+            let system = ActorSystem::new().unwrap();
+            let _pinned = system.pinned_group("io", cpus[..2].to_vec()).unwrap();
+            let lookalike = system.async_group("io#0", 1).unwrap();
+            let ((entered_tx, entered), (release, release_rx)) = gate();
+            let blocker = Worker.with_options(&lookalike).spawn().unwrap();
+            let _ = blocker.send(Hold {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            entered.recv_timeout(LIMIT).unwrap();
+            let watchdog = Watchdog::manual(quiet().starvation(Some(Duration::from_millis(30))));
+            let id = system.id();
+            let mine = |reports: Vec<StallReport>| starvation_of(reports, |r| r.system == Some(id));
+            let mut seen = starved_until(&watchdog, &mine, |seen| !seen.is_empty());
+            std::thread::sleep(Duration::from_millis(100));
+            seen.extend(mine(watchdog.check_now()));
+            // Only the blocked group's runtime; the pinned shards are healthy.
+            let first: Vec<_> = seen.iter().filter(|r| r.multiple == 1).collect();
+            assert_eq!(first.len(), 1, "{seen:#?}");
+            assert_eq!(first[0].group.as_deref(), Some("io#0"));
+            release.send(()).unwrap();
+            let seen = starved_until(&watchdog, &mine, |seen| {
+                seen.iter().any(|r| r.action == ReportAction::Ended)
+            });
+            let end = seen.last().unwrap();
+            assert_eq!((end.system, end.group.as_deref()), (Some(id), Some("io#0")));
+            blocker.child_handle().stop();
+            rt.block_on(blocker.join());
+            rt.block_on(async { assert!(system.shutdown(LIMIT).await.complete) });
+        }
+
+        /// A group retired by a completed shutdown is no longer probed, even
+        /// while its system is kept alive (its runtime is gone, so a probe
+        /// would never run).
+        #[test]
+        fn a_retired_group_is_not_probed() {
+            use spawned_concurrency::system::ActorSystem;
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            let _guard = rt.enter();
+            let system = ActorSystem::new().unwrap();
+            let group = system.async_group("retired", 1).unwrap();
+            let actor = Worker.with_options(&group).spawn().unwrap();
+            rt.block_on(actor.request(Ping)).unwrap();
+            let watchdog = Watchdog::manual(quiet().starvation(Some(Duration::from_millis(20))));
+            let id = system.id();
+            let mine = |reports: Vec<StallReport>| {
+                starvation_of(reports, |r| {
+                    r.system == Some(id) || r.group.as_deref() == Some("retired")
+                })
+            };
+            assert!(mine(watchdog.check_now()).is_empty());
+            rt.block_on(async { assert!(system.shutdown(LIMIT).await.complete) });
+            let mut seen = Vec::new();
+            for _ in 0..20 {
+                seen.extend(mine(watchdog.check_now()));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(seen.is_empty(), "{seen:#?}");
+            drop(system);
+        }
+
+        /// D3 tracks one probe per runtime: two groups on one runtime
+        /// (`async_group_on`) and a `probe_runtime` name for it give one
+        /// report series, naming all three and the system.
+        #[test]
+        fn one_runtime_under_several_names_is_reported_once() {
+            use spawned_concurrency::system::ActorSystem;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let handle = runtime.handle().clone();
+            let ((entered_tx, entered), (release, release_rx)) = gate();
+            let (done, done_rx) = tokio::sync::oneshot::channel::<()>();
+            let driver = std::thread::spawn(move || {
+                runtime.block_on(async move {
+                    entered_tx.send(()).unwrap();
+                    // Block the runtime's only thread, then drive it until
+                    // the system is shut down.
+                    let _ = release_rx.recv_timeout(LIMIT);
+                    let _ = done_rx.await;
+                });
+            });
+            entered.recv_timeout(LIMIT).unwrap();
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            let _guard = rt.enter();
+            let system = ActorSystem::new().unwrap();
+            let _a = system.async_group_on("shared-a", &handle).unwrap();
+            let _b = system.async_group_on("shared-b", &handle).unwrap();
+            let watchdog = Watchdog::manual(quiet().starvation(Some(Duration::from_millis(30))));
+            watchdog.probe_runtime(handle.clone(), "shared-extra");
+            let id = system.id();
+            let mine = |reports: Vec<StallReport>| {
+                starvation_of(reports, |r| {
+                    r.system == Some(id)
+                        || r.group.as_deref().is_some_and(|g| g.contains("shared-"))
+                })
+            };
+            let mut seen = starved_until(&watchdog, &mine, |seen| reported(seen).len() >= 3);
+            std::thread::sleep(Duration::from_millis(50));
+            seen.extend(mine(watchdog.check_now()));
+            assert_eq!(reported(&seen), [1, 2, 4], "{seen:#?}");
+            for report in &seen {
+                assert_eq!(report.system, Some(id));
+                assert_eq!(
+                    report.group.as_deref(),
+                    Some("shared-a, shared-b, shared-extra")
+                );
+            }
+            release.send(()).unwrap();
+            let seen = starved_until(&watchdog, &mine, |seen| {
+                seen.iter().any(|r| r.action == ReportAction::Ended)
+            });
+            assert_eq!(seen.len(), 1, "one end: {seen:#?}");
+            assert_eq!(seen[0].system, Some(id));
+            rt.block_on(async { assert!(system.shutdown(LIMIT).await.complete) });
+            assert!(watchdog.remove_probe("shared-extra"));
+            done.send(()).unwrap();
+            driver.join().unwrap();
         }
 
         /// The threads: one started watchdog per process; dropping it lets a

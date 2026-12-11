@@ -597,8 +597,8 @@ let reports = watchdog.check_now();                  // one synchronous pass; re
 |---|---|---|
 | D1 long poll | the same `(turn, poll_count, poll_stamp)` seen `in_poll` for `long_poll` | `Backend::Async` and async groups; not `Thread`, `Blocking`, native groups, threads mode |
 | D2 long turn | the same open turn id for `long_turn` | every actor and activity kind, both modes |
-| D3 starvation | the probe task has not run `starvation` after spawn (reported before it runs) | async groups, probed runtimes |
-| D4 long mailbox | `len >= enable`, cleared at `<= disable` | every actor |
+| D3 starvation | the probe task has not run `starvation` after spawn (reported before it runs) | async and pinned groups not yet retired by a completed shutdown, probed runtimes |
+| D4 long mailbox | `len >= enable`, again at `2 * enable` and `4 * enable`, cleared at `<= disable` | every actor |
 
 **Structure.** A sampling thread reads the tables and the activity words and
 pushes fixed-size reports into a bounded channel; a separate delivery thread
@@ -606,8 +606,17 @@ emits `tracing` events, updates metrics and writes dumps (at most one file per
 second, 16 kept). If delivery blocks (a stuck subscriber or disk), sampling
 continues and excess reports are dropped and counted (`reports_dropped`).
 At most one starvation probe is outstanding per target; a late probe is
-reported once and not re-spawned until it runs. Reports are rate limited per
-actor and activity: at the threshold, 2x, 4x, and an `ended` report.
+reported once and not re-spawned until it runs. A target is one runtime, by
+Tokio runtime identity: groups sharing a runtime (`async_group_on`) and
+`probe_runtime` names of it are one target with one report series, whose
+`group` joins their names (`group`, or `group#shard` for a pinned group's
+shard; names are kept structured, so no group name collides with another
+group's shard) and whose `system` is set when its groups are of one system.
+A group whose runtime teardown has completed is no longer probed; a target
+that stops being probed ends its series. Reports are rate limited per actor
+and activity: at the threshold, 2x, 4x, and an `ended` report (for D4 the
+multiples are of the `enable` length: the highest newly reached is reported,
+once a pass).
 
 **Policy.** Report for D1, D3, D4. `kill_after` adds the fenced kill for D2
 only (a long poll can be legitimate CPU work).

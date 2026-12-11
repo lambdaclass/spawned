@@ -44,7 +44,7 @@ pub use crate::tasks::tokio::CancellationToken;
 #[cfg(not(spawned_sim))]
 pub use crate::tasks::tokio::{
     block_in_place, spawn, spawn_blocking, task_id, unconstrained, yield_now, Handle, JoinHandle,
-    Runtime, RuntimeFlavor,
+    Runtime, RuntimeFlavor, RuntimeId,
 };
 #[cfg(not(spawned_sim))]
 pub use crate::tasks::tokio::{sleep, Sleep};

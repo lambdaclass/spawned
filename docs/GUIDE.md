@@ -1808,9 +1808,11 @@ let watchdog = Watchdog::start(
 ```
 
 These are the defaults. Every async and pinned group of a live
-`ActorSystem` is probed for starvation; add other runtimes with
-`watchdog.probe_runtime(handle, "name")`. Each stall is reported at its
-threshold, at 2x and 4x and once when it ends, naming the actor, its label,
+`ActorSystem` is probed for starvation until a completed shutdown retires
+it; add other runtimes with `watchdog.probe_runtime(handle, "name")`. A
+runtime is probed and reported once, however many groups or names share it.
+Each stall is reported at its threshold, at 2x and 4x (a long mailbox at
+2x and 4x its `enable` length) and once when it ends, naming the actor, its label,
 the activity, the message type and its group; `dump_dir` also writes the
 process snapshot as JSON (at most once a second, the newest 16 kept), and
 with `metrics` the `spawned_watchdog_*_total` counters count reports. A

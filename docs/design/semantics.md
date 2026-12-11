@@ -1331,12 +1331,14 @@ gate's driver built with `--features introspection`; numbers in the design).
 `Watchdog` (started, or `manual` with `check_now`) reports a poll of a
 shared-async-worker actor seen running for `long_poll` (D1), an activity of
 any actor seen open for `long_turn` (D2), a probe task not run on an async
-runtime after `starvation` (D3), and a mailbox at `enable` queued messages
-until it is back to `disable` (D4). With its threads scheduled, a started
+runtime after `starvation` (D3; once per runtime, however many groups or
+names share it), and a mailbox at `enable` queued messages until it is back
+to `disable` (D4). With its threads scheduled, a started
 watchdog reports within the threshold plus two samples; nothing is
 reported for a stall observed for less than its threshold; durations are
 the watchdog's own observation, never the coarse stamp. Each stall reports
-at 1x, 2x and 4x and once when it ends. Sampling continues while delivery
+at 1x, 2x and 4x (D4: 1x, 2x and 4x `enable` queued) and once when it
+ends. Sampling continues while delivery
 is blocked; reports beyond the channel are dropped and counted. Reports
 change nothing (no kill in this step), and under the simulator `check_now`
 leaves the decision tape unchanged. Checked by `stall_watchdog`,
