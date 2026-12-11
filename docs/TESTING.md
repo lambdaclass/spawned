@@ -190,7 +190,7 @@ Status of each layer. "Planned" items are tracked in the
 | Model-derived tests | Tests generated from the TLA+ models | Interesting model states (a crash during backoff while shutdown starts, a restart racing a deadline) that no hand-written test reaches | Planned, after trace coverage |
 | Time | Clock-jump tests | Timers and backoff misbehaving on paused time or large forward and backward clock jumps | Planned |
 | Continuous runs | Nightly runs on a dedicated server | Bugs that need hours of simulator seeds, fuzzing, failpoint schedules and soak to appear | Planned (on hold) |
-| Generated scenarios | Coverage-guided fuzzing on the simulator (`cargo-fuzz`, `arbitrary`) | Bugs in operation sequences nobody wrote a test for, each replayable from a seed | Planned, after the simulation stack |
+| Generated scenarios | Coverage-guided fuzzing on the simulator (`cargo-fuzz`, `arbitrary`) | Bugs in operation sequences nobody wrote a test for, each replayable from a seed | Smoke run on PRs, long campaign by hand before a release ([scenario fuzzing](#scenario-fuzzing-fuzz)) |
 | Whole runtime, randomized | Shuttle | Scheduling races in multi-actor tests too large for Loom | Not started |
 | Memory safety | ThreadSanitizer | Data races | In CI; Miri waits until unsafe code is proposed (all crates `#![forbid(unsafe_code)]`) |
 | Scheduling pressure | `taskset -c 0`, one Tokio worker | Code that assumes parallel progress; races that need preemption on one core | `single-cpu` CI job |
@@ -213,9 +213,9 @@ Status of each layer. "Planned" items are tracked in the
 | Client compatibility | Ethrex and Ethlambda builds and tests against spawned | Changes that break real users (API, behaviour, stack depth) | `client-compat` workflow: nightly, push to main, `client-compat` PR label ([details](#client-compatibility)) |
 | Production | Hoodi canaries; lifecycle monitors derived from the TLA+ invariants | Regressions in real nodes; a live run breaking a modelled invariant | Canaries run manually; monitors planned ([roadmap](../ROADMAP.md) rank 5c) |
 | Production, under pressure | Canary faults: cgroup memory and CPU limits, `tc netem` or toxiproxy network faults, clock skew | Restart and shutdown bugs that appear only under resource pressure | Planned |
-| Performance regressions | Benchmark regression gate; dhat allocation budgets; open-loop load (HdrHistogram) | Per-message allocation growth; tail latency hidden by coordinated omission | Planned ([test techniques](research/test-techniques.md)) |
+| Performance regressions | Instruction-count gate; dhat allocation budgets; open-loop load (HdrHistogram) | Hot-path slowdowns; per-message allocation growth; tail latency hidden by coordinated omission | Gate on PRs (`perf-gate.yml`); allocation budgets and open-loop load planned ([test techniques](research/test-techniques.md)) |
 | Platforms | Linux and macOS, x86 and arm64 CI jobs | Ordering, affinity and atomics assumptions tied to one platform | Planned ([test techniques](research/test-techniques.md)) |
-| Distribution | turmoil, Jepsen-style histories | Loss, delay, partitions and reordering between nodes | Only with a remote transport ([roadmap](../ROADMAP.md) rank 22a) |
+| Distribution | Simulated network, Jepsen-style histories | Loss, delay, partitions and reordering between nodes | Only with a remote transport ([roadmap](../ROADMAP.md) rank 22a) |
 
 The fuller rationale is archived in the
 [verification strategy note](https://github.com/lambdaclass/spawned/blob/efba24340a01df82f872ec422b9dbaf48f897b04/legacy/docs/research/verification-strategy.md).
