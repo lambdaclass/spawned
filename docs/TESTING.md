@@ -624,10 +624,11 @@ steps other ready tasks wait (each step is one poll, so a blocking poll is a
 single step). Timing never changes a schedule: it only decides whether the
 run fails. What it measures is a property of the code, so the default is
 generous (thousands of times Tokio's guidance of 10 to 100 µs between
-awaits, 25 times the 10 ms debug-build `WarnOnBlocking` warning) and a failing seed or tape
+awaits, 25 times the old 10 ms debug-build `WarnOnBlocking` warning, which the watchdog replaced) and a failing seed or tape
 reproduces it; an overloaded machine or a debugger pause can still trip it,
-in which case raise the budget. A production-side watchdog for the same
-handlers is rank 8, cooperative budgets rank 8a.
+in which case raise the budget. The production-side check for the same
+handlers is the stall watchdog (rank 8, `introspection` feature, D1),
+cooperative budgets are rank 8a.
 
 Other `#[test]`s in a simulated binary that build a runtime with
 `spawned_rt::tasks::Runtime::new()` run on the simulator too, but only with

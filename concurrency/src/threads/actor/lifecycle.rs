@@ -82,7 +82,8 @@ impl<A: Actor> ActorRef<A> {
                 std::any::type_name::<A>(),
                 crate::introspection::Host::Native,
                 tx.activity(),
-            ),
+            )
+            .with_stall(A::STALL),
         );
 
         let shared = Arc::new(ActorShared {

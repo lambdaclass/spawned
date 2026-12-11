@@ -1107,9 +1107,9 @@ remaining differences of the exit-signal design are listed in
 - Rank 19, propagated deadlines: queued work can expire before dispatch (R4).
 
 - 0.9, introspection ([introspection.md](introspection.md)): section 13
-  holds I1, I2, I3, I4, I5, I6, I7, I10 (crash and supervisor reports) and
-  I11 so far; the rest (the watchdog, its fenced kill, the console) join it
-  step by step. L3 and L5 are unchanged (nothing preempts a turn); R4
+  holds I1, I2, I3, I4, I5, I6, I7, I8 (the report-only watchdog), I10
+  (crash and supervisor reports) and I11 so far; the rest (the fenced kill,
+  the console) join it step by step. L3 and L5 are unchanged (nothing preempts a turn); R4
   has one exception (I4): a status request whose caller gave up before
   dispatch is not run.
 
@@ -1121,9 +1121,9 @@ Design: [introspection.md](introspection.md). Tier 0 is implemented (0.9
 step 1): `info()`, labels, crash and supervisor reports, the status turn
 and supervision trees; listings and snapshots (step 2a); tier 1, the
 `introspection` feature (turn ids, message types, ages, mailbox counters;
-step 2b). The watchdog, its fenced kill and the console are later steps;
-their guarantees (I8, I9, I12, I13) are listed in the design and enter this
-section with their code. L3, L5, M1, M2, R1 and R3 are unchanged; R4 has one
+step 2b); the report-only stall watchdog (step 3, I8). The fenced kill and
+the console are later steps; their guarantees (I9, I12, I13) are listed in
+the design and enter this section with their code. L3, L5, M1, M2, R1 and R3 are unchanged; R4 has one
 exception (I4).
 
 **I1. Out of band.** `info()` (on `ActorRef`, `Context` and `ChildHandle`),
@@ -1326,6 +1326,23 @@ Checked by: the perf gate (`benchmarks/hotpath.py gate`: instructions per
 operation within 3% of the merge base and of the last release). Tier 1's
 own cost is measured, not gated (`benches/introspection_overhead.rs` and the
 gate's driver built with `--features introspection`; numbers in the design).
+
+**I8. Watchdog detection.** With the `introspection` feature, a
+`Watchdog` (started, or `manual` with `check_now`) reports a poll of a
+shared-async-worker actor seen running for `long_poll` (D1), an activity of
+any actor seen open for `long_turn` (D2), a probe task not run on an async
+runtime after `starvation` (D3; once per runtime, however many groups or
+names share it), and a mailbox at `enable` queued messages until it is back
+to `disable` (D4). With its threads scheduled, a started
+watchdog reports within the threshold plus two samples; nothing is
+reported for a stall observed for less than its threshold; durations are
+the watchdog's own observation, never the coarse stamp. Each stall reports
+at 1x, 2x and 4x (D4: 1x, 2x and 4x `enable` queued) and once when it
+ends. Sampling continues while delivery
+is blocked; reports beyond the channel are dropped and counted. Reports
+change nothing (no kill in this step), and under the simulator `check_now`
+leaves the decision tape unchanged. Checked by `stall_watchdog`,
+`stall_watchdog_delivery`.
 
 [start_contract]: ../../concurrency/tests/start_contract.rs
 [start_scope]: ../../concurrency/tests/start_scope.rs

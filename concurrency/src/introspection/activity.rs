@@ -359,7 +359,13 @@ impl Read {
         }
     }
 
-    fn activity(&self, polled: bool) -> Activity {
+    /// The poll word of an open activity inside a poll: the same value
+    /// across samples means the same poll is still running.
+    pub(crate) fn open_poll(&self) -> Option<u64> {
+        (self.is_open() && self.poll & IN_POLL != 0).then_some(self.poll)
+    }
+
+    pub(crate) fn activity(&self, polled: bool) -> Activity {
         let now = clock::now_ms();
         let age = |stamp: u64| -> Field<Duration> {
             if stamp == 0 {

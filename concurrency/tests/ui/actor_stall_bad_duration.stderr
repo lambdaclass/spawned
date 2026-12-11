@@ -1,0 +1,5 @@
+error: expected a duration such as "250ms", "3s" or "2m", or "off"
+ --> tests/ui/actor_stall_bad_duration.rs:3:27
+  |
+3 | #[actor(stall(long_turn = "3h"))]
+  |                           ^^^^
