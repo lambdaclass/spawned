@@ -37,6 +37,7 @@ pub struct SimTest {
     explore: Option<String>,
     iterations: Option<usize>,
     sometimes: Vec<&'static str>,
+    ignore_env: bool,
 }
 
 /// Expect `condition` to hold in at least one run of a seeded test, not in
@@ -51,8 +52,9 @@ pub struct SimTest {
 /// a label was evaluated and held in none of them. A call that no run reaches
 /// records nothing, so a label used inside a branch or a handler must also be
 /// declared with [`SimTest::sometimes`]. Not enforced, only printed, when the
-/// environment changes which runs are made (`SPAWNED_SIM_SEED`, `_SEEDS`,
-/// `_STRATEGY` or `_ITERATIONS`), and ignored in a tape replay, on Tokio, and
+/// environment (`SPAWNED_SIM_SEED`, `_SEEDS`, `_STRATEGY` or `_ITERATIONS`)
+/// changes the strategy, first seed or number of runs from the test's own,
+/// and ignored in a tape replay, on Tokio, and
 /// on threads outside the simulated world. Calls with the same label count as
 /// one condition: any of them holding is enough.
 pub fn sometimes(condition: bool, label: &'static str) {
@@ -73,6 +75,29 @@ where
 
 fn env_u64(name: &str) -> Option<u64> {
     std::env::var(name).ok().and_then(|v| v.trim().parse().ok())
+}
+
+/// The sweep settings read from the environment (`SPAWNED_SIM_SEED`,
+/// `_SEEDS`, `_STRATEGY`, `_ITERATIONS`), or none of them.
+#[cfg(spawned_sim)]
+#[derive(Default)]
+struct Overrides {
+    seed: Option<u64>,
+    seeds: Option<u64>,
+    strategy: Option<String>,
+    iterations: Option<usize>,
+}
+
+#[cfg(spawned_sim)]
+impl Overrides {
+    fn from_env() -> Self {
+        Self {
+            seed: env_u64("SPAWNED_SIM_SEED"),
+            seeds: env_u64("SPAWNED_SIM_SEEDS"),
+            strategy: std::env::var("SPAWNED_SIM_STRATEGY").ok(),
+            iterations: env_u64("SPAWNED_SIM_ITERATIONS").map(|n| n as usize),
+        }
+    }
 }
 
 impl SimTest {
@@ -112,6 +137,15 @@ impl SimTest {
         self.sometimes.extend(labels);
         self
     }
+    /// Ignore the sweep and replay variables (`SPAWNED_SIM_SEED`, `_SEEDS`,
+    /// `_STRATEGY`, `_ITERATIONS`, `_TAPE`) and run the test's own sweep: for
+    /// tests of the harness that must not change with the caller's
+    /// environment.
+    #[doc(hidden)]
+    pub fn ignore_env_overrides(mut self) -> Self {
+        self.ignore_env = true;
+        self
+    }
     /// On Tokio, use a multi-thread runtime with `workers` workers (the
     /// default is a current-thread runtime, as `#[tokio::test]`). Ignored
     /// under simulation, which always has one thread.
@@ -120,28 +154,34 @@ impl SimTest {
         self
     }
 
-    /// First seed and number of runs for `strategy`. `SPAWNED_SIM_SEED`
-    /// (`seed`) fixes the body's input: a single run for random and PCT, and
-    /// the input of every schedule for DFS (which varies the schedule, not
-    /// the seed).
+    /// Strategy, first seed and number of runs of the sweep under
+    /// `overrides`. `SPAWNED_SIM_SEED` fixes the body's input: a single run
+    /// for random and PCT, and the input of every schedule for DFS (which
+    /// varies the schedule, not the seed).
     #[cfg(spawned_sim)]
-    fn runs(
+    fn sweep(
         &self,
-        strategy: &super::sim::explore::Strategy,
-        seed: Option<u64>,
-        iterations: Option<usize>,
-    ) -> (u64, usize) {
+        overrides: &Overrides,
+    ) -> Result<(super::sim::explore::Strategy, u64, usize), String> {
         use super::sim::explore::Strategy;
-        match (strategy, seed) {
+        let spec = overrides
+            .strategy
+            .clone()
+            .or(self.explore.clone())
+            .unwrap_or_else(|| "random".into());
+        let strategy = Strategy::parse(&spec)?;
+        let iterations = overrides.iterations.or(self.iterations);
+        let (first, runs) = match (&strategy, overrides.seed) {
             (Strategy::Dfs { .. }, seed) => (seed.unwrap_or(0), iterations.unwrap_or(100)),
             (_, Some(seed)) => (seed, 1),
             (Strategy::Random, None) => match (&self.seeds, iterations) {
                 (Some(seeds), _) => (seeds.start, seeds.end.saturating_sub(seeds.start) as usize),
                 (None, Some(n)) => (0, n),
-                (None, None) => (0, env_u64("SPAWNED_SIM_SEEDS").unwrap_or(8) as usize),
+                (None, None) => (0, overrides.seeds.unwrap_or(8) as usize),
             },
             (Strategy::Pct { .. }, None) => (0, iterations.unwrap_or(100)),
-        }
+        };
+        Ok((strategy, first, runs))
     }
 
     /// The libtest name (`path::to::test`) and a `cargo test` selector.
@@ -217,7 +257,8 @@ impl SimTest {
             )
         };
 
-        if let Ok(path) = std::env::var("SPAWNED_SIM_TAPE") {
+        let tape = std::env::var("SPAWNED_SIM_TAPE").ok();
+        if let Some(path) = tape.filter(|_| !self.ignore_env) {
             let tape = Tape::load(path.as_ref())
                 .unwrap_or_else(|e| panic!("spawned_sim: cannot load tape {path}: {e}"));
             let outcome = run_once(tape.seed, Some(&tape), &body);
@@ -232,16 +273,15 @@ impl SimTest {
             return;
         }
 
-        let spec = std::env::var("SPAWNED_SIM_STRATEGY")
-            .ok()
-            .or(self.explore.clone())
-            .unwrap_or_else(|| "random".into());
-        let strategy = Strategy::parse(&spec)
+        let overrides = if self.ignore_env {
+            Overrides::default()
+        } else {
+            Overrides::from_env()
+        };
+        let sweep = self.sweep(&overrides);
+        let (strategy, first, runs) = sweep
+            .clone()
             .unwrap_or_else(|e| panic!("spawned_sim: `{name}`: bad strategy: {e}"));
-        let iterations = env_u64("SPAWNED_SIM_ITERATIONS")
-            .map(|n| n as usize)
-            .or(self.iterations);
-        let (first, runs) = self.runs(&strategy, env_u64("SPAWNED_SIM_SEED"), iterations);
         let report = explore(&strategy, first, runs, &body);
         if report.divergences > 0 {
             panic!(
@@ -264,16 +304,9 @@ impl SimTest {
                     "spawned_sim: `{name}`: no run out of {} ({strategy}) reached {never:?}",
                     report.runs
                 );
-                // A sweep changed from the environment may be too small.
-                let changed = [
-                    "SPAWNED_SIM_SEED",
-                    "SPAWNED_SIM_SEEDS",
-                    "SPAWNED_SIM_STRATEGY",
-                    "SPAWNED_SIM_ITERATIONS",
-                ]
-                .iter()
-                .any(|key| std::env::var_os(key).is_some());
-                if !changed {
+                // A sweep the environment changed may be too small; one it
+                // left as the test configured it is enforced.
+                if sweep == self.sweep(&Overrides::default()) {
                     panic!("{message}");
                 }
                 eprintln!("{message} (not enforced: the environment changes the runs)");
@@ -402,7 +435,7 @@ fn shrunk(small: &super::sim::Tape, original: &super::sim::Tape) -> bool {
 mod tests {
     use super::super::sim::explore::Strategy;
     use super::super::sim::{Decision, Tape};
-    use super::{shrunk, SimTest};
+    use super::{shrunk, Overrides, SimTest};
 
     /// agy (round 2): the summary names the active cutoff (a DFS depth, not
     /// only the fairness cutoff) and reports truncation even when the budget
@@ -431,12 +464,49 @@ mod tests {
     /// body's input for every schedule instead of always using 0.
     #[test]
     fn dfs_keeps_the_requested_seed() {
-        let dfs = Strategy::parse("dfs:bound=1").unwrap();
-        let test = SimTest::new();
-        assert_eq!(test.runs(&dfs, Some(42), Some(7)), (42, 7));
-        assert_eq!(test.runs(&dfs, None, None), (0, 100));
-        let pct = Strategy::parse("pct").unwrap();
-        assert_eq!(test.runs(&pct, Some(42), None), (42, 1));
+        let dfs = SimTest::new().explore("dfs:bound=1");
+        let runs = |test: &SimTest, overrides| test.sweep(&overrides).map(|(_, f, n)| (f, n));
+        let seed = |seed, iterations| Overrides {
+            seed,
+            iterations,
+            ..Overrides::default()
+        };
+        assert_eq!(runs(&dfs, seed(Some(42), Some(7))), Ok((42, 7)));
+        assert_eq!(runs(&dfs, seed(None, None)), Ok((0, 100)));
+        let pct = SimTest::new().explore("pct");
+        assert_eq!(runs(&pct, seed(Some(42), None)), Ok((42, 1)));
+    }
+
+    /// Codex P2 (#351): `sometimes` is exempt only when the environment
+    /// changes the sweep, not whenever a variable is set.
+    #[test]
+    fn overrides_that_leave_the_sweep_unchanged_are_not_a_change() {
+        let changes = |test: &SimTest, overrides: Overrides| {
+            test.sweep(&overrides) != test.sweep(&Overrides::default())
+        };
+        let seeds = |n| Overrides {
+            seeds: Some(n),
+            ..Overrides::default()
+        };
+        let dfs = SimTest::new().explore("dfs:bound=1");
+        // DFS and PCT ignore SPAWNED_SIM_SEEDS; DFS starts at seed 0.
+        assert!(!changes(&dfs, seeds(2)));
+        assert!(!changes(&SimTest::new().explore("pct"), seeds(2)));
+        let seed0 = || Overrides {
+            seed: Some(0),
+            ..Overrides::default()
+        };
+        assert!(!changes(&dfs, seed0()));
+        let strategy = |s: &str| Overrides {
+            strategy: Some(s.into()),
+            ..Overrides::default()
+        };
+        assert!(!changes(&dfs, strategy("dfs:bound=1")));
+        // The default random sweep is 0..8.
+        assert!(!changes(&SimTest::new(), seeds(8)));
+        assert!(changes(&SimTest::new(), seeds(2)));
+        assert!(changes(&SimTest::new(), seed0()));
+        assert!(changes(&dfs, strategy("random")));
     }
 
     /// agy L1: a shorter tape with as many non-canonical picks is still a

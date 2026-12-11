@@ -19,6 +19,10 @@
   while cleaning up the overrun run is not confirmed away, and the
   shrinker's `SPAWNED_SIM_SHRINK` budget counts the replays.
   `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` restores failing on the first overrun.
+  evaluates. Not enforced when the `SPAWNED_SIM_*` sweep variables change the
+  strategy, first seed or number of runs. No effect outside `--cfg spawned_sim`. `exit_signals_sim` and
+  `deferred_sim` now require every ordering they distinguish
+  ([docs](docs/TESTING.md#reaching-the-race-sometimes)).
 
 ## 0.9.1 — 2026-12-08
 
