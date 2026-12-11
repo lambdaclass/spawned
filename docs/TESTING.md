@@ -584,9 +584,14 @@ goes over the budget too, the run fails as above, with `(confirmed: the
 replay of the same run went over the budget too)` added, or, when the replay
 overran on a different turn, with both failures. If the replay stays within
 the budget, the replay's outcome is the run's and stderr gets a warning with
-the seed and the first failure; the first run's tape is written to
-`SPAWNED_SIM_TAPE_DIR` with a replay line when that is set, otherwise the
-warning gives only its length and the seed to rerun. A handler that really
+the seed and the first failure. With `SPAWNED_SIM_TAPE_DIR` set, both tapes
+are written there: the first run's, cut short by the overrun, for
+inspection (a strict replay of it diverges where the pause does not recur),
+and the replay's, which the warning's replay line points at; otherwise the
+warning gives only the first run's length and the seed to rerun. Only a run
+whose sole failure is the overrun is confirmed: a panic while cleaning up
+the stopped run (a destructor or waker the teardown drops) fails it
+outright. A handler that really
 blocks overruns every time, so it is still caught; a machine that stays
 overloaded for both runs can still fail one.
 `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` fails on the first overrun
@@ -594,7 +599,9 @@ overloaded for both runs can still fail one.
 thread). The replay executes the test body a second time, so side effects
 outside the simulated world (files, ports, statics) happen twice. The
 shrinker's candidate runs are confirmed the same way, so shrinking a
-genuinely blocking handler takes about twice as long. The poll watchdog is
+genuinely blocking handler takes about twice as long; the replays count
+against `SPAWNED_SIM_SHRINK`'s budget, and a candidate with no run left for
+one is not confirmed. The poll watchdog is
 not confirmed this way: a poll that never returns cannot be replayed.
 
 The actor dispatch loop marks each turn (a `#[cfg(spawned_sim)]` guard in

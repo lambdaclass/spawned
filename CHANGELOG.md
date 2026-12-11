@@ -13,10 +13,12 @@
   went over the wall-clock turn budget (`SPAWNED_SIM_TURN_BUDGET`) is
   replayed with the same seed, tape script and exploration plan. It fails if
   the replay overruns too, saying so; otherwise it passes with a warning on
-  stderr (seed, first failure, and the tape's file under
-  `SPAWNED_SIM_TAPE_DIR` when set), so a one-off pause of a loaded machine
-  no longer fails a good run. `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` restores
-  failing on the first overrun.
+  stderr (seed, first failure, and under `SPAWNED_SIM_TAPE_DIR`, when set,
+  the first run's tape for inspection and the replay's tape to replay), so
+  a one-off pause of a loaded machine no longer fails a good run. A panic
+  while cleaning up the overrun run is not confirmed away, and the
+  shrinker's `SPAWNED_SIM_SHRINK` budget counts the replays.
+  `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` restores failing on the first overrun.
 
 ## 0.9.1 — 2026-12-08
 
