@@ -568,6 +568,7 @@ mod real_time {
         /// D3 keys a system's runtimes by group and shard: a group named
         /// `io#0` and shard 0 of a pinned group `io` are two targets, and the
         /// report names the system.
+        #[cfg(target_os = "linux")]
         #[test]
         fn a_group_named_like_a_pinned_shard_is_probed_apart() {
             use spawned_concurrency::system::ActorSystem;

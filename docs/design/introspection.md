@@ -606,7 +606,9 @@ emits `tracing` events, updates metrics and writes dumps (at most one file per
 second, 16 kept). If delivery blocks (a stuck subscriber or disk), sampling
 continues and excess reports are dropped and counted (`reports_dropped`).
 At most one starvation probe is outstanding per target; a late probe is
-reported once and not re-spawned until it runs. A target is one runtime, by
+reported once and not re-spawned until it runs; a target that stops being
+probed while its probe is queued is kept until the probe leaves the queue, and
+probed again it reuses that probe. A target is one runtime, by
 Tokio runtime identity: groups sharing a runtime (`async_group_on`) and
 `probe_runtime` names of it are one target with one report series, whose
 `group` joins their names (`group`, or `group#shard` for a pinned group's

@@ -935,9 +935,21 @@ mod probes {
         /// Its names this pass, sorted.
         names: Vec<Registration>,
         outstanding: Option<(Arc<AtomicBool>, Watch<()>)>,
+        /// A probe of an ended series (the runtime stopped being probed)
+        /// that is still queued: the target is kept until it leaves the
+        /// queue, and a new series adopts it instead of spawning another.
+        retired: Option<Arc<AtomicBool>>,
         /// Who the current series is about, fixed at its first report
         /// (`group`, `system`), for its repeats and its `Ended`.
         who: Option<(String, Option<SystemId>)>,
+    }
+
+    /// Whether a probe's task still exists (queued or running): the task
+    /// holds the only other clone of its flag, dropped when it completes or
+    /// its runtime drops it at shutdown.
+    #[cfg(all(feature = "async", not(spawned_sim)))]
+    fn queued(ran: &Arc<AtomicBool>) -> bool {
+        Arc::strong_count(ran) > 1
     }
 
     #[cfg(all(feature = "async", not(spawned_sim)))]
@@ -963,8 +975,11 @@ mod probes {
         /// The current series ends (the probe ran, or the runtime is no
         /// longer probed).
         fn end(&mut self, now: Instant, reports: &mut Vec<StallReport>) {
-            if let Some((_, mut watch)) = self.outstanding.take() {
+            if let Some((ran, mut watch)) = self.outstanding.take() {
                 watch.last = now;
+                if queued(&ran) {
+                    self.retired = Some(ran);
+                }
                 if let Some((group, system)) = self.who.take() {
                     reports.push(starved(
                         &group,
@@ -1052,6 +1067,7 @@ mod probes {
                         runtime,
                         names: Vec::new(),
                         outstanding: None,
+                        retired: None,
                         who: None,
                     })
                     .names
@@ -1067,14 +1083,18 @@ mod probes {
                 }
             }
             order.sort_by(|a, b| a.0.cmp(&b.0));
-            // A runtime no longer named ends its series.
-            let mut gone: Vec<Target> = gone
-                .into_iter()
-                .filter_map(|id| self.targets.remove(&id))
-                .collect();
-            gone.sort_by(|a, b| a.who.cmp(&b.who));
-            for mut target in gone {
-                target.end(now, reports);
+            // A runtime no longer named ends its series; it is kept while
+            // its probe is queued, so naming it again does not queue a
+            // second one.
+            let mut gone: Vec<RuntimeId> = gone;
+            gone.sort_by(|a, b| self.targets[a].who.cmp(&self.targets[b].who));
+            for id in gone {
+                if let Some(target) = self.targets.get_mut(&id) {
+                    target.end(now, reports);
+                    if !target.retired.as_ref().is_some_and(queued) {
+                        self.targets.remove(&id);
+                    }
+                }
             }
             for (_, id) in order {
                 let Some(target) = self.targets.get_mut(&id) else {
@@ -1101,6 +1121,10 @@ mod probes {
                     None => {}
                 }
                 if target.outstanding.is_none() {
+                    if let Some(ran) = target.retired.take().filter(queued) {
+                        target.outstanding = Some((ran, Watch::new((), now)));
+                        continue;
+                    }
                     let ran = Arc::new(AtomicBool::new(false));
                     let flag = Arc::clone(&ran);
                     // A runtime shut down meanwhile never runs its probe; it
@@ -1138,6 +1162,51 @@ mod probes {
             group: Some(group.to_string()),
             mailbox_len: None,
             multiple,
+        }
+    }
+
+    /// A stalled runtime that stops being probed and is probed again before
+    /// it recovers keeps one probe queued, across repeated cycles.
+    #[cfg(all(test, feature = "async", not(spawned_sim)))]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn renaming_a_stalled_runtime_keeps_one_probe_queued() {
+            // Never driven: a probe spawned on it stays queued.
+            let rt = spawned_rt::tasks::control_runtime().unwrap();
+            let handle = rt.handle().clone();
+            let id = handle.id();
+            let tasks = || handle.metrics().num_alive_tasks();
+            let limit = Duration::from_millis(10);
+            let start = Instant::now();
+            let mut probes = Probes::default();
+            let mut reports = Vec::new();
+            for cycle in 0..5u64 {
+                let now = start + Duration::from_millis(100 * cycle);
+                probes.add_extra("stalled".into(), handle.clone());
+                probes.pass(limit, now, &mut reports);
+                probes.pass(limit, now + limit, &mut reports);
+                assert_eq!(tasks(), 1, "cycle {cycle}");
+                assert!(probes.remove_extra("stalled"));
+                probes.pass(limit, now + 2 * limit, &mut reports);
+                let target = &probes.targets[&id];
+                assert!(target.names.is_empty() && target.outstanding.is_none());
+                assert_eq!(tasks(), 1, "cycle {cycle}");
+            }
+            let ours = |action| {
+                reports
+                    .iter()
+                    .filter(|r| r.group.as_deref() == Some("stalled") && r.action == action)
+                    .count()
+            };
+            assert_eq!(ours(ReportAction::Reported), 5);
+            assert_eq!(ours(ReportAction::Ended), 5);
+            // Once the probe leaves the queue the retired target is dropped.
+            rt.block_on(spawned_rt::tasks::yield_now());
+            assert_eq!(tasks(), 0);
+            probes.pass(limit, start + Duration::from_secs(1), &mut reports);
+            assert!(!probes.targets.contains_key(&id));
         }
     }
 }
