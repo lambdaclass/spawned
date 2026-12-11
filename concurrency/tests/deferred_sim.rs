@@ -11,6 +11,7 @@
 
 use spawned_concurrency::{
     message::Message,
+    sometimes,
     tasks::{
         Actor, ActorRef, ActorStart, Context, Deadline, Delivery, Handler, JobCtx, JobHandle,
         JobOptions, JobOutcome, PendingReply, ReplyTo,
@@ -22,6 +23,7 @@ use spawned_rt::tasks::{
     sleep, spawn,
 };
 use std::{
+    collections::BTreeMap,
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -208,6 +210,14 @@ async fn reply_vs_expiry_vs_death_vs_drop(seed: u64) {
     let deliveries = entries(&log);
     assert!(deliveries.len() <= 1, "{deliveries:?}");
     let delivered = deliveries.first().map(String::as_str) == Some("Delivered");
+    let answer = |text: &str| deliveries.first().is_some_and(|d| d == text);
+    sometimes(delivered, "reply first");
+    sometimes(answer("Expired"), "deadline before the reply");
+    sometimes(answer("CallerGone"), "caller dropped before the reply");
+    sometimes(
+        matches!(result, Some(Err(ActorError::ActorStopped(_)))),
+        "owner's death before the reply",
+    );
     match result {
         Some(Ok(7)) => assert!(delivered, "Ok without a delivery: {deliveries:?}"),
         Some(Ok(other)) => panic!("unexpected value {other}"),
@@ -253,6 +263,9 @@ async fn keyed_replacement(seed: u64) {
     let log = entries(&log);
     assert!(log.contains(&"done:b".to_string()), "{log:?}");
     let replaced = log.iter().position(|e| e == "start:b").unwrap();
+    let completed = log.contains(&"done:a".to_string());
+    sometimes(completed, "completed before its replacement");
+    sometimes(!completed, "replaced before its completion");
     assert!(
         !log[replaced..].contains(&"done:a".to_string()),
         "a replaced job's result after its replacement: {log:?}"
@@ -275,6 +288,11 @@ async fn emit_vs_terminal_and_cancel(seed: u64) {
     actor.context().stop();
     actor.join().await;
     let log = entries(&log);
+    let ticked = log.iter().any(|e| e.starts_with("tick:"));
+    let done = log.iter().any(|e| e.starts_with("done:"));
+    sometimes(done, "terminal message before the cancel");
+    sometimes(ticked && !done, "cancel between an emit and the terminal");
+    sometimes(!ticked && !done, "cancel before every emit");
     if let Some(done) = log.iter().position(|e| e.starts_with("done:")) {
         assert!(
             !log[done + 1..].iter().any(|e| e.starts_with("tick:")),
@@ -306,6 +324,7 @@ where
     F: Fn(u64) -> Fut + std::marker::Sync,
     Fut: Future<Output = ()>,
 {
+    let mut reached = BTreeMap::new();
     for (strategy, budget) in STRATEGIES {
         let report = explore(&Strategy::parse(strategy).unwrap(), 0, budget, &body);
         assert!(
@@ -317,7 +336,16 @@ where
             "{name} {strategy}: {} runs, {} schedules",
             report.runs, report.schedules
         );
+        for (label, held) in report.sometimes {
+            *reached.entry(label).or_insert(0) += held;
+        }
     }
+    println!("{name} reached: {reached:?}");
+    assert!(!reached.is_empty(), "{name}: no `sometimes` recorded");
+    assert!(
+        reached.values().all(|held| *held > 0),
+        "{name}: an ordering was never reached: {reached:?}"
+    );
 }
 
 #[test]

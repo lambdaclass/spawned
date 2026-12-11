@@ -50,7 +50,9 @@ impl Log {
 
 /// Two senders race into one mailbox. How their messages interleave depends
 /// on the schedule (and so on the seed), but each sender's own messages
-/// arrive in the order it sent them: this must hold for every seed.
+/// arrive in the order it sent them: this must hold for every seed. That
+/// says little if the senders never overlap, so `sometimes` fails the sweep
+/// unless at least one seed interleaves them.
 #[spawned_concurrency::sim_test]
 async fn per_sender_order_holds_under_every_schedule() {
     let log = Log::default().spawn();
@@ -79,6 +81,8 @@ async fn per_sender_order_holds_under_every_schedule() {
             .collect();
         assert_eq!(order, (0..5).collect::<Vec<_>>());
     }
+    let switches = entries.windows(2).filter(|w| w[0].0 != w[1].0).count();
+    spawned_concurrency::sometimes(switches > 1, "the senders interleave");
 }
 
 /// Virtual time: an actor whose timer is an hour away. On Tokio this test

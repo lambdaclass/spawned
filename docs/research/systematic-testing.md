@@ -19,7 +19,7 @@ tests miss:
    implementation language (TLA+, P, Stateright).
 3. **Deterministic simulation** runs a whole system, its network, disk and clock
    in one deterministic process or VM, injecting faults from a seed
-   (FoundationDB, TigerBeetle VOPR, turmoil, madsim, Antithesis).
+   (FoundationDB, TigerBeetle VOPR, turmoil, madsim, Moonpool, Antithesis).
 4. **History and log checking** observes a real run and checks the recorded
    history against a specification (Jepsen with Knossos/Elle, Porcupine,
    PObserve, and Spawned's own TLA+ trace validation).
@@ -105,6 +105,18 @@ dependency.
 - **madsim.** A tokio-like runtime with deterministic simulation; projects swap
   in patched crates (`madsim-tokio`) under a cfg flag; used by RisingWave
   ([GitHub](https://github.com/madsim-rs/madsim)).
+- **Moonpool.** A FoundationDB-inspired Rust framework: code is generic over
+  provider traits (time, tasks, network, randomness, storage, system), and
+  "code that bypasses them is not simulated" ([0.9 post](https://pierrezemb.fr/posts/moonpool-0-9/)).
+  Three search ideas go beyond seed sweeps. `assert_sometimes!` must hold at
+  least once across all seeds. The explorer treats its first success as a save
+  point: it replays the seed to there, then reseeds, giving the same past and a
+  different future. Swarm testing gives each seed a random subset of faults,
+  because "when every fault is enabled at the same time, one fault hides the
+  bugs of another". In its [dungeon demo](https://pierrez.github.io/moonpool/search/dungeon/),
+  2,000 runs reach floor 1 with seeds alone and floor 5 with the explorer; that
+  is a toy built to show the effect, and the post gives no bug counts. The API
+  is not stable yet.
 - **Antithesis.** A deterministic hypervisor runs unmodified containers in one
   VM, injects faults (partitions, restarts, pauses) and can rewind to reproduce
   a bug ([deterministic simulation testing](https://antithesis.com/resources/deterministic_simulation_testing/)).
@@ -180,7 +192,7 @@ column is our inference for Spawned.
 | Dropbox Nucleus (Rust) | All randomized tests deterministic from a logged seed; *CanopyCheck* tests the planner without I/O; *Trinity* runs the engine's Rust future under a custom executor with mocked filesystem, network and timers; "tens of millions of randomized test runs" nightly ([Dropbox, 2020](https://dropbox.tech/infrastructure/-testing-our-new-sync-engine)) | A Rust engine can own its executor in tests and make every run reproducible | The closest precedent for rank 20 `explore` and rank 22a |
 | CockroachDB | Jepsen nightly: "each test+nemesis combination for 6 minutes" on a 5-node cluster ([2019](https://www.cockroachlabs.com/blog/jepsen-tests-lessons/)); Pebble metamorphic testing runs one random operation sequence under several configurations and compares outputs, nightly ([2023](https://www.cockroachlabs.com/blog/metamorphic-testing-the-database/)); Antithesis reproduced a rare "transaction unexpectedly committed" crash ([2024](https://www.cockroachlabs.com/blog/demonic-nondeterminism/)) | Different techniques find different bugs; a rare production bug needed deterministic replay | Metamorphic check: the same actor program on async, blocking and thread backends must produce the same outcomes (partly done by `delivery_simulation` across four backends) |
 | etcd | Robustness tests record client operation histories and check them with Porcupine; failpoints via gofail; each known bug keeps a reproduction target such as `make test-robustness-issue14370` ([README](https://github.com/etcd-io/etcd/blob/main/tests/robustness/README.md)). Antithesis runs rediscovered all known bugs tested and found a watch bug in all stable releases ([etcd blog, 2025](https://etcd.io/blog/2025/autonomus_testing_with_antithesis/)) | Keep every found bug as a permanent named reproduction | Reintroduced PR #182/#185 races as permanent `explore` cases (rank 22 go/no-go) |
-| RisingWave (madsim), S2 (turmoil + mad-turmoil) | Rust DST: madsim simulates network, disk and stubs for etcd, S3 and Kafka ([RisingWave](https://risingwave.com/blog/deterministic-simulation-a-new-era-of-distributed-system-testing/)); S2 runs on Tokio with turmoil, overrides clock and entropy, and a CI test reruns a seed and compares TRACE logs byte for byte; 17 notable issues found ([S2](https://s2.dev/blog/dst)) | DST is practical on Tokio without rewriting the system | Rank 22a builds on turmoil; S2's same-seed log comparison is a cheap determinism check for `explore` |
+| RisingWave (madsim), S2 (turmoil + mad-turmoil) | Rust DST: madsim simulates network, disk and stubs for etcd, S3 and Kafka ([RisingWave](https://risingwave.com/blog/deterministic-simulation-a-new-era-of-distributed-system-testing/)); S2 runs on Tokio with turmoil, overrides clock and entropy, and a CI test reruns a seed and compares TRACE logs byte for byte; 17 notable issues found ([S2](https://s2.dev/blog/dst)) | DST is practical on Tokio without rewriting the system | Rank 22a's network simulation; S2's same-seed comparison runs in CI as `sim-rerun` (D5, #340) |
 | Polar Signals (Rust) | Components written as single-threaded state machines (`receive`, `tick`) driven by a message bus that owns scheduling, time, randomness and fault injection ([2025](https://blog.polarsignals.com/blog/posts/2025/07/08/dst-rust)) | Found a data-loss and a duplication bug; retrofitting DST is costly, logic drifts into untested production drivers | Spawned actors are already message-driven state machines; the mailbox is the bus, so users get this without a rewrite |
 | WarpStream (Go) | Antithesis over the entire SaaS: agents, control plane, Kafka clients, Postgres, an S3 stand-in; checks lost, reordered and duplicated records ([2024](https://www.warpstream.com/blog/deterministic-simulation-testing-for-our-entire-saas)) | Found a data race and a rare data-loss bug that existing tests missed | Antithesis as a host for whole-client runs ([Ethereum testing](ethereum-testing.md#antithesis)) |
 | TigerBeetle | Protocol-aware DST: the simulator sees every replica's state and asserts, for each committed request, that checksums match across replicas; such global checks are "expensive" in production so they live in the simulator ([2026](https://tigerbeetle.com/blog/2026-08-20-protocol-aware-dst)) | Simulation can check invariants production cannot afford | `explore` checks cross-actor invariants (for example, one live generation per registry key) that rank 5c monitors, which are per entity, do not |
@@ -195,11 +207,19 @@ column is our inference for Spawned.
   same actors running both under a checker and for real; Spawned gets that
   without a separate runtime because the hooks sit in its own mailboxes.
 - **Rank 22a (environment simulation)** extends phase 6: once delivery is
-  controlled, add turmoil/madsim-style simulated network, disk and clock so a
+  controlled, add a seeded simulated network, disk and clock so a
   test can partition peers, fail a write or jump time from the same seed.
-  Prefer adapting to turmoil (tokio-rs, `tokio::net`-shaped) over owning a
-  network simulator. Handlers that use Tokio I/O directly remain outside
+  The simulated network is Spawned's own, behind `spawned::net` (decided
+  2026-11-11, [runtime direction](../../ROADMAP.md#runtime-direction)); turmoil
+  and Moonpool's [fault list](https://pierrez.github.io/moonpool/faults/) are
+  references for which faults to model. Handlers that use Tokio I/O directly remain outside
   control unless their I/O goes through the simulated layer.
+- **Search guidance from Moonpool** (planned, in the roadmap's testing layers):
+  a `sometimes` assertion over a `sim_test` sweep, swarm selection of
+  failpoints and fuzz operations, then an experiment that branches from
+  `sometimes` points using decision-tape prefixes. Moonpool itself is not
+  adopted: Spawned has its own simulator, and the provider traits would mean
+  rewriting client code that the libc interposition already covers.
 - **Porcupine-style checker for `request_histories`** (implemented in
   `spawned_test::linearizability`): replaces the bounded search (16
   operations, 100,000 states) with Porcupine's algorithm (Wing-Gong
@@ -297,6 +317,7 @@ lifecycle traces; we did not evaluate them.
 - [FoundationDB simulation and testing](https://apple.github.io/foundationdb/testing.html)
 - [TigerBeetle safety and VOPR](https://docs.tigerbeetle.com/concepts/safety/)
 - [turmoil](https://docs.rs/turmoil/latest/turmoil/), [madsim](https://github.com/madsim-rs/madsim)
+- Moonpool: [0.9 post](https://pierrezemb.fr/posts/moonpool-0-9/), [repository](https://github.com/PierreZ/moonpool), [faults](https://pierrez.github.io/moonpool/faults/)
 - [Antithesis: deterministic simulation testing](https://antithesis.com/resources/deterministic_simulation_testing/)
 - [Elle](https://github.com/jepsen-io/elle), [Elle paper](https://arxiv.org/abs/2003.10554), [Porcupine](https://github.com/anishathalye/porcupine)
 - [Loom](https://github.com/tokio-rs/loom), [Shuttle](https://github.com/awslabs/shuttle)

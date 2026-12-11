@@ -14,6 +14,7 @@
 use spawned_concurrency::{
     message::Message,
     reply::PendingReply,
+    sometimes,
     supervision::{ChildSpec, SupervisorConfig, SupervisorStrategy},
     system::ActorSystem,
     tasks::{Actor, ActorRef, ActorStart, Context, Handler},
@@ -24,7 +25,6 @@ use spawned_rt::tasks::{
     sleep, spawn,
 };
 use std::{
-    collections::BTreeMap,
     future::Future,
     sync::{Arc, Mutex},
     time::Duration,
@@ -42,28 +42,6 @@ fn entries(log: &Log) -> Vec<String> {
 
 fn position(log: &[String], entry: &str) -> Option<usize> {
     log.iter().position(|e| e == entry)
-}
-
-// Outcome counts per body, printed by the driver: every branch the
-// assertions distinguish must be reached. Keyed by test: the simulator runs
-// each body on a fresh thread named like the test thread that explores it.
-static OUTCOMES: std::sync::Mutex<BTreeMap<String, BTreeMap<String, usize>>> =
-    std::sync::Mutex::new(BTreeMap::new());
-
-fn test_name() -> String {
-    std::thread::current().name().unwrap_or("").to_owned()
-}
-
-fn outcomes() -> std::sync::MutexGuard<'static, BTreeMap<String, BTreeMap<String, usize>>> {
-    OUTCOMES.lock().unwrap_or_else(|p| p.into_inner())
-}
-
-fn outcome(name: impl Into<String>) {
-    *outcomes()
-        .entry(test_name())
-        .or_default()
-        .entry(name.into())
-        .or_default() += 1;
 }
 
 fn ms(n: u64) -> Duration {
@@ -238,11 +216,10 @@ async fn kill_vs_stopped(seed: u64) {
         begin.is_none_or(|b| b < kill),
         "stopped() began after the kill: {log:?}"
     );
-    outcome(match (&reason, begin) {
-        (ExitReason::Killed, None) => "kill: before stopped()",
-        (ExitReason::Killed, Some(_)) => "kill: during stopped()",
-        _ => "kill: after D",
-    });
+    let killed = reason == ExitReason::Killed;
+    sometimes(killed && begin.is_none(), "kill before stopped()");
+    sometimes(killed && begin.is_some(), "kill during stopped()");
+    sometimes(!killed, "kill after D");
     match reason {
         ExitReason::Killed => {}
         ExitReason::Shutdown(_) => {
@@ -293,14 +270,10 @@ async fn late_signal_vs_death(seed: u64) {
     // start without stopped() (an exit signal kills an initialising
     // process); otherwise the stop's exit runs stopped().
     let end = position(&log, "stopped:end");
-    outcome(format!(
-        "late signal: {reason:?}{}",
-        if end.is_none() {
-            " (during started)"
-        } else {
-            ""
-        }
-    ));
+    let signalled = reason == ExitReason::Shutdown(None);
+    sometimes(signalled && end.is_none(), "signal during started()");
+    sometimes(signalled && end.is_some(), "signal before D");
+    sometimes(!signalled, "signal after D");
     match (reason.clone(), end) {
         (ExitReason::Shutdown(None), _) => {}
         (ExitReason::Normal, Some(end)) => {
@@ -349,7 +322,13 @@ async fn stopping_vs_trigger(seed: u64) {
     let log = entries(&log);
     let waits = notices(&log, "wait:");
     assert!(waits.is_empty() || waits == ["wait:woke:true"], "{log:?}");
-    outcome(format!("stopping {expected:?}: handled={}", waits.len()));
+    let handled = !waits.is_empty();
+    sometimes(trigger == 0 && handled, "stop during the turn");
+    sometimes(trigger == 0 && !handled, "stop before the turn");
+    sometimes(trigger == 1 && handled, "kill during the turn");
+    sometimes(trigger == 1 && !handled, "kill before the turn");
+    sometimes(trigger == 2 && handled, "signal during the turn");
+    sometimes(trigger == 2 && !handled, "signal before the turn");
 }
 
 /// E4/E5: `link` + `monitor` (even seeds) or `try_link` (odd seeds) racing
@@ -390,10 +369,11 @@ async fn link_vs_death(seed: u64) {
     };
     let observed = entries(&observed);
     let exits = notices(&observed, "exit:");
-    outcome(format!(
-        "link: try={use_try} {:?}",
-        exits.first().map(String::as_str)
-    ));
+    let real = exits.first().is_some_and(|e| e == "exit:Shutdown(None)");
+    sometimes(!use_try && real, "link before D");
+    sometimes(!use_try && !real, "link after D");
+    sometimes(use_try && real, "try_link before D");
+    sometimes(use_try && !real, "try_link after D");
     if use_try {
         let linked = result.lock().unwrap().unwrap();
         let expected = if linked {
@@ -464,7 +444,9 @@ async fn unlink_demonitor_fence(seed: u64) {
     );
     let (exits, downs) = (notices(&observed, "exit:"), notices(&observed, "down:"));
     assert!(exits.len() <= 1 && downs.len() <= 1, "{observed:?}");
-    outcome(format!("fence: exit={} down={}", exits.len(), downs.len()));
+    sometimes(exits.is_empty() && downs.is_empty(), "fenced before both");
+    sometimes(exits.len() == 1 && downs.is_empty(), "fenced between them");
+    sometimes(exits.len() == 1 && downs.len() == 1, "fenced after both");
     stop(&observer).await;
 }
 
@@ -474,6 +456,7 @@ async fn unlink_demonitor_fence(seed: u64) {
 /// true, `exit_received` never sees the parent exit, `stopped()` runs and
 /// sees it pending, and the child ends `Shutdown`.
 async fn supervisor_shutdown_vs_queue(seed: u64) {
+    const PROBES: u32 = 4;
     let log = Log::default();
     let system = ActorSystem::new().unwrap();
     let group = system.async_group("sim-e3", 1).unwrap();
@@ -493,7 +476,7 @@ async fn supervisor_shutdown_vs_queue(seed: u64) {
     let handle = actor.child_handle();
     let gap = seed % 2;
     let sending = spawn(async move {
-        for i in 0..4 {
+        for i in 0..PROBES {
             let _ = actor.send(Probe(i));
             sleep(ms(gap)).await;
         }
@@ -529,11 +512,16 @@ async fn supervisor_shutdown_vs_queue(seed: u64) {
         probes.windows(2).all(|w| w[0].1 <= w[1].1),
         "exit_pending went back to false: {log:?}"
     );
-    outcome(format!(
-        "e3: handled={} pending={}",
-        probes.len(),
-        probes.iter().filter(|p| p.1).count()
-    ));
+    let pending = probes.iter().filter(|p| p.1).count();
+    sometimes(probes.is_empty(), "parent exit before every message");
+    sometimes(
+        pending > 0 && pending < probes.len(),
+        "parent exit between two handled messages",
+    );
+    sometimes(
+        probes.len() == PROBES as usize && pending == 0,
+        "parent exit after every message",
+    );
     assert!(system.shutdown(Duration::from_secs(10)).await.complete);
 }
 
@@ -586,11 +574,8 @@ async fn deferred_exit_vs_commit(seed: u64) {
     let restart = position(&log, "first:start:2").unwrap();
     let ready = position(&log, "second:ready").unwrap();
     let kill = position(&log, "kill").unwrap();
-    outcome(if kill < ready {
-        "s1: exit during startup (deferred)"
-    } else {
-        "s1: exit after the commit"
-    });
+    sometimes(kill < ready, "exit during startup (deferred)");
+    sometimes(kill > ready, "exit after the sibling was ready");
     assert!(
         ready < restart,
         "restarted before the tree committed: {log:?}"
@@ -611,12 +596,12 @@ const PCT: (&str, usize) = ("pct:d=3", 1000);
 const DFS: (&str, usize) = ("dfs:bound=3,depth=300", 300);
 const DFS_SEEDS: u64 = 12;
 
+/// Every `sometimes` label of `body` must hold in some run of either strategy.
 fn check<F, Fut>(name: &str, body: F)
 where
     F: Fn(u64) -> Fut + Sync,
     Fut: Future<Output = ()>,
 {
-    outcomes().remove(&test_name());
     let report = explore(&Strategy::parse(PCT.0).unwrap(), 0, PCT.1, &body);
     assert!(
         report.found.is_none(),
@@ -629,6 +614,7 @@ where
         PCT.0, report.runs, report.schedules
     );
     let (mut runs, mut exhausted) = (0, 0);
+    let mut reached = report.sometimes;
     for seed in 0..DFS_SEEDS {
         let report = explore(&Strategy::parse(DFS.0).unwrap(), seed, DFS.1, &body);
         assert!(
@@ -638,15 +624,21 @@ where
             report.found
         );
         runs += report.runs;
+        for (label, held) in &report.sometimes {
+            *reached.entry(label).or_default() += held;
+        }
         exhausted += usize::from(report.complete());
     }
     println!(
         "{name} {}: {runs} runs over {DFS_SEEDS} seeds, {exhausted} searches exhausted",
         DFS.0
     );
-    let outcomes = outcomes().remove(&test_name()).unwrap_or_default();
-    assert!(!outcomes.is_empty(), "{name}: no outcome recorded");
-    println!("{name} outcomes: {outcomes:?}");
+    println!("{name} reached: {reached:?}");
+    assert!(!reached.is_empty(), "{name}: no `sometimes` recorded");
+    assert!(
+        reached.values().all(|held| *held > 0),
+        "{name}: an ordering was never reached: {reached:?}"
+    );
 }
 
 #[test]

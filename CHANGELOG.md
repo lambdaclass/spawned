@@ -32,6 +32,14 @@
   `Blocking operation detected` warning on `Backend::Async` actors); the
   watchdog's D1 replaces it (with the `introspection` feature and a started
   watchdog; debug builds no longer warn on their own).
+- Simulator: `spawned_concurrency::sometimes(condition, "label")` states that a
+  condition must hold in at least one run of a `#[sim_test]` sweep, so a race
+  test that never reaches its race fails instead of passing.
+  `#[sim_test(sometimes = ["label"])]` also requires labels that no run
+  evaluates. Not enforced when the `SPAWNED_SIM_*` sweep variables change the
+  strategy, first seed or number of runs. No effect outside `--cfg spawned_sim`. `exit_signals_sim` and
+  `deferred_sim` now require every ordering they distinguish
+  ([docs](docs/TESTING.md#reaching-the-race-sometimes)).
 
 ## 0.9.1 — 2026-12-08
 

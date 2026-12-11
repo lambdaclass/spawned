@@ -23,6 +23,7 @@ use spawned_rt::tasks::sim::{
     self,
     explore::{explore, sweep, Report, Strategy},
 };
+use spawned_rt::tasks::SimTest;
 use std::time::Duration;
 
 // ---------------------------------------------------------------------------
@@ -671,4 +672,77 @@ fn dfs_stops_and_reports_incomplete_on_divergence() {
     assert!(report.divergences >= 1, "{report:?}");
     assert_eq!(report.runs, 2, "DFS kept exploring after a divergence");
     assert!(!report.exhausted && !report.complete(), "{report:?}");
+}
+
+// ---------------------------------------------------------------------------
+// `sometimes`: the sweep must reach the orderings a test is about
+// ---------------------------------------------------------------------------
+
+/// Two tasks log themselves; `overlap` lets them race, otherwise the second
+/// starts after the first ended. Both orders are expected.
+async fn either_order(overlap: bool) {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let task = |id: u8| {
+        let log = log.clone();
+        spawned_rt::tasks::spawn(async move { log.lock().unwrap().push(id) })
+    };
+    let first = task(1);
+    let (first, second) = if overlap {
+        (Some(first), task(2))
+    } else {
+        first.await.unwrap();
+        (None, task(2))
+    };
+    if let Some(first) = first {
+        first.await.unwrap();
+    }
+    second.await.unwrap();
+    let log = log.lock().unwrap().clone();
+    spawned_concurrency::sometimes(log == [1, 2], "first wins");
+    spawned_concurrency::sometimes(log == [2, 1], "second wins");
+}
+
+#[spawned_macros::sim_test(explore = "dfs:bound=1")]
+async fn sometimes_passes_when_every_label_held_in_some_run() {
+    either_order(true).await;
+}
+
+/// The race window is gone: every run passes, the sweep does not. The
+/// negative controls ignore `SPAWNED_SIM_SEED` and the other sweep variables,
+/// which can turn enforcement off.
+#[test]
+#[should_panic(expected = "reached [\"second wins\"]")]
+fn sometimes_fails_when_the_race_window_is_removed() {
+    SimTest::new()
+        .explore("dfs:bound=1")
+        .ignore_env_overrides()
+        .run(|_| either_order(false));
+}
+
+/// A label inside a branch no run takes is only known if it is declared.
+#[test]
+#[should_panic(expected = "reached [\"in the branch\"]")]
+fn sometimes_fails_for_a_declared_label_no_run_evaluates() {
+    SimTest::new()
+        .sometimes(&["in the branch"])
+        .ignore_env_overrides()
+        .run(|seed| async move {
+            if seed == u64::MAX {
+                spawned_concurrency::sometimes(true, "in the branch");
+            }
+        });
+}
+
+/// Counts are runs, not calls, and a label that held once in a run stays held.
+#[test]
+fn sometimes_counts_the_runs_in_which_a_label_held() {
+    let report = explore(&Strategy::Random, 0, 4, &|seed| async move {
+        for step in 0..3 {
+            spawned_concurrency::sometimes(seed < 3 && step == 0, "three runs");
+        }
+        spawned_concurrency::sometimes(false, "never");
+    });
+    assert!(report.found.is_none());
+    assert_eq!(report.sometimes["three runs"], 3);
+    assert_eq!(report.never(&["three runs", "absent"]), ["absent", "never"]);
 }
