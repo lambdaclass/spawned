@@ -9,6 +9,13 @@
   evaluates. No effect outside `--cfg spawned_sim`. `exit_signals_sim` and
   `deferred_sim` now require every ordering they distinguish
   ([docs](docs/TESTING.md#reaching-the-race-sometimes)).
+- Simulator determinism D10: a run that fails only because an actor turn
+  went over the wall-clock turn budget (`SPAWNED_SIM_TURN_BUDGET`) is
+  replayed with the same seed, tape script and exploration plan. It fails if
+  the replay overruns too, saying so; otherwise it passes with a warning on
+  stderr (seed, first failure, tape), so a one-off pause of a loaded machine
+  no longer fails a good run. `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` restores
+  failing on the first overrun.
 
 ## 0.9.1 — 2026-12-08
 

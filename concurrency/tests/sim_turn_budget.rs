@@ -1,6 +1,8 @@
 //! Simulator turn budget (ROADMAP rank 8b): a run fails when one actor turn
 //! runs longer than `SPAWNED_SIM_TURN_BUDGET` inside a single poll, naming
-//! the actor and the message type. Run with:
+//! the actor and the message type, and the same run replayed goes over the
+//! budget again (determinism D10: a one-off pause of a loaded machine does
+//! not fail a run). Run with:
 //!
 //! ```sh
 //! RUSTFLAGS="--cfg spawned_sim --cfg tokio_unstable" cargo test -p spawned-concurrency --test sim_turn_budget
@@ -12,6 +14,7 @@ use spawned_concurrency::{
     tasks::{Actor, ActorStart, Context, Handler},
 };
 use spawned_rt::tasks::{sim, SimTest};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Budget used by the in-process tests; the blocking sections run well past
@@ -94,11 +97,33 @@ impl Handler<Chunked> for Worker {
     }
 }
 
+/// Blocks for `OVER` only the first time any run in this process handles it,
+/// as a machine that stalls once would; a replay of the run is clean.
+struct NapOnce;
+impl Message for NapOnce {
+    type Result = ();
+}
+static NAPPED: AtomicBool = AtomicBool::new(false);
+impl Handler<NapOnce> for Worker {
+    async fn handle(
+        &mut self,
+        _msg: NapOnce,
+        __reply: spawned_concurrency::PendingReply<'_, ()>,
+        _ctx: &Context<Self>,
+    ) {
+        if !NAPPED.swap(true, Ordering::SeqCst) {
+            std::thread::sleep(OVER);
+        }
+        __reply.reply(());
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Work {
     Nap,
     Spin,
     Chunked,
+    NapOnce,
 }
 
 /// One simulated run: start a worker, send it `work` as a request, return the
@@ -113,6 +138,7 @@ fn run(budget: Option<Duration>, work: Work) -> Option<String> {
                 worker.request(Spin).await.unwrap();
             }
             Work::Chunked => worker.request(Chunked).await.unwrap(),
+            Work::NapOnce => worker.request(NapOnce).await.unwrap(),
         }
     };
     sim::run_once(1, None, &body).failure
@@ -129,6 +155,10 @@ fn assert_names(failure: &str, message: &str) {
         "the failure names the message type: {failure}"
     );
     assert!(failure.contains("more than 200 ms"), "{failure}");
+    assert!(
+        failure.contains("confirmed: the replay of the same run went over the budget too"),
+        "a blocking turn overruns on the replay too: {failure}"
+    );
 }
 
 #[test]
@@ -151,6 +181,14 @@ fn handler_that_awaits_passes() {
     assert_eq!(run(Some(BUDGET), Work::Chunked), None);
 }
 
+/// D10: an overrun the replay of the same run does not repeat (here a sleep
+/// on the first execution only) is machine load, not a blocking handler.
+#[test]
+fn overrun_that_the_replay_does_not_repeat_passes() {
+    assert_eq!(run(Some(BUDGET), Work::NapOnce), None);
+    assert!(NAPPED.load(Ordering::SeqCst), "the first run did overrun");
+}
+
 #[test]
 fn disabled_budget_lets_a_blocking_handler_pass() {
     assert_eq!(run(None, Work::Nap), None);
@@ -168,6 +206,65 @@ fn blocking_child() {
         });
 }
 
+/// Run by `confirmation_warns_and_can_be_disabled` in a child process: the
+/// handler overruns on the process's first run only.
+#[test]
+#[ignore = "run in a child process by confirmation_warns_and_can_be_disabled"]
+fn once_child() {
+    SimTest::new()
+        .named(env!("CARGO_PKG_NAME"), module_path!(), "once_child")
+        .seeds(0..1)
+        .run(|_seed| async {
+            Worker.spawn().request(NapOnce).await.unwrap();
+        });
+}
+
+/// D10 end to end, through `SimTest`: a one-off overrun passes with a
+/// warning naming the seed and the first run's failure and tape;
+/// `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` fails it on the first overrun.
+#[test]
+fn confirmation_warns_and_can_be_disabled() {
+    let child = |confirm: Option<&str>| {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["once_child", "--exact", "--ignored", "--nocapture"])
+            .env("SPAWNED_SIM_SHRINK", "0")
+            .env("SPAWNED_SIM_TAPE_DIR", std::env!("CARGO_TARGET_TMPDIR"))
+            .env_remove("SPAWNED_SIM_TURN_BUDGET")
+            .env_remove("SPAWNED_SIM_SEED")
+            .env_remove("SPAWNED_SIM_TAPE")
+            .env_remove("SPAWNED_SIM_STRATEGY");
+        match confirm {
+            Some(confirm) => command.env("SPAWNED_SIM_TURN_BUDGET_CONFIRM", confirm),
+            None => command.env_remove("SPAWNED_SIM_TURN_BUDGET_CONFIRM"),
+        };
+        let output = command.output().expect("cannot run the test binary");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+
+    let (passed, stderr) = child(None);
+    assert!(passed, "a one-off overrun must pass:\n{stderr}");
+    assert!(
+        stderr.contains("stayed within it") && stderr.contains("seed 0"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("handling `sim_turn_budget::NapOnce`"),
+        "the warning names the first failure: {stderr}"
+    );
+    assert!(stderr.contains("# spawned-sim tape v2"), "{stderr}");
+
+    let (passed, stderr) = child(Some("0"));
+    assert!(
+        !passed,
+        "SPAWNED_SIM_TURN_BUDGET_CONFIRM=0 must fail on the first overrun:\n{stderr}"
+    );
+    assert!(!stderr.contains("stayed within it"), "{stderr}");
+}
+
 /// `SPAWNED_SIM_TURN_BUDGET` end to end, through `SimTest`: the default
 /// budget fails a 500 ms blocking turn and the report carries the seed and
 /// tape replay lines; a larger budget or 0 lets it pass.
@@ -180,6 +277,7 @@ fn env_var_tunes_and_disables_the_check() {
             .args(["blocking_child", "--exact", "--ignored", "--nocapture"])
             .env("SPAWNED_SIM_SHRINK", "0")
             .env("SPAWNED_SIM_TAPE_DIR", &tapes)
+            .env_remove("SPAWNED_SIM_TURN_BUDGET_CONFIRM")
             .env_remove("SPAWNED_SIM_SEED")
             .env_remove("SPAWNED_SIM_TAPE")
             .env_remove("SPAWNED_SIM_STRATEGY");

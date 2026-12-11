@@ -576,6 +576,19 @@ spawned_sim: turn over budget: actor `sim_turn_budget::Worker` handling
 SPAWNED_SIM_TURN_BUDGET=ms sets the budget, 0 disables it)
 ```
 
+The budget is wall-clock time, so a loaded machine can push a turn over it
+once (determinism D10). A run that fails only because of an overrun is
+therefore run again with the same seed, tape script and exploration plan,
+which take the same decisions: if the replay goes over the budget too, the
+run fails as above, with `(confirmed: the replay of the same run went over
+the budget too)` added; if the replay stays within it, the replay's outcome
+is the run's and stderr gets a warning with the seed, the first failure and
+the first run's tape. A handler that really blocks overruns every time, so it
+is still caught; a machine that stays overloaded for both runs can still fail
+one. `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` fails on the first overrun. The poll
+watchdog is not confirmed this way: a poll that never returns cannot be
+replayed.
+
 The actor dispatch loop marks each turn (a `#[cfg(spawned_sim)]` guard in
 `tasks/actor/lifecycle.rs`); the executor times only the stretches of a poll that run
 inside a turn and keeps the turn of a task suspended at an `.await`, so a
@@ -696,6 +709,7 @@ Simulator environment variables (all read under the cfg only):
 | `SPAWNED_SIM_MAX_STEPS=n` | livelock guard (default 10 million polls) |
 | `SPAWNED_SIM_POLL_TIMEOUT=s` | wall-clock poll watchdog (default 60, 0 = off) |
 | `SPAWNED_SIM_TURN_BUDGET=ms` | wall-clock budget of one actor turn (default 250, 0 = off) |
+| `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` | fail on the first turn overrun instead of confirming it by a replay (D10) |
 | `SPAWNED_SIM_STRICT=1` | a direct clock or entropy read fails the run (D1) |
 
 **What the simulator does not model.** Determinism and replay hold only within
@@ -723,7 +737,8 @@ these limits:
   ticks. Native tests wholly outside a world still use real time. A poll with
   no await point that never returns trips a wall-clock watchdog (`SPAWNED_SIM_POLL_TIMEOUT`,
   default 60 s) that aborts the process; one that returns after more than
-  `SPAWNED_SIM_TURN_BUDGET` (250 ms) inside an actor turn fails the run.
+  `SPAWNED_SIM_TURN_BUDGET` (250 ms) inside an actor turn fails the run if
+  a replay of the same run overruns too (D10).
 - Create the simulated `Runtime` before starting actors, preferably with
   `Runtime::with_seed`. Setup before `block_on` then uses that runtime's
   ambient world. Starting actors before *any* runtime creates an ambient
@@ -761,8 +776,10 @@ these limits:
   with no live simulation falls back to wall-clock time. The poll watchdog is
   wall-clock based: a debugger pause or an overloaded machine can trip it
   (it only ever aborts, never changes a schedule); `SPAWNED_SIM_POLL_TIMEOUT=0`
-  disables it. The actor turn budget is wall-clock based too and can fail a
-  run on such a machine; `SPAWNED_SIM_TURN_BUDGET=0` disables it. `registry::registered()` returns names sorted, so its order
+  disables it. The actor turn budget is wall-clock based too, but an overrun
+  fails the run only if a replay of the same run overruns again (D10), so a
+  one-off pause does not; a machine overloaded for both runs still can, and
+  `SPAWNED_SIM_TURN_BUDGET=0` disables the check. `registry::registered()` returns names sorted, so its order
   does not depend on the hash map's random state, and `PendingReplies::drain`
   follows insertion order (#261). `FailScenario::setup()` without
   `SPAWNED_FAILPOINTS_SEED` seeds from the world's entropy stream under the

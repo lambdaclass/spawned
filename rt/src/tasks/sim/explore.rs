@@ -227,7 +227,7 @@ fn set_hash(ready: &[u64]) -> u64 {
     })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Kind {
     /// `change_points[i]` is the step after which the task that ran it drops
     /// to priority `i + 1` (kept in sampling order, not sorted by time).
@@ -240,8 +240,9 @@ enum Kind {
     },
 }
 
-/// The per-run priority scheduler behind PCT and DFS.
-#[derive(Debug)]
+/// The per-run priority scheduler behind PCT and DFS. Cloned before a run
+/// so a turn-budget overrun can be confirmed by replaying it.
+#[derive(Debug, Clone)]
 pub(super) struct Plan {
     kind: Kind,
     rng: u64,
