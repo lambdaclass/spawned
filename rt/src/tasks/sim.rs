@@ -2286,6 +2286,17 @@ where
             });
             (replay, replay_plan)
         }
+        // The replay went over the budget too, then panicked while cleaning
+        // up: the overrun is confirmed and the cleanup panic fails the run.
+        // Its tape stops at the overrun, like the first run's.
+        Some(again) if is_cleanup_after_overrun(&again) => {
+            replay.failure = Some(format!(
+                "{again}\n(confirmed: the replay of the same run went over the budget too, then \
+                 panicked while cleaning up; its tape stops at the overrun and is for inspection, \
+                 not a strict replay. The first run failed with: {failed})"
+            ));
+            (replay, replay_plan)
+        }
         // A clean replay, or one that got past the overrun and failed later
         // for another reason: that outcome is the run's.
         other => {
@@ -2350,6 +2361,14 @@ const TURN_OVERRUN: &str = "spawned_sim: turn over budget:";
 
 fn is_turn_overrun(failure: &str) -> bool {
     failure.starts_with(TURN_OVERRUN)
+}
+
+/// How the failure of a run stopped by a turn over the budget and then by a
+/// panic in its cleanup begins (see `run_on_this_thread`).
+const CLEANUP_AFTER_OVERRUN: &str = "spawned_sim: cleanup panicked:";
+
+fn is_cleanup_after_overrun(failure: &str) -> bool {
+    failure.starts_with(CLEANUP_AFTER_OVERRUN)
 }
 
 thread_local! {
@@ -2481,7 +2500,7 @@ where
         // while cleaning it up (a pending task's destructor) is a failure of
         // its own, so report it and keep the run out of confirmation.
         (Err(payload), Err(cleanup)) if overran => Some(format!(
-            "spawned_sim: cleanup panicked: {} (the run had stopped with: {})",
+            "{CLEANUP_AFTER_OVERRUN} {} (the run had stopped with: {})",
             panic_message(&*cleanup),
             panic_message(&*payload)
         )),

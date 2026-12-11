@@ -313,6 +313,59 @@ fn cleanup_panic_after_an_overrun_is_not_confirmed_away() {
     );
 }
 
+/// Codex P2 (#352): a first run that overruns cleanly, confirmed by a replay
+/// that overruns too and then panics while cleaning up, fails with the
+/// cleanup panic, saying the overrun was confirmed, not that the replay
+/// stayed within the budget.
+#[test]
+fn cleanup_panic_in_the_confirming_replay_fails_as_confirmed() {
+    use std::future::Future;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use std::task::{Wake, Waker};
+    /// Armed in the second execution of the body (the replay) only.
+    static ARMED: AtomicBool = AtomicBool::new(false);
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    struct Armed;
+    impl Wake for Armed {
+        fn wake(self: Arc<Self>) {
+            panic!("the 10 s timer must not fire");
+        }
+    }
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            if ARMED.load(Ordering::SeqCst) {
+                panic!("waker dropped mid-replay");
+            }
+        }
+    }
+    let body = |_seed| async {
+        sim::set_turn_budget(Some(BUDGET));
+        let replay = RUNS.fetch_add(1, Ordering::SeqCst) == 1;
+        ARMED.store(replay, Ordering::SeqCst);
+        let mut sleep = Box::pin(sim::sleep(Duration::from_secs(10)));
+        let waker = Waker::from(Arc::new(Armed));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
+        std::mem::forget(sleep);
+        drop(waker);
+        Worker.spawn().request(Nap).await.unwrap();
+        ARMED.store(false, Ordering::SeqCst);
+    };
+    sim::set_turn_budget_confirm(Some(true));
+    let failure = sim::run_once(1, None, &body).failure;
+    ARMED.store(false, Ordering::SeqCst);
+    let failure = failure.expect("the cleanup panic must fail the run");
+    assert_eq!(RUNS.load(Ordering::SeqCst), 2, "the run is replayed once");
+    assert!(
+        failure.contains("cleanup panicked: waker dropped mid-replay")
+            && failure.contains("turn over budget")
+            && failure.contains("confirmed: the replay of the same run went over the budget too")
+            && failure.contains("for inspection"),
+        "{failure}"
+    );
+}
+
 /// The shrinker's budget counts the replays that confirm an overrun: with a
 /// budget of 3 a candidate and its strict check could otherwise spend 4.
 #[test]

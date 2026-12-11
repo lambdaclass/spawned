@@ -184,6 +184,34 @@ impl SimTest {
         Ok((strategy, first, runs))
     }
 
+    /// Whether `overrides` change the sweep the test configured. Strategies
+    /// are compared with their fairness cutoffs resolved, so an explicit
+    /// `fair=N` equal to the cutoff the test runs with anyway is no change.
+    #[cfg(spawned_sim)]
+    fn changes_sweep(&self, overrides: &Overrides) -> bool {
+        use super::sim::explore::Strategy;
+        let resolve = |sweep: Result<(Strategy, u64, usize), String>| {
+            sweep.map(|(strategy, first, runs)| {
+                let fair = Some(strategy.fair_after());
+                let strategy = match strategy {
+                    Strategy::Random => Strategy::Random,
+                    Strategy::Pct { depth, steps, .. } => Strategy::Pct {
+                        depth,
+                        steps,
+                        fair_after: fair,
+                    },
+                    Strategy::Dfs { bound, depth, .. } => Strategy::Dfs {
+                        bound,
+                        depth,
+                        fair_after: fair,
+                    },
+                };
+                (strategy, first, runs)
+            })
+        };
+        resolve(self.sweep(overrides)) != resolve(self.sweep(&Overrides::default()))
+    }
+
     /// The libtest name (`path::to::test`) and a `cargo test` selector.
     #[cfg_attr(not(spawned_sim), allow(dead_code))]
     fn locate(&self) -> (String, String) {
@@ -216,7 +244,11 @@ impl SimTest {
         F: Fn(u64) -> Fut + Sync,
         Fut: Future<Output = ()>,
     {
-        let seed = env_u64("SPAWNED_SIM_SEED").unwrap_or(0);
+        let seed = if self.ignore_env {
+            0
+        } else {
+            env_u64("SPAWNED_SIM_SEED").unwrap_or(0)
+        };
         let runtime = match self.workers {
             Some(workers) => ::tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(workers)
@@ -306,7 +338,7 @@ impl SimTest {
                 );
                 // A sweep the environment changed may be too small; one it
                 // left as the test configured it is enforced.
-                if sweep == self.sweep(&Overrides::default()) {
+                if !self.changes_sweep(&overrides) {
                     panic!("{message}");
                 }
                 eprintln!("{message} (not enforced: the environment changes the runs)");
@@ -481,9 +513,7 @@ mod tests {
     /// changes the sweep, not whenever a variable is set.
     #[test]
     fn overrides_that_leave_the_sweep_unchanged_are_not_a_change() {
-        let changes = |test: &SimTest, overrides: Overrides| {
-            test.sweep(&overrides) != test.sweep(&Overrides::default())
-        };
+        let changes = |test: &SimTest, overrides: Overrides| test.changes_sweep(&overrides);
         let seeds = |n| Overrides {
             seeds: Some(n),
             ..Overrides::default()
@@ -507,6 +537,23 @@ mod tests {
         assert!(changes(&SimTest::new(), seeds(2)));
         assert!(changes(&SimTest::new(), seed0()));
         assert!(changes(&dfs, strategy("random")));
+        // Codex P2 (#352): an explicit fairness cutoff equal to the one the
+        // test runs with anyway (SPAWNED_SIM_FAIR_AFTER, else the default)
+        // is no change; a different one is.
+        let fair = super::super::sim::explore::Strategy::parse("dfs")
+            .unwrap()
+            .fair_after();
+        assert!(!changes(
+            &dfs,
+            strategy(&format!("dfs:bound=1,fair={fair}"))
+        ));
+        assert!(changes(
+            &dfs,
+            strategy(&format!("dfs:bound=1,fair={}", fair + 1))
+        ));
+        let pct = SimTest::new().explore("pct");
+        assert!(!changes(&pct, strategy(&format!("pct:fair={fair}"))));
+        assert!(changes(&pct, strategy(&format!("pct:fair={}", fair + 1))));
     }
 
     /// agy L1: a shorter tape with as many non-canonical picks is still a
