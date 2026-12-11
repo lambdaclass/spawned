@@ -143,7 +143,7 @@ From the [determinism audit](docs/research/determinism-audit.md) (2026-11-11) of
 | D7 | Recommended clippy `disallowed-methods` set for applications (with rank 6b). | S |
 | D8 | Blocking/Thread-backend actors and 0.8 native jobs as sim tasks (the "run native actors as simulator tasks" research). | M |
 | D9 | Seeded `spawned_rt::rand` as a portable, explicit alternative to D1. | S |
-| D10 | Wall-clock verdicts (turn budget, poll watchdog): a poll-count option so an overloaded machine cannot fail a run that replays clean. | S |
+| D10 | **Implemented.** Wall-clock verdicts: a run that fails only on a turn-budget overrun is replayed with the same seed, tape script and plan; it fails only if the replay overruns too, otherwise it passes with a warning (seed, first failure, tape); `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` fails on the first overrun. Replay instead of the poll-count option first proposed: a blocking stretch happens inside one poll, so a poll count cannot see it. The poll watchdog keeps its wall-clock abort: a poll that never returns cannot be replayed. | S |
 
 Sockets stay with rank 22a; synchronous databases, EVM execution and cryptography remain atomic synchronous steps.
 

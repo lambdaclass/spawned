@@ -65,7 +65,8 @@
 //!   overloaded machine can trip it; it never changes a schedule. An actor
 //!   turn that runs longer than `SPAWNED_SIM_TURN_BUDGET` wall-clock
 //!   milliseconds inside one poll (default 250, 0 disables) fails the run,
-//!   naming the actor and message type (see the `turn` module).
+//!   naming the actor and message type (see the `turn` module), if a replay
+//!   of the same run overruns too (D10, see `run_planned`).
 //!
 //! Channels, `watch`, `CancellationToken` and the stream wrappers stay Tokio's:
 //! they only use wakers, so they are deterministic under this executor.
@@ -2234,7 +2235,196 @@ where
 /// seed once per thread from the clock or OS entropy (`HashMap` keys,
 /// `rand::thread_rng`) is seeded inside this run's world: a seed in a sweep
 /// and the same seed replayed alone see the same values.
+///
+/// A run that fails only because an actor turn ran past the turn budget is
+/// run again with the same seed, script and plan (determinism D10): the
+/// budget is wall-clock time, so a loaded machine can push a turn over it
+/// once. If the replay overruns too, the run fails as before, saying so; if
+/// the replay stays within the budget, a warning goes to stderr and the
+/// replay's outcome stands in for the first. Set
+/// `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` to fail on the first overrun.
 fn run_planned<F, Fut>(
+    seed: u64,
+    script: Option<(&Tape, ReplayMode)>,
+    plan: Option<explore::Plan>,
+    body: &F,
+) -> (Outcome, Option<explore::Plan>)
+where
+    F: Fn(u64) -> Fut + Sync,
+    Fut: Future<Output = ()>,
+{
+    let confirm = confirm_overruns();
+    let again = if confirm { plan.clone() } else { None };
+    let (mut first, first_plan) = charged(|| run_fresh(seed, script, plan, body));
+    // The confirming replay is a run too: under a run allowance (the
+    // shrinker's budget) with none left, fail on the first overrun.
+    let confirm = confirm && ALLOWANCE.with(|a| a.get().is_none_or(|left| left > 0));
+    let Some(failed) = first.failure.take_if(|f| confirm && is_turn_overrun(f)) else {
+        return (first, first_plan);
+    };
+    let (mut replay, replay_plan) = charged(|| quietly(|| run_fresh(seed, script, again, body)));
+    // Same seed, script and plan: the two runs take the same decisions until
+    // one of them stops. The replay may stop first, at an earlier overrun;
+    // decisions that differ before then are a determinism bug, and the first
+    // failure stands.
+    let (ran, again_ran) = (&first.tape.decisions, &replay.tape.decisions);
+    if !(again_ran.starts_with(ran) || ran.starts_with(again_ran)) {
+        first.failure = Some(format!(
+            "{failed}\n(the replay that should confirm it diverged from this run's decisions)"
+        ));
+        return (first, first_plan);
+    }
+    match replay.failure.take() {
+        Some(again) if is_turn_overrun(&again) => {
+            replay.failure = Some(if again == failed {
+                format!("{again}\n(confirmed: the replay of the same run went over the budget too)")
+            } else {
+                format!(
+                    "{again}\n(a turn went over the budget again on replay; the first run \
+                     failed with: {failed})"
+                )
+            });
+            (replay, replay_plan)
+        }
+        // The replay went over the budget too, then panicked while cleaning
+        // up: the overrun is confirmed and the cleanup panic fails the run.
+        // Its tape stops at the overrun, like the first run's.
+        Some(again) if is_cleanup_after_overrun(&again) => {
+            replay.failure = Some(format!(
+                "{again}\n(confirmed: the replay of the same run went over the budget too, then \
+                 panicked while cleaning up; its tape stops at the overrun and is for inspection, \
+                 not a strict replay. The first run failed with: {failed})"
+            ));
+            (replay, replay_plan)
+        }
+        // A clean replay, or one that got past the overrun and failed later
+        // for another reason: that outcome is the run's.
+        other => {
+            replay.failure = other;
+            eprintln!(
+                "spawned_sim: warning: a turn went over the budget, but the replay of the same \
+                 run (seed {seed}) stayed within it; treating it as machine load, not a \
+                 blocking handler (SPAWNED_SIM_TURN_BUDGET_CONFIRM=0 fails on the first \
+                 overrun). The first run failed with: {failed}\n{}",
+                describe_tapes(seed, &first.tape, &replay.tape)
+            );
+            (replay, replay_plan)
+        }
+    }
+}
+
+/// The tapes of a run whose replay stayed within the budget, for the
+/// warning: with `SPAWNED_SIM_TAPE_DIR` set, the first run's tape (stopped at
+/// the overrun, kept to look at: a strict replay of it diverges where the
+/// pause does not recur) and the replay's tape, which the replay line points
+/// at; otherwise only the first run's length and how to rerun it.
+fn describe_tapes(seed: u64, first: &Tape, replay: &Tape) -> String {
+    static SAVED: AtomicU64 = AtomicU64::new(0);
+    let stopped = format!(
+        "the first run stopped after {} decisions",
+        first.decisions.len()
+    );
+    let Some(dir) = std::env::var_os("SPAWNED_SIM_TAPE_DIR") else {
+        return format!(
+            "{stopped}; set SPAWNED_SIM_TAPE_DIR to keep the tapes, or rerun the test with \
+             SPAWNED_SIM_SEED={seed} (the same strategy) to reproduce it"
+        );
+    };
+    let n = SAVED.fetch_add(1, Ordering::Relaxed);
+    let save = |which: &str, tape: &Tape| {
+        let path = std::path::PathBuf::from(&dir).join(format!(
+            "overrun-seed{seed}-pid{}-{n}-{which}.tape",
+            std::process::id(),
+        ));
+        path.parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| tape.save(&path))
+            .map(|()| path.display().to_string())
+            .map_err(|e| format!("could not write {}: {e}", path.display()))
+    };
+    let first = match save("first", first) {
+        Ok(path) => format!("{stopped}; its tape (for inspection): {path}"),
+        Err(e) => format!("{stopped} ({e})"),
+    };
+    match save("replay", replay) {
+        Ok(path) => {
+            format!("{first}\n  replay tape: SPAWNED_SIM_TAPE={path} cargo sim-test <the test>")
+        }
+        Err(e) => format!(
+            "{first}\n  (the replay's tape: {e}; rerun the test with SPAWNED_SIM_SEED={seed})"
+        ),
+    }
+}
+
+/// How the failure raised by a turn over the budget begins.
+const TURN_OVERRUN: &str = "spawned_sim: turn over budget:";
+
+fn is_turn_overrun(failure: &str) -> bool {
+    failure.starts_with(TURN_OVERRUN)
+}
+
+/// How the failure of a run stopped by a turn over the budget and then by a
+/// panic in its cleanup begins (see `run_on_this_thread`).
+const CLEANUP_AFTER_OVERRUN: &str = "spawned_sim: cleanup panicked:";
+
+fn is_cleanup_after_overrun(failure: &str) -> bool {
+    failure.starts_with(CLEANUP_AFTER_OVERRUN)
+}
+
+thread_local! {
+    /// Runs [`run_planned`] may still start from this thread, when limited
+    /// (the shrinker's budget, see [`with_allowance`]).
+    static ALLOWANCE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f`, charging one run against this thread's allowance.
+fn charged<R>(f: impl FnOnce() -> R) -> R {
+    ALLOWANCE.with(|a| a.set(a.get().map(|left| left.saturating_sub(1))));
+    f()
+}
+
+/// Run `f` with at most `left` runs for [`run_planned`] (a turn-budget
+/// confirmation counts), returning its result and the runs it spent.
+fn with_allowance<R>(left: usize, f: impl FnOnce() -> R) -> (R, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALLOWANCE.with(|a| a.set(self.0));
+        }
+    }
+    let _restore = Restore(ALLOWANCE.with(|a| a.replace(Some(left))));
+    let result = f();
+    let spent = left - ALLOWANCE.with(|a| a.get()).unwrap_or(left);
+    (result, spent)
+}
+
+thread_local! {
+    /// [`set_turn_budget_confirm`]'s override for runs started on this thread.
+    static CONFIRM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether runs started from the calling thread confirm a turn-budget
+/// overrun by replaying the run (D10): `Some(on)` overrides
+/// `SPAWNED_SIM_TURN_BUDGET_CONFIRM` for this thread, `None` restores it.
+/// Tests that assert on confirmation use it to be independent of the
+/// developer's environment.
+pub fn set_turn_budget_confirm(on: Option<bool>) {
+    CONFIRM.with(|c| c.set(on));
+}
+
+/// `SPAWNED_SIM_TURN_BUDGET_CONFIRM` (read once): `0` fails a run on its
+/// first turn overrun; anything else (or unset) replays it first.
+fn confirm_overruns() -> bool {
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    CONFIRM.with(|c| c.get()).unwrap_or_else(|| {
+        *ENV.get_or_init(|| {
+            std::env::var("SPAWNED_SIM_TURN_BUDGET_CONFIRM").map_or(true, |v| v.trim() != "0")
+        })
+    })
+}
+
+/// One run on a fresh thread (see [`run_planned`]).
+fn run_fresh<F, Fut>(
     seed: u64,
     script: Option<(&Tape, ReplayMode)>,
     plan: Option<explore::Plan>,
@@ -2303,14 +2493,34 @@ where
         drop(shared);
         drop(rt)
     }));
+    let overran = matches!(&result, Err(payload) if is_turn_overrun(&panic_message(&**payload)));
     let failure = match (result, dropped) {
+        // A run stopped by a turn over the budget is confirmed by a replay
+        // (`run_planned`) that a clean replay would wave through: a panic
+        // while cleaning it up (a pending task's destructor) is a failure of
+        // its own, so report it and keep the run out of confirmation.
+        (Err(payload), Err(cleanup)) if overran => Some(format!(
+            "{CLEANUP_AFTER_OVERRUN} {} (the run had stopped with: {})",
+            panic_message(&*cleanup),
+            panic_message(&*payload)
+        )),
         (Err(payload), _) | (Ok(()), Err(payload)) => Some(panic_message(&*payload)),
         (Ok(()), Ok(())) => None,
     };
     // A strict replay that stops (by failing) with decisions left over did
-    // not reproduce the recorded run, whatever its panic says.
+    // not reproduce the recorded run, whatever its panic says. A turn over
+    // the budget is the exception: it stops a run that may well have
+    // followed the tape, and `run_planned` confirms it by replaying. This
+    // holds with SPAWNED_SIM_TURN_BUDGET_CONFIRM=0 too, on purpose: the
+    // overrun is then reported as itself, not as a divergence (and so is a
+    // cleanup panic after one).
     let failure = match failure {
-        Some(failure) if strict && stats.tape_left > 0 && !failure.contains("replay diverged") => {
+        Some(failure)
+            if strict
+                && stats.tape_left > 0
+                && !failure.contains("replay diverged")
+                && !overran =>
+        {
             Some(format!(
                 "spawned_sim: replay diverged: the run stopped with {} tape decisions unused \
                  (it failed with: {failure})",
@@ -2373,8 +2583,9 @@ fn script_tape(seed: u64, spin: Option<u64>, picks: &[Option<u64>]) -> Tape {
 /// non-canonical picks in halving chunks. Candidates run in
 /// [`ReplayMode::Permissive`]; a candidate is kept only if its recorded tape
 /// then fails the same way in a strict replay, so the result always
-/// reproduces. Spends at most `budget` runs (both kinds) and returns the
-/// smallest failing tape found and the runs spent.
+/// reproduces. Spends at most `budget` runs (both kinds, and the replays
+/// that confirm a turn over the budget) and returns the smallest failing
+/// tape found and the runs spent.
 pub fn shrink<F, Fut>(failing: &Tape, failure: &str, body: &F, budget: usize) -> (Tape, usize)
 where
     F: Fn(u64) -> Fut + Sync,
@@ -2383,18 +2594,24 @@ where
     let seed = failing.seed;
     let runs = std::cell::Cell::new(0);
     let attempt = |picks: &[Option<u64>]| -> Option<Tape> {
-        // A candidate costs two runs (permissive, then strict): reserve both.
+        // A candidate costs at least two runs (permissive, then strict):
+        // reserve both. A turn-budget confirmation (D10) costs a run more,
+        // and is skipped when the budget has none left for it.
         if runs.get() + 2 > budget {
             return None;
         }
-        runs.set(runs.get() + 1);
         let candidate = script_tape(seed, failing.spin, picks);
-        let outcome = quietly(|| run_with(seed, Some((&candidate, ReplayMode::Permissive)), body));
+        let (outcome, spent) = with_allowance(budget - runs.get() - 1, || {
+            quietly(|| run_with(seed, Some((&candidate, ReplayMode::Permissive)), body))
+        });
+        runs.set(runs.get() + spent);
         if outcome.failure.as_deref() != Some(failure) {
             return None;
         }
-        runs.set(runs.get() + 1);
-        let check = quietly(|| run_once(seed, Some(&outcome.tape), body));
+        let (check, spent) = with_allowance(budget - runs.get(), || {
+            quietly(|| run_once(seed, Some(&outcome.tape), body))
+        });
+        runs.set(runs.get() + spent);
         (check.failure.as_deref() == Some(failure)).then_some(outcome.tape)
     };
     let mut best = failing.clone();

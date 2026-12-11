@@ -40,7 +40,7 @@ Remaining escapes that affect behaviour under simulation:
 |---|---|---|
 | Process-global id counters | Actor, monitor and trace ids depend on what ran earlier in the process | Fixed (D5): per-world counters for a world alone in the process |
 | `failpoints.rs:338` | `FailScenario::setup()` without `SPAWNED_FAILPOINTS_SEED` seeds from `SystemTime` | Fixed (D5): the world's entropy stream |
-| `sim.rs` watchdog and turn budget | Wall-clock verdicts: can fail a run on an overloaded machine, never change a schedule | D10 |
+| `sim.rs` watchdog and turn budget | Wall-clock verdicts: can fail a run on an overloaded machine, never change a schedule | D10: a turn overrun fails only if a replay of the run overruns too; the poll watchdog still aborts |
 | `test_wait::wait_for_async` | `std::time::Instant` deadline around simulated sleeps (unit tests only) | Test helper |
 | 0.8: `tasks/jobs.rs` `RunnerPool::Thread` | Native jobs run on an owned OS thread under sim | Documented in [deferred replies](../design/deferred-replies.md) §10; D8 |
 | 0.8: `reply/pending.rs:92` | `PendingReplies::drain` walks a `HashMap`, so deferred replies are answered in per-process random order | Fixed in 0.8 (#261): insertion order |
