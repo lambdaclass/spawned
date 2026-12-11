@@ -251,7 +251,32 @@ counters!(
     disposal_workers_alive,
     disposal_workers_idle,
     disposal_workers_capped_total,
+    // The stall watchdog (`introspection` feature): reports by detector
+    // (each first report of a stall and its 2x and 4x repeats), and reports
+    // dropped because delivery was behind.
+    watchdog_long_polls_total,
+    watchdog_long_turns_total,
+    watchdog_long_mailboxes_total,
+    watchdog_starvations_total,
+    watchdog_reports_dropped_total,
 );
+
+/// A watchdog report (`detector`: 0 long poll, 1 long turn, 2 long mailbox,
+/// 3 starvation) or, with `dropped`, one dropped before delivery.
+#[cfg(feature = "introspection")]
+pub(crate) fn watchdog(detector: u8, dropped: bool) {
+    let counter = if dropped {
+        &COUNTERS.watchdog_reports_dropped_total
+    } else {
+        match detector {
+            0 => &COUNTERS.watchdog_long_polls_total,
+            1 => &COUNTERS.watchdog_long_turns_total,
+            2 => &COUNTERS.watchdog_long_mailboxes_total,
+            _ => &COUNTERS.watchdog_starvations_total,
+        }
+    };
+    counter.fetch_add(1, Relaxed);
+}
 
 /// Process aggregates (see [`Snapshot`]). The deadline service's and the
 /// disposal pool's sizes are read here, each under its own lock; every other

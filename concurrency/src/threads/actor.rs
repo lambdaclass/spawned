@@ -82,6 +82,11 @@ pub trait Actor: Send + Sized + 'static {
     /// `#[actor(inspect = debug)]` (its `Debug` form).
     const FORMAT_STATUS: Option<fn(&Self) -> String> = None;
 
+    /// This type's stall limits for the watchdog (`introspection` feature),
+    /// set with `#[actor(stall(...))]`; unset limits use the watchdog's
+    /// defaults. Overridden per `ChildSpec` or group in a later release.
+    const STALL: crate::introspection::StallLimits = crate::introspection::StallLimits::INHERIT;
+
     /// Initialisation, before any message (OTP `init/1`). Returns `()`,
     /// `Result<(), E>`, `Result<Init<Self>, E>` or [`Init<Self>`]. A failed
     /// start never runs `stopped()`.

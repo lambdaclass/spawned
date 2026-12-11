@@ -1,5 +1,33 @@
 # Changelog
 
+## Unreleased
+
+- Introspection: the stall watchdog (`introspection` feature, design step
+  3). `Watchdog::start(WatchdogConfig)` runs a sampling thread and a
+  delivery thread (OS threads, so they keep working when every runtime
+  worker is blocked) with four report-only detectors: a long poll on a
+  shared async worker (D1), a long turn or hook of any actor in either mode
+  (D2), a starved async runtime, probed with one task at a time per runtime
+  of every live system's async and pinned groups plus
+  `Watchdog::probe_runtime` (D3), and a long mailbox with enable/disable
+  hysteresis (D4). Each stall is reported at its threshold, at 2x and 4x and
+  when it ends, as a `spawned::stall` WARN event naming the actor, label,
+  activity, message type and group; ages come from the watchdog's own
+  clock. A blocked `tracing` subscriber never stops sampling: reports past
+  `report_capacity` are dropped and counted (`WatchdogStats`), dropping the
+  watchdog does not wait for the delivery thread, and a new one is refused
+  with `DeliveryStuck` while the old delivery is blocked. Optional dumps
+  (`dump_dir`: the process snapshot as JSON, at most one a second, newest 16
+  kept) and, with `metrics`, `spawned_watchdog_*_total` counters.
+  `Watchdog::manual` samples only on `check_now()` (and `check_now_for`
+  one system); under the simulator it runs on virtual time and leaves the
+  decision tape unchanged. Per-type limits: `Actor::STALL`, set with
+  `#[actor(stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500)))]`.
+  Not yet: the fenced kill (step 4) and per-`ChildSpec`/group overrides.
+- Removed the debug-build `WarnOnBlocking` wrapper (a 10 ms per-poll
+  `Blocking operation detected` warning on `Backend::Async` actors); the
+  watchdog's D1 replaces it.
+
 ## 0.9.1 — 2026-12-08
 
 - Performance: the `tasks` message loop no longer checks for a pending

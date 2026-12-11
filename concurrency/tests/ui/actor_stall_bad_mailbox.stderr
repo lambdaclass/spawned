@@ -1,0 +1,5 @@
+error: `long_mailbox = (enable, disable)` needs 0 < enable and disable <= enable
+ --> tests/ui/actor_stall_bad_mailbox.rs:3:31
+  |
+3 | #[actor(stall(long_mailbox = (5, 50)))]
+  |                               ^

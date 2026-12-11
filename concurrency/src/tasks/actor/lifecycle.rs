@@ -184,7 +184,8 @@ impl<A: Actor> ActorRef<A> {
             linked_reason.clone(),
             cancellation_token.clone(),
             cell.clone(),
-            crate::introspection::Meta::new(std::any::type_name::<A>(), host, tx.activity()),
+            crate::introspection::Meta::new(std::any::type_name::<A>(), host, tx.activity())
+                .with_stall(A::STALL),
         );
         let (cleaned_tx, cleaned_rx) = watch::channel(false);
         // A supervised child's `ChildSpec` may override the actor's bounds;
@@ -517,8 +518,6 @@ impl<A: Actor> ActorRef<A> {
 
         match backend {
             Backend::Async => {
-                #[cfg(debug_assertions)]
-                let inner_future = warn_on_block::WarnOnBlocking::new(inner_future);
                 let _handle = rt::spawn(inner_future);
             }
             Backend::Blocking => {

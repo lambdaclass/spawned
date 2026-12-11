@@ -140,6 +140,17 @@ pub fn protocol(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `inspect = debug` uses its `Debug` form. Without either the state is
 /// redacted. Both set `Actor::FORMAT_STATUS`.
 ///
+/// `stall(...)` sets `Actor::STALL`, this type's limits for the stall
+/// watchdog (`introspection` feature): `long_turn` and `long_poll` take a
+/// duration (`"250ms"`, `"3s"`, `"2m"`) or `"off"`, `long_mailbox` takes
+/// `(enable, disable)` queued messages or `"off"`. Unset limits use the
+/// watchdog's defaults:
+///
+/// ```ignore
+/// #[actor(protocol = ChainProtocol, stall(long_turn = "3s", long_poll = "off"))]
+/// impl BlockChain { /* ... */ }
+/// ```
+///
 /// # Lints
 ///
 /// `#[actor]` warns (compile time only) when the impl block builds or accepts
