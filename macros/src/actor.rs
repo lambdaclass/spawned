@@ -911,10 +911,10 @@ fn parse_stall(input: syn::parse::ParseStream) -> syn::Result<proc_macro2::Token
                     let _: syn::Token![,] = content.parse()?;
                     let disable: syn::LitInt = content.parse()?;
                     let (e, d): (u64, u64) = (enable.base10_parse()?, disable.base10_parse()?);
-                    if d > e || e == 0 {
+                    if d >= e || e == 0 {
                         return Err(syn::Error::new(
-                            enable.span(),
-                            "`long_mailbox = (enable, disable)` needs 0 < enable and disable <= enable",
+                            if e == 0 { enable.span() } else { disable.span() },
+                            "`long_mailbox = (enable, disable)` needs 0 < enable and disable < enable",
                         ));
                     }
                     quote! { #limit::At((#e, #d)) }

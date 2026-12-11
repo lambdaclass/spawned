@@ -28,7 +28,7 @@
 //! delivery (a stuck `tracing` subscriber, a full disk) never stops
 //! sampling: reports past the channel are dropped and counted.
 
-use super::activity::{clock, Read};
+use super::activity::{clock, Kind, Read};
 use super::{ActivityKind, Host, PollState, StallLimits, SystemId, TurnId};
 use crate::child_handle::{ActorId, ChildHandle};
 use crate::Instant;
@@ -42,7 +42,8 @@ use std::time::Duration;
 
 /// The watchdog's limits and threads. `None` disables a detector; an actor
 /// type's [`StallLimits`] overrides the defaults. Build with
-/// `WatchdogConfig::new()` and the setters.
+/// `WatchdogConfig::new()` and the setters. A zero duration is taken as
+/// 1 ms, and a mailbox limit as `enable >= 1`, `disable < enable`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct WatchdogConfig {
@@ -197,9 +198,11 @@ pub struct StallReport {
 pub enum WatchdogError {
     /// Another started watchdog is running in this process.
     AlreadyRunning,
-    /// A previous watchdog's delivery thread is still blocked (in a
-    /// `tracing` subscriber or a dump write) after the given time; no new
-    /// thread is started, so blocked threads cannot accumulate.
+    /// A previous watchdog's delivery thread has not exited: it has been
+    /// inside one delivery (a `tracing` subscriber or a dump write) for
+    /// `blocked_for`, or, with `blocked_for` zero, it is still draining its
+    /// queued reports. No new thread is started, so blocked threads cannot
+    /// accumulate; retry later.
     DeliveryStuck { blocked_for: Duration },
     /// The OS refused a thread.
     Spawn(String),
@@ -289,13 +292,23 @@ impl Watchdog {
         Ok(watchdog)
     }
 
-    /// Probe `runtime` for starvation (D3) under `name`, besides the async
-    /// groups of every live `ActorSystem`, which are probed automatically.
+    /// Probe `runtime` for starvation (D3) under `name` (replacing an
+    /// earlier runtime of that name), besides the async groups of every live
+    /// `ActorSystem`, which are probed automatically. A runtime that shuts
+    /// down must be removed with [`remove_probe`](Self::remove_probe).
     #[cfg(all(feature = "async", not(spawned_sim)))]
     pub fn probe_runtime(&self, runtime: spawned_rt::tasks::Handle, name: &str) {
         lock(&self.shared.sampler)
             .probes
             .add_extra(name.to_string(), runtime);
+    }
+
+    /// Stop probing a runtime added with [`probe_runtime`](Self::probe_runtime);
+    /// whether it was probed. A probed runtime that shut down would
+    /// otherwise be reported as starved for good.
+    #[cfg(all(feature = "async", not(spawned_sim)))]
+    pub fn remove_probe(&self, name: &str) -> bool {
+        lock(&self.shared.sampler).probes.remove_extra(name)
     }
 
     /// One sampling pass over every actor and runtime, now; returns its
@@ -433,14 +446,30 @@ impl<K: PartialEq + Copy> Watch<K> {
     }
 }
 
+/// Who a stall is about, kept from its first report so that its `Ended`
+/// report names the actor too (it may be gone by then).
+#[derive(Debug, Clone, Default)]
+struct Who {
+    system: Option<SystemId>,
+    actor_type: Option<&'static str>,
+    label: Option<Arc<str>>,
+    group: Option<String>,
+}
+
 #[derive(Default)]
 struct Seen {
-    /// The open activity's turn id.
-    turn: Option<Watch<u64>>,
+    /// The actor's system, read when it was first sampled (it cannot be read
+    /// once the actor has left the table).
+    system: Option<SystemId>,
+    /// The open activity: its turn id and kind (a new activity always takes a
+    /// new turn id; the kind guards the saturated maximum).
+    turn: Option<Watch<(u64, Kind)>>,
     /// The running poll: `(turn, poll word)`.
     poll: Option<Watch<(u64, u64)>>,
     /// The mailbox is over its limit since this sighting.
     mailbox: Option<Watch<()>>,
+    /// Set by the first report of any detector.
+    who: Option<Who>,
 }
 
 struct Sampler {
@@ -449,17 +478,32 @@ struct Sampler {
     probes: probes::Probes,
 }
 
-/// What a report says about its actor, read once per report.
+/// One actor in one pass.
 struct Context<'a> {
     handle: &'a ChildHandle,
     read: &'a Read,
-    polled: bool,
+    /// Its turns are futures: its activity has a poll state.
+    has_poll_state: bool,
+}
+
+/// A usable config: zero durations become 1 ms; a mailbox limit gets
+/// `0 < enable` and `disable < enable`, so it cannot flap.
+fn normalized(mut config: WatchdogConfig) -> WatchdogConfig {
+    let floor = |d: Option<Duration>| d.map(|d| d.max(Duration::from_millis(1)));
+    config.long_poll = floor(config.long_poll);
+    config.long_turn = floor(config.long_turn);
+    config.starvation = floor(config.starvation);
+    config.long_mailbox = config.long_mailbox.map(|(enable, disable)| {
+        let enable = enable.max(1);
+        (enable, disable.min(enable - 1))
+    });
+    config
 }
 
 impl Sampler {
     fn new(config: WatchdogConfig) -> Self {
         Self {
-            config,
+            config: normalized(config),
             actors: BTreeMap::new(),
             probes: probes::Probes::default(),
         }
@@ -467,53 +511,60 @@ impl Sampler {
 
     fn pass(&mut self, now: Instant, only: Option<SystemId>) -> Vec<StallReport> {
         let mut reports = Vec::new();
+        // In `ActorId` order (the table sorts its listing).
         let handles = super::table::all();
         let mut listed = Vec::with_capacity(handles.len());
         for handle in &handles {
             let meta = &handle.signal_target().meta;
-            if let Some(system) = only {
-                if system_of(handle) != Some(system) {
-                    continue;
-                }
+            let known = self.actors.get(&handle.id()).map(|seen| seen.system);
+            let system = known.unwrap_or_else(|| system_of(handle));
+            if only.is_some_and(|only| system != Some(only)) {
+                continue;
             }
             listed.push(handle.id());
             // A contended read keeps the previous observation.
             let Some(read) = meta.activity().read() else {
                 continue;
             };
-            let seen = self.actors.entry(handle.id()).or_default();
-            let polled = polls_on_shared_worker(handle);
+            let seen = self.actors.entry(handle.id()).or_insert_with(|| Seen {
+                system,
+                ..Seen::default()
+            });
             let cx = Context {
                 handle,
                 read: &read,
-                polled: meta.host != Host::Native,
+                has_poll_state: meta.host != Host::Native,
             };
+            let d1_applies = polls_on_shared_worker(handle);
             sample_actor(
                 &self.config,
                 meta.stall(),
                 seen,
                 &cx,
-                polled,
+                d1_applies,
                 now,
                 &mut reports,
             );
         }
-        // Actors gone since the last pass (published, or outside `only`'s
-        // system now: never, ids are not reused) end their stalls.
+        debug_assert!(
+            listed.windows(2).all(|w| w[0] < w[1]),
+            "the table lists in id order"
+        );
+        // Actors gone since the last pass (published) end their stalls. A
+        // pass for one system ends only that system's actors.
         let gone: Vec<ActorId> = self
             .actors
-            .keys()
-            .filter(|id| listed.binary_search(id).is_err())
-            .copied()
+            .iter()
+            .filter(|(id, seen)| {
+                listed.binary_search(id).is_err()
+                    && only.is_none_or(|only| seen.system == Some(only))
+            })
+            .map(|(id, _)| *id)
             .collect();
         for id in gone {
-            let seen = self.actors.remove(&id).unwrap_or_default();
-            if only.is_some() {
-                // Another system's actor: not this pass's to end.
-                self.actors.insert(id, seen);
-                continue;
+            if let Some(seen) = self.actors.remove(&id) {
+                end_all(id, seen, now, &mut reports);
             }
-            end_all(id, seen, &mut reports);
         }
         if only.is_none() {
             if let Some(limit) = self.config.starvation {
@@ -578,49 +629,53 @@ fn sample_actor(
     limits: StallLimits,
     seen: &mut Seen,
     cx: &Context<'_>,
-    polled: bool,
+    d1_applies: bool,
     now: Instant,
     reports: &mut Vec<StallReport>,
 ) {
     let read = cx.read;
     let id = cx.handle.id();
-    let message_kind = matches!(
-        read.kind(),
-        super::activity::Kind::MessageTurn | super::activity::Kind::ExitReceived
-    );
+    let message_kind = matches!(read.kind(), Kind::MessageTurn | Kind::ExitReceived);
 
     // D2: the same open activity.
-    let open = read.is_open().then(|| read.turn());
+    let open = read.is_open().then(|| (read.turn(), read.kind()));
     match (seen.turn, open) {
-        (Some(watch), Some(turn)) if watch.key == turn => {}
+        (Some(watch), Some(key)) if watch.key == key => {}
         (previous, _) => {
-            if let Some(watch) = previous.filter(|w| w.reported > 0) {
-                reports.push(ended(
+            if let Some(mut watch) = previous.filter(|w| w.reported > 0) {
+                watch.last = now;
+                let end = ended(
                     Detector::LongTurn,
                     id,
+                    &seen.who,
                     watch.observed(),
-                    Some(watch.key),
-                ));
+                    Some(watch.key.0),
+                );
+                reports.push(end);
             }
-            seen.turn = open.map(|turn| Watch::new(turn, now));
+            seen.turn = open.map(|key| Watch::new(key, now));
         }
     }
-    if let (Some(watch), Some(limit)) = (seen.turn.as_mut(), limits.long_turn.or(config.long_turn))
-    {
+    if let (Some(watch), Some(limit)) = (
+        seen.turn.as_mut(),
+        limits.long_turn.resolve(config.long_turn),
+    ) {
         if let Some(multiple) = watch.due(limit, now) {
             let observed = watch.observed();
-            reports.push(report(
+            let report = report(
                 Detector::LongTurn,
                 cx,
                 message_kind,
                 observed,
                 multiple,
-            ));
+                None,
+            );
+            reports.push(remember(&mut seen.who, report));
         }
     }
 
     // D1: the same poll, still running.
-    let poll = if polled {
+    let poll = if d1_applies {
         read.open_poll().map(|word| (read.turn(), word))
     } else {
         None
@@ -628,87 +683,111 @@ fn sample_actor(
     match (seen.poll, poll) {
         (Some(watch), Some(key)) if watch.key == key => {}
         (previous, _) => {
-            if let Some(watch) = previous.filter(|w| w.reported > 0) {
-                reports.push(ended(
+            if let Some(mut watch) = previous.filter(|w| w.reported > 0) {
+                watch.last = now;
+                let end = ended(
                     Detector::LongPoll,
                     id,
+                    &seen.who,
                     watch.observed(),
                     Some(watch.key.0),
-                ));
+                );
+                reports.push(end);
             }
             seen.poll = poll.map(|key| Watch::new(key, now));
         }
     }
-    if let (Some(watch), Some(limit)) = (seen.poll.as_mut(), limits.long_poll.or(config.long_poll))
-    {
+    if let (Some(watch), Some(limit)) = (
+        seen.poll.as_mut(),
+        limits.long_poll.resolve(config.long_poll),
+    ) {
         if let Some(multiple) = watch.due(limit, now) {
             let observed = watch.observed();
-            reports.push(report(
+            let report = report(
                 Detector::LongPoll,
                 cx,
                 message_kind,
                 observed,
                 multiple,
-            ));
+                None,
+            );
+            reports.push(remember(&mut seen.who, report));
         }
     }
 
     // D4: hysteresis between enable and disable.
-    match limits.long_mailbox.or(config.long_mailbox) {
-        Some((enable, disable)) => {
-            let len = cx.handle.signal_target().meta.activity().mailbox().len;
-            match seen.mailbox.as_mut() {
-                None if len >= enable => {
-                    let mut watch = Watch::new((), now);
-                    watch.reported = 1;
-                    seen.mailbox = Some(watch);
-                    reports.push(report(
-                        Detector::LongMailbox,
-                        cx,
-                        message_kind,
-                        Duration::ZERO,
-                        1,
-                    ));
-                }
-                Some(watch) if len <= disable => {
-                    watch.last = now;
-                    let mut end = ended(Detector::LongMailbox, id, watch.observed(), None);
-                    end.mailbox_len = Some(len);
-                    reports.push(end);
-                    seen.mailbox = None;
-                }
-                Some(watch) => watch.last = now,
-                None => {}
-            }
+    let mailbox = limits.long_mailbox.resolve(config.long_mailbox);
+    let len = cx.handle.signal_target().meta.activity().mailbox().len;
+    match (seen.mailbox.as_mut(), mailbox) {
+        (None, Some((enable, _))) if len >= enable => {
+            let mut watch = Watch::new((), now);
+            watch.reported = 1;
+            seen.mailbox = Some(watch);
+            let report = report(
+                Detector::LongMailbox,
+                cx,
+                message_kind,
+                Duration::ZERO,
+                1,
+                Some(len),
+            );
+            reports.push(remember(&mut seen.who, report));
         }
-        None => {
-            if let Some(watch) = seen.mailbox.take() {
-                reports.push(ended(Detector::LongMailbox, id, watch.observed(), None));
-            }
+        (Some(watch), limit) if limit.is_none_or(|(_, disable)| len <= disable) => {
+            watch.last = now;
+            let mut end = ended(Detector::LongMailbox, id, &seen.who, watch.observed(), None);
+            end.mailbox_len = Some(len);
+            reports.push(end);
+            seen.mailbox = None;
         }
+        (Some(watch), _) => watch.last = now,
+        (None, _) => {}
     }
 }
 
+/// Keep who a report is about for the stall's `Ended` report.
+fn remember(who: &mut Option<Who>, report: StallReport) -> StallReport {
+    who.get_or_insert_with(|| Who {
+        system: report.system,
+        actor_type: report.actor_type,
+        label: report.label.clone(),
+        group: report.group.clone(),
+    });
+    report
+}
+
 /// Every reported stall of an actor that is gone ends.
-fn end_all(id: ActorId, seen: Seen, reports: &mut Vec<StallReport>) {
-    if let Some(watch) = seen.turn.filter(|w| w.reported > 0) {
+fn end_all(id: ActorId, seen: Seen, now: Instant, reports: &mut Vec<StallReport>) {
+    let who = &seen.who;
+    if let Some(mut watch) = seen.turn.filter(|w| w.reported > 0) {
+        watch.last = now;
         reports.push(ended(
             Detector::LongTurn,
             id,
-            watch.observed(),
-            Some(watch.key),
-        ));
-    }
-    if let Some(watch) = seen.poll.filter(|w| w.reported > 0) {
-        reports.push(ended(
-            Detector::LongPoll,
-            id,
+            who,
             watch.observed(),
             Some(watch.key.0),
         ));
     }
-    if let Some(watch) = seen.mailbox {
-        reports.push(ended(Detector::LongMailbox, id, watch.observed(), None));
+    if let Some(mut watch) = seen.poll.filter(|w| w.reported > 0) {
+        watch.last = now;
+        reports.push(ended(
+            Detector::LongPoll,
+            id,
+            who,
+            watch.observed(),
+            Some(watch.key.0),
+        ));
+    }
+    if let Some(mut watch) = seen.mailbox {
+        watch.last = now;
+        reports.push(ended(
+            Detector::LongMailbox,
+            id,
+            who,
+            watch.observed(),
+            None,
+        ));
     }
 }
 
@@ -718,9 +797,10 @@ fn report(
     message_kind: bool,
     observed: Duration,
     multiple: u32,
+    mailbox_len: Option<u64>,
 ) -> StallReport {
     let meta = &cx.handle.signal_target().meta;
-    let activity = cx.read.activity(cx.polled);
+    let activity = cx.read.activity(cx.has_poll_state);
     let open = cx.read.is_open();
     StallReport {
         detector,
@@ -743,26 +823,33 @@ fn report(
             _ => None,
         },
         group: group_of(cx.handle),
-        mailbox_len: Some(meta.activity().mailbox().len),
+        mailbox_len: Some(mailbox_len.unwrap_or_else(|| meta.activity().mailbox().len)),
         multiple,
     }
 }
 
-fn ended(detector: Detector, id: ActorId, observed: Duration, turn: Option<u64>) -> StallReport {
+fn ended(
+    detector: Detector,
+    id: ActorId,
+    who: &Option<Who>,
+    observed: Duration,
+    turn: Option<u64>,
+) -> StallReport {
+    let who = who.clone().unwrap_or_default();
     StallReport {
         detector,
         action: ReportAction::Ended,
         actor_id: Some(id),
-        system: None,
-        actor_type: None,
-        label: None,
+        system: who.system,
+        actor_type: who.actor_type,
+        label: who.label,
         kind: None,
         message: None,
         turn: turn.map(TurnId),
         observed,
         stamp_age: None,
         poll: None,
-        group: None,
+        group: who.group,
         mailbox_len: None,
         multiple: 0,
     }
@@ -777,28 +864,47 @@ mod probes {
     #[cfg(all(feature = "async", not(spawned_sim)))]
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    /// A probed runtime: a system's group (by system, so equal group names
+    /// in two systems, or a system replaced by a new one, never share a
+    /// target) or one added with `probe_runtime` (`None`).
+    #[cfg(all(feature = "async", not(spawned_sim)))]
+    type Key = (Option<SystemId>, String);
+
     /// One probed runtime: at most one probe outstanding.
     #[cfg(all(feature = "async", not(spawned_sim)))]
     struct Target {
         runtime: spawned_rt::tasks::Handle,
         outstanding: Option<(Arc<AtomicBool>, Watch<()>)>,
-        /// Still named by a live system or `probe_runtime` in the last pass.
+        /// Still named in this pass.
         live: bool,
     }
 
     #[derive(Default)]
     pub(super) struct Probes {
         #[cfg(all(feature = "async", not(spawned_sim)))]
-        targets: BTreeMap<String, Target>,
+        targets: BTreeMap<Key, Target>,
         #[cfg(all(feature = "async", not(spawned_sim)))]
-        extra: Vec<(String, spawned_rt::tasks::Handle)>,
+        extra: BTreeMap<String, spawned_rt::tasks::Handle>,
+        /// Each system's runtimes, kept for a pass that finds its state
+        /// locked (sampling never waits on a system lock).
+        #[cfg(all(feature = "async", not(spawned_sim)))]
+        known: BTreeMap<SystemId, Vec<(String, spawned_rt::tasks::Handle)>>,
     }
 
     impl Probes {
+        /// Probe `runtime` as `name`, replacing an earlier runtime of that
+        /// name (and its outstanding probe).
         #[cfg(all(feature = "async", not(spawned_sim)))]
         pub(super) fn add_extra(&mut self, name: String, runtime: spawned_rt::tasks::Handle) {
-            self.extra.retain(|(n, _)| *n != name);
-            self.extra.push((name, runtime));
+            self.targets.remove(&(None, name.clone()));
+            self.extra.insert(name, runtime);
+        }
+
+        /// Stop probing `name`; whether it was probed.
+        #[cfg(all(feature = "async", not(spawned_sim)))]
+        pub(super) fn remove_extra(&mut self, name: &str) -> bool {
+            self.targets.remove(&(None, name.to_string()));
+            self.extra.remove(name).is_some()
         }
 
         /// Under the simulator nothing is probed (a probe task would change
@@ -813,16 +919,32 @@ mod probes {
             now: Instant,
             reports: &mut Vec<StallReport>,
         ) {
-            let mut named: Vec<(String, spawned_rt::tasks::Handle)> = self.extra.clone();
+            let mut named: Vec<(Key, spawned_rt::tasks::Handle)> = self
+                .extra
+                .iter()
+                .map(|(name, runtime)| ((None, name.clone()), runtime.clone()))
+                .collect();
+            let mut known = BTreeMap::new();
             for system in super::super::table::systems::live() {
-                named.extend(system.async_runtimes());
+                let id = system.id();
+                let runtimes = match system.try_async_runtimes() {
+                    Some(runtimes) => runtimes,
+                    None => self.known.remove(&id).unwrap_or_default(),
+                };
+                named.extend(
+                    runtimes
+                        .iter()
+                        .map(|(name, runtime)| ((Some(id), name.clone()), runtime.clone())),
+                );
+                known.insert(id, runtimes);
             }
+            self.known = known;
             for target in self.targets.values_mut() {
                 target.live = false;
             }
-            for (name, runtime) in named {
+            for (key, runtime) in named {
                 self.targets
-                    .entry(name)
+                    .entry(key)
                     .and_modify(|t| t.live = true)
                     .or_insert(Target {
                         runtime,
@@ -831,7 +953,7 @@ mod probes {
                     });
             }
             self.targets.retain(|_, t| t.live);
-            for (name, target) in &mut self.targets {
+            for ((_, name), target) in &mut self.targets {
                 match &mut target.outstanding {
                     Some((ran, watch)) if ran.load(Ordering::Acquire) => {
                         watch.last = now;
@@ -855,8 +977,8 @@ mod probes {
                 if target.outstanding.is_none() {
                     let ran = Arc::new(AtomicBool::new(false));
                     let flag = Arc::clone(&ran);
-                    // A probe of a runtime shut down meanwhile never runs; the
-                    // runtime leaves the list with its system.
+                    // A runtime shut down meanwhile never runs its probe; it
+                    // leaves the list with its system (or `remove_probe`).
                     drop(target.runtime.spawn(async move {
                         flag.store(true, Ordering::Release);
                     }));
@@ -1093,11 +1215,33 @@ mod tests {
     #[test]
     fn a_limit_inherits_is_off_or_set() {
         let d = Some(Duration::from_secs(1));
-        assert_eq!(Limit::Inherit.or(d), d);
-        assert_eq!(Limit::<Duration>::Off.or(d), None);
+        assert_eq!(Limit::Inherit.resolve(d), d);
+        assert_eq!(Limit::<Duration>::Off.resolve(d), None);
         assert_eq!(
-            Limit::At(Duration::from_secs(3)).or(d),
+            Limit::At(Duration::from_secs(3)).resolve(d),
             Some(Duration::from_secs(3))
+        );
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn invalid_limits_are_normalized() {
+        let config = normalized(
+            WatchdogConfig::new()
+                .long_turn(Some(Duration::ZERO))
+                .long_poll(Some(Duration::ZERO))
+                .long_mailbox(Some((5, 50))),
+        );
+        assert_eq!(config.long_turn, Some(Duration::from_millis(1)));
+        assert_eq!(config.long_poll, Some(Duration::from_millis(1)));
+        assert_eq!(config.long_mailbox, Some((5, 4)));
+        assert_eq!(
+            normalized(WatchdogConfig::new().long_mailbox(Some((0, 0)))).long_mailbox,
+            Some((1, 0))
         );
     }
 }

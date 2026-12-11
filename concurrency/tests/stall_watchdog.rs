@@ -149,6 +149,8 @@ mod real_time {
             assert!(reports.iter().all(|r| r.detector == Detector::LongTurn));
             let end = reports.last().unwrap();
             assert_eq!(end.turn, first.turn);
+            // The end names the actor too.
+            assert_eq!(end.actor_type, first.actor_type);
             assert!(end.observed >= first.observed);
             actor.child_handle().stop();
             rt.block_on(actor.join());
@@ -426,6 +428,61 @@ mod real_time {
                 std::thread::sleep(Duration::from_millis(5));
             }
             driver.join().unwrap();
+            // The runtime is gone: its probe never runs. Removing it stops
+            // the reports.
+            assert!(watchdog.remove_probe("probed"));
+            assert!(!watchdog.remove_probe("probed"));
+            for _ in 0..10 {
+                assert!(mine(watchdog.check_now()).is_empty());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        /// Two systems with a group of the same name are probed apart: a
+        /// starved runtime in one does not hide the other.
+        #[test]
+        fn equal_group_names_in_two_systems_are_probed_apart() {
+            use spawned_concurrency::system::ActorSystem;
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            let _guard = rt.enter();
+            let a = ActorSystem::new().unwrap();
+            let b = ActorSystem::new().unwrap();
+            let ga = a.async_group("same", 1).unwrap();
+            let gb = b.async_group("same", 1).unwrap();
+            // Block system a's only worker.
+            let ((entered_tx, entered), (release, release_rx)) = gate();
+            let blocker = Worker.with_options(&ga).spawn().unwrap();
+            let _ = blocker.send(Hold {
+                entered: entered_tx,
+                release: release_rx,
+            });
+            entered.recv_timeout(LIMIT).unwrap();
+            let healthy = Worker.with_options(&gb).spawn().unwrap();
+            let watchdog = Watchdog::manual(quiet().starvation(Some(Duration::from_millis(30))));
+            let until = Instant::now() + LIMIT;
+            let mut seen: Vec<StallReport> = Vec::new();
+            while !seen.iter().any(|r| r.detector == Detector::Starvation) {
+                seen.extend(watchdog.check_now());
+                assert!(Instant::now() < until, "{seen:#?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Only one of the two "same" runtimes is starved.
+            std::thread::sleep(Duration::from_millis(100));
+            seen.extend(watchdog.check_now());
+            let starved = seen
+                .iter()
+                .filter(|r| r.detector == Detector::Starvation && r.multiple == 1)
+                .count();
+            assert_eq!(starved, 1, "{seen:#?}");
+            release.send(()).unwrap();
+            for actor in [blocker, healthy] {
+                actor.child_handle().stop();
+                rt.block_on(actor.join());
+            }
+            rt.block_on(async {
+                assert!(a.shutdown(LIMIT).await.complete);
+                assert!(b.shutdown(LIMIT).await.complete);
+            });
         }
 
         /// The threads: one started watchdog per process; dropping it lets a

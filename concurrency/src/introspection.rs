@@ -308,8 +308,7 @@ pub struct MailboxCounts {
 
 /// An actor type's own stall limits (`Actor::STALL`, set with
 /// `#[actor(stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500)))]`).
-/// Each limit left unset uses the watchdog's
-/// [`WatchdogConfig`](crate::introspection::WatchdogConfig) default; `off`
+/// Each limit left unset uses the watchdog's `WatchdogConfig` default; `off`
 /// disables that detector for the type. Read only by the watchdog
 /// (`introspection` feature); a constant, so it costs nothing otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -331,12 +330,14 @@ pub enum Limit<T> {
     Inherit,
     /// This detector does not apply to the type.
     Off,
+    /// This limit, whatever the default.
     At(T),
 }
 
 impl<T: Copy> Limit<T> {
-    /// The limit in force: the type's, else the default.
-    pub fn or(self, default: Option<T>) -> Option<T> {
+    /// The limit in force given the watchdog's `default` (`None`: that
+    /// detector is off): the type's, else the default.
+    pub fn resolve(self, default: Option<T>) -> Option<T> {
         match self {
             Limit::Inherit => default,
             Limit::Off => None,

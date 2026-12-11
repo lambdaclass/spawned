@@ -2,8 +2,12 @@
 
 Status: step 0 merged (#284); step 1 (tier 0, staged 1a-1c) merged; step 2
 done: the `console` tables, listings, snapshots and the wire encoder (2a,
-#325), then tier 1 (2b). Steps 3 (watchdog), 4 (fenced kill, Loom, trace
-events) and 5 (console) remain. Revisions 2 and 3 answer two rounds of
+#325), then tier 1 (2b). Step 3, the report-only watchdog, is implemented
+(#353): D1-D4, rate-limited reports, delivery that never blocks sampling,
+dumps, metrics counters, `check_now`/`check_now_for` and per-type
+`STALL`; the event-sink sessions, per-ChildSpec and per-group overrides, the
+gauges and the per-group starvation labels follow. Steps 4 (fenced kill,
+Loom, trace events) and 5 (console) remain. Revisions 2 and 3 answer two rounds of
 independent reviews (Codex and agy, each round "approve after the listed
 changes"; no P0 remained after round one); see
 [Review resolutions](#review-resolutions). Priority tier 2 of the

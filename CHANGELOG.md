@@ -26,7 +26,8 @@
   Not yet: the fenced kill (step 4) and per-`ChildSpec`/group overrides.
 - Removed the debug-build `WarnOnBlocking` wrapper (a 10 ms per-poll
   `Blocking operation detected` warning on `Backend::Async` actors); the
-  watchdog's D1 replaces it.
+  watchdog's D1 replaces it (with the `introspection` feature and a started
+  watchdog; debug builds no longer warn on their own).
 
 ## 0.9.1 — 2026-12-08
 
