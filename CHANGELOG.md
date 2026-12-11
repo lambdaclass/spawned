@@ -13,7 +13,8 @@
   went over the wall-clock turn budget (`SPAWNED_SIM_TURN_BUDGET`) is
   replayed with the same seed, tape script and exploration plan. It fails if
   the replay overruns too, saying so; otherwise it passes with a warning on
-  stderr (seed, first failure, tape), so a one-off pause of a loaded machine
+  stderr (seed, first failure, and the tape's file under
+  `SPAWNED_SIM_TAPE_DIR` when set), so a one-off pause of a loaded machine
   no longer fails a good run. `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` restores
   failing on the first overrun.
 

@@ -579,15 +579,23 @@ SPAWNED_SIM_TURN_BUDGET=ms sets the budget, 0 disables it)
 The budget is wall-clock time, so a loaded machine can push a turn over it
 once (determinism D10). A run that fails only because of an overrun is
 therefore run again with the same seed, tape script and exploration plan,
-which take the same decisions: if the replay goes over the budget too, the
-run fails as above, with `(confirmed: the replay of the same run went over
-the budget too)` added; if the replay stays within it, the replay's outcome
-is the run's and stderr gets a warning with the seed, the first failure and
-the first run's tape. A handler that really blocks overruns every time, so it
-is still caught; a machine that stays overloaded for both runs can still fail
-one. `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` fails on the first overrun. The poll
-watchdog is not confirmed this way: a poll that never returns cannot be
-replayed.
+which take the same decisions until one of the two runs stops. If the replay
+goes over the budget too, the run fails as above, with `(confirmed: the
+replay of the same run went over the budget too)` added, or, when the replay
+overran on a different turn, with both failures. If the replay stays within
+the budget, the replay's outcome is the run's and stderr gets a warning with
+the seed and the first failure; the first run's tape is written to
+`SPAWNED_SIM_TAPE_DIR` with a replay line when that is set, otherwise the
+warning gives only its length and the seed to rerun. A handler that really
+blocks overruns every time, so it is still caught; a machine that stays
+overloaded for both runs can still fail one.
+`SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` fails on the first overrun
+(`sim::set_turn_budget_confirm` overrides it for runs started from one
+thread). The replay executes the test body a second time, so side effects
+outside the simulated world (files, ports, statics) happen twice. The
+shrinker's candidate runs are confirmed the same way, so shrinking a
+genuinely blocking handler takes about twice as long. The poll watchdog is
+not confirmed this way: a poll that never returns cannot be replayed.
 
 The actor dispatch loop marks each turn (a `#[cfg(spawned_sim)]` guard in
 `tasks/actor/lifecycle.rs`); the executor times only the stretches of a poll that run

@@ -14,7 +14,7 @@ use spawned_concurrency::{
     tasks::{Actor, ActorStart, Context, Handler},
 };
 use spawned_rt::tasks::{sim, SimTest};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 /// Budget used by the in-process tests; the blocking sections run well past
@@ -98,23 +98,46 @@ impl Handler<Chunked> for Worker {
 }
 
 /// Blocks for `OVER` only the first time any run in this process handles it,
-/// as a machine that stalls once would; a replay of the run is clean.
+/// as a machine that stalls once would; a replay of the run is clean. Counts
+/// its executions, so a test can see that the run was replayed.
 struct NapOnce;
 impl Message for NapOnce {
     type Result = ();
 }
-static NAPPED: AtomicBool = AtomicBool::new(false);
+static NAP_ONCE_RUNS: AtomicUsize = AtomicUsize::new(0);
 impl Handler<NapOnce> for Worker {
     async fn handle(
         &mut self,
         _msg: NapOnce,
-        __reply: spawned_concurrency::PendingReply<'_, ()>,
+        reply: spawned_concurrency::PendingReply<'_, ()>,
         _ctx: &Context<Self>,
     ) {
-        if !NAPPED.swap(true, Ordering::SeqCst) {
+        if NAP_ONCE_RUNS.fetch_add(1, Ordering::SeqCst) == 0 {
             std::thread::sleep(OVER);
         }
-        __reply.reply(());
+        reply.reply(());
+    }
+}
+
+/// `NapOnce` for `once_child`, with its own counter, so running the ignored
+/// child in the same process (`--include-ignored`) does not disturb
+/// `overrun_that_the_replay_does_not_repeat_passes`.
+struct ChildNapOnce;
+impl Message for ChildNapOnce {
+    type Result = ();
+}
+static CHILD_NAP_ONCE_RUNS: AtomicUsize = AtomicUsize::new(0);
+impl Handler<ChildNapOnce> for Worker {
+    async fn handle(
+        &mut self,
+        _msg: ChildNapOnce,
+        reply: spawned_concurrency::PendingReply<'_, ()>,
+        _ctx: &Context<Self>,
+    ) {
+        if CHILD_NAP_ONCE_RUNS.fetch_add(1, Ordering::SeqCst) == 0 {
+            std::thread::sleep(OVER);
+        }
+        reply.reply(());
     }
 }
 
@@ -141,6 +164,9 @@ fn run(budget: Option<Duration>, work: Work) -> Option<String> {
             Work::NapOnce => worker.request(NapOnce).await.unwrap(),
         }
     };
+    // Independent of a developer's SPAWNED_SIM_TURN_BUDGET_CONFIRM: these
+    // tests assert on confirmation.
+    sim::set_turn_budget_confirm(Some(true));
     sim::run_once(1, None, &body).failure
 }
 
@@ -186,7 +212,11 @@ fn handler_that_awaits_passes() {
 #[test]
 fn overrun_that_the_replay_does_not_repeat_passes() {
     assert_eq!(run(Some(BUDGET), Work::NapOnce), None);
-    assert!(NAPPED.load(Ordering::SeqCst), "the first run did overrun");
+    assert_eq!(
+        NAP_ONCE_RUNS.load(Ordering::SeqCst),
+        2,
+        "the overrun was detected and the run replayed once"
+    );
 }
 
 #[test]
@@ -215,7 +245,7 @@ fn once_child() {
         .named(env!("CARGO_PKG_NAME"), module_path!(), "once_child")
         .seeds(0..1)
         .run(|_seed| async {
-            Worker.spawn().request(NapOnce).await.unwrap();
+            Worker.spawn().request(ChildNapOnce).await.unwrap();
         });
 }
 
@@ -224,16 +254,21 @@ fn once_child() {
 /// `SPAWNED_SIM_TURN_BUDGET_CONFIRM=0` fails it on the first overrun.
 #[test]
 fn confirmation_warns_and_can_be_disabled() {
-    let child = |confirm: Option<&str>| {
+    let tapes = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("sim-turn-confirm");
+    let child = |confirm: Option<&str>, tape_dir: bool| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
             .args(["once_child", "--exact", "--ignored", "--nocapture"])
             .env("SPAWNED_SIM_SHRINK", "0")
-            .env("SPAWNED_SIM_TAPE_DIR", std::env!("CARGO_TARGET_TMPDIR"))
             .env_remove("SPAWNED_SIM_TURN_BUDGET")
             .env_remove("SPAWNED_SIM_SEED")
             .env_remove("SPAWNED_SIM_TAPE")
             .env_remove("SPAWNED_SIM_STRATEGY");
+        if tape_dir {
+            command.env("SPAWNED_SIM_TAPE_DIR", &tapes);
+        } else {
+            command.env_remove("SPAWNED_SIM_TAPE_DIR");
+        }
         match confirm {
             Some(confirm) => command.env("SPAWNED_SIM_TURN_BUDGET_CONFIRM", confirm),
             None => command.env_remove("SPAWNED_SIM_TURN_BUDGET_CONFIRM"),
@@ -245,19 +280,45 @@ fn confirmation_warns_and_can_be_disabled() {
         )
     };
 
-    let (passed, stderr) = child(None);
+    let (passed, stderr) = child(None, true);
     assert!(passed, "a one-off overrun must pass:\n{stderr}");
     assert!(
         stderr.contains("stayed within it") && stderr.contains("seed 0"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("handling `sim_turn_budget::NapOnce`"),
+        stderr.contains("handling `sim_turn_budget::ChildNapOnce`"),
         "the warning names the first failure: {stderr}"
     );
-    assert!(stderr.contains("# spawned-sim tape v2"), "{stderr}");
+    // The first run's tape goes to a file, not to stderr.
+    assert!(!stderr.contains("# spawned-sim tape v2"), "{stderr}");
+    assert!(
+        stderr.contains("the first run stopped after") && stderr.contains("its tape: "),
+        "{stderr}"
+    );
+    let line = stderr
+        .lines()
+        .find(|l| l.contains("replay tape: SPAWNED_SIM_TAPE="))
+        .unwrap_or_else(|| panic!("no replay line: {stderr}"));
+    let path = line
+        .split("SPAWNED_SIM_TAPE=")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap();
+    let tape = std::fs::read_to_string(path).expect("the first run's tape was written");
+    assert!(tape.starts_with("# spawned-sim tape v2"), "{tape}");
 
-    let (passed, stderr) = child(Some("0"));
+    // Without a tape directory, only its length and how to reproduce it.
+    let (passed, stderr) = child(None, false);
+    assert!(passed, "{stderr}");
+    assert!(
+        stderr.contains("the first run stopped after")
+            && stderr.contains("set SPAWNED_SIM_TAPE_DIR to keep its tape")
+            && stderr.contains("SPAWNED_SIM_SEED=0"),
+        "{stderr}"
+    );
+
+    let (passed, stderr) = child(Some("0"), true);
     assert!(
         !passed,
         "SPAWNED_SIM_TURN_BUDGET_CONFIRM=0 must fail on the first overrun:\n{stderr}"
