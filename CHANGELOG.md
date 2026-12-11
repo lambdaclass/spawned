@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Simulator: `spawned_concurrency::sometimes(condition, "label")` states that a
+  condition must hold in at least one run of a `#[sim_test]` sweep, so a race
+  test that never reaches its race fails instead of passing.
+  `#[sim_test(sometimes = ["label"])]` also requires labels that no run
+  evaluates. Not enforced when the `SPAWNED_SIM_*` sweep variables change the
+  strategy, first seed or number of runs. No effect outside `--cfg spawned_sim`. `exit_signals_sim` and
+  `deferred_sim` now require every ordering they distinguish
+  ([docs](docs/TESTING.md#reaching-the-race-sometimes)).
+
 ## 0.9.1 — 2026-12-08
 
 - Performance: the `tasks` message loop no longer checks for a pending

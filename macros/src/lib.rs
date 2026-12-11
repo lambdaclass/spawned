@@ -244,7 +244,9 @@ pub fn send_handler(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `worker_threads` (used only on Tokio), `seeds = N` (simulation seeds
 /// `0..N`), `explore = "pct:d=3"` (simulation scheduling strategy: `random`,
 /// `pct[:d=D][,k=K]` or `dfs[:bound=B][,depth=N]`) and `iterations = N` (runs
-/// for that strategy). `sim_only` compiles the test only under
+/// for that strategy). `sometimes = ["label", ...]` names conditions that
+/// `spawned_concurrency::sometimes` must see hold in at least one simulated
+/// run. `sim_only` compiles the test only under
 /// `--cfg spawned_sim` (the cfg is evaluated by `spawned-concurrency`, so the
 /// caller needs no `#[cfg]` or `unexpected_cfgs` entry). The expansion goes
 /// through `spawned_concurrency::__private`; `crate = path` names a renamed

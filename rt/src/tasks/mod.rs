@@ -23,7 +23,7 @@ compile_error!(
      RUSTFLAGS=\"--cfg spawned_sim --cfg tokio_unstable\""
 );
 mod sim_test;
-pub use sim_test::{sim_test, SimTest};
+pub use sim_test::{sim_test, sometimes, SimTest};
 
 #[cfg(feature = "fmt-subscriber")]
 use crate::tracing::init_tracing;

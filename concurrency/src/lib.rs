@@ -159,6 +159,9 @@ pub use spawned_rt::time::Instant;
 /// for the options, replay and what the simulator does not model.
 pub use spawned_macros::sim_test;
 
+#[cfg(feature = "async")]
+pub use spawned_rt::tasks::sometimes;
+
 // `#[sim_test(sim_only)]`: the cfg is evaluated here, in a crate that
 // declares it, so callers need no `unexpected_cfgs` configuration.
 #[cfg(spawned_sim)]
