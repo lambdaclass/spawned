@@ -469,6 +469,33 @@ impl SystemInner {
     fn groups(&self) -> Vec<Arc<GroupInner>> {
         lock(&self.state).groups.clone()
     }
+    /// The async runtimes of this system's async and pinned groups for the
+    /// watchdog's starvation probes: `(group, shard, runtime)`, with `shard`
+    /// `None` for a one-runtime group. Groups whose runtime teardown has
+    /// completed (retired by a finished shutdown) are left out; groups still
+    /// draining are kept. `None` when the system's state is locked (the
+    /// watchdog never waits).
+    #[cfg(all(feature = "introspection", not(spawned_sim)))]
+    pub(crate) fn try_async_runtimes(&self) -> Option<Vec<(String, Option<usize>, Handle)>> {
+        let groups = match self.state.try_lock() {
+            Ok(state) => state.groups.clone(),
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner().groups.clone(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let mut runtimes = Vec::new();
+        for group in groups {
+            if matches!(group.profile, ExecutionProfile::ThreadPool { .. }) || *group.done.borrow()
+            {
+                continue;
+            }
+            let shards = group.shard_count();
+            for target in 0..shards {
+                let shard = (shards > 1).then_some(target);
+                runtimes.push((group.name.clone(), shard, group.handle(target)));
+            }
+        }
+        Some(runtimes)
+    }
     /// Groups, then root supervisors, each read with no system lock held.
     pub(crate) fn snapshot(&self) -> crate::introspection::SystemSnapshot {
         let (groups, units) = {

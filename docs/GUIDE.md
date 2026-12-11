@@ -1789,6 +1789,48 @@ of it is compiled. The old `diagnostics` feature is now an alias of
 `introspection` (its `ShutdownReport` message type and turn age read the
 same slot).
 
+**The stall watchdog.** With `introspection`, a watchdog on its own OS
+threads reports what is stuck while it is stuck, as `spawned::stall`
+WARN events:
+
+```rust
+use spawned_concurrency::introspection::{Watchdog, WatchdogConfig};
+use std::time::Duration;
+
+// Keep it alive: dropping it stops sampling.
+let watchdog = Watchdog::start(
+    WatchdogConfig::new()
+        .long_turn(Some(Duration::from_secs(10)))    // D2: any turn or hook
+        .long_poll(Some(Duration::from_millis(100))) // D1: one poll on a shared async worker
+        .long_mailbox(Some((10_000, 1_000)))         // D4: report at 10k queued, clear at 1k
+        .starvation(Some(Duration::from_millis(250))), // D3: a runtime too busy to run a probe
+)?;
+```
+
+These are the defaults. Every async and pinned group of a live
+`ActorSystem` is probed for starvation until a completed shutdown retires
+it; add other runtimes with `watchdog.probe_runtime(handle, "name")`. A
+runtime is probed and reported once, however many groups or names share it.
+Each stall is reported at its threshold, at 2x and 4x (a long mailbox at
+2x and 4x its `enable` length) and once when it ends, naming the actor, its label,
+the activity, the message type and its group; `dump_dir` also writes the
+process snapshot as JSON (at most once a second, the newest 16 kept), and
+with `metrics` the `spawned_watchdog_*_total` counters count reports. A
+`tracing` subscriber that blocks never stops sampling: reports past
+`report_capacity` are dropped and counted in `watchdog.stats()`. It only
+reports: nothing is stopped (an opt-in kill is a later release).
+
+A type sets its own limits; unset ones use the watchdog's:
+
+```rust
+#[actor(protocol = ChainProtocol, stall(long_turn = "3s", long_poll = "off"))]
+impl BlockChain { /* ... */ }
+```
+
+In tests, `Watchdog::manual(config)` has no threads and samples on
+`check_now()`; under the simulator it runs on virtual time and leaves the
+schedule unchanged.
+
 Label actors that exist in large numbers so operators can tell them apart:
 
 ```rust

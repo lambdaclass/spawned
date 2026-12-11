@@ -167,6 +167,9 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     // `inspect` (through `Inspect`) or `inspect = debug` (the `Debug` form):
     // `Actor::FORMAT_STATUS` for `get_status`.
     let mut inspect: Option<Option<Ident>> = None;
+    // `stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500))`:
+    // `Actor::STALL` for the watchdog.
+    let mut stall: Option<proc_macro2::TokenStream> = None;
     let bridge_traits: Vec<Ident> = if attr.is_empty() {
         Vec::new()
     } else {
@@ -214,6 +217,13 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     if inspect.replace(how).is_some() {
                         return Err(syn::Error::new(key.span(), "`inspect` given twice"));
                     }
+                } else if key == "stall" {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    let limits = parse_stall(&content)?;
+                    if stall.replace(limits).is_some() {
+                        return Err(syn::Error::new(key.span(), "`stall` given twice"));
+                    }
                 } else if key == "allow_shared_state" {
                     allow_shared_state = true;
                 } else if key == "allow_panic_abort" {
@@ -222,7 +232,7 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
                     return Err(syn::Error::new(
                         key.span(),
                         "unknown parameter, expected `protocol`, `max_outstanding`, \
-                         `max_native_jobs`, `inspect`, `allow_shared_state` or \
+                         `max_native_jobs`, `inspect`, `stall`, `allow_shared_state` or \
                          `allow_panic_abort`",
                     ));
                 } else if input.peek(syn::Token![=]) {
@@ -785,7 +795,12 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
         let has_stopped = stopped_method
             .is_some()
             .then(|| quote! { const HAS_STOPPED: bool = true; });
-        quote! { #outstanding #native #format_status #has_stopped }
+        let stall = stall.map(|limits| {
+            quote! {
+                const STALL: spawned_concurrency::introspection::StallLimits = #limits;
+            }
+        });
+        quote! { #outstanding #native #format_status #has_stopped #stall }
     };
 
     let actor_impl = quote! {
@@ -845,4 +860,112 @@ fn respan(tokens: proc_macro2::TokenStream, span: proc_macro2::Span) -> proc_mac
             tree
         })
         .collect()
+}
+
+/// The inside of `stall(...)`: `long_turn` and `long_poll` take a duration
+/// string (`"250ms"`, `"3s"`, `"2m"`) or `"off"`; `long_mailbox` takes
+/// `(enable, disable)` or `"off"`.
+fn parse_stall(input: syn::parse::ParseStream) -> syn::Result<proc_macro2::TokenStream> {
+    let limits = quote! { spawned_concurrency::introspection::StallLimits };
+    let limit = quote! { spawned_concurrency::introspection::Limit };
+    let mut out = quote! { #limits::INHERIT };
+    let mut given: Vec<String> = Vec::new();
+    while !input.is_empty() {
+        let key: Ident = input.parse()?;
+        let name = key.to_string();
+        if given.contains(&name) {
+            return Err(syn::Error::new(key.span(), format!("`{name}` given twice")));
+        }
+        let _: syn::Token![=] = input.parse()?;
+        match name.as_str() {
+            "long_turn" | "long_poll" => {
+                let text: syn::LitStr = input.parse()?;
+                let value =
+                    match parse_duration_ms(&text.value()) {
+                        Some(None) => quote! { #limit::Off },
+                        Some(Some(ms)) => quote! {
+                            #limit::At(::core::time::Duration::from_millis(#ms))
+                        },
+                        None => return Err(syn::Error::new(
+                            text.span(),
+                            "expected a duration such as \"250ms\", \"3s\" or \"2m\", or \"off\"",
+                        )),
+                    };
+                let setter = Ident::new(&name, key.span());
+                out = quote! { #out.#setter(#value) };
+            }
+            "long_mailbox" => {
+                let value = if input.peek(syn::LitStr) {
+                    let text: syn::LitStr = input.parse()?;
+                    if text.value() != "off" {
+                        return Err(syn::Error::new(
+                            text.span(),
+                            "expected `(enable, disable)` or \"off\"",
+                        ));
+                    }
+                    quote! { #limit::Off }
+                } else {
+                    let content;
+                    syn::parenthesized!(content in input);
+                    let enable: syn::LitInt = content.parse()?;
+                    let _: syn::Token![,] = content.parse()?;
+                    let disable: syn::LitInt = content.parse()?;
+                    let (e, d): (u64, u64) = (enable.base10_parse()?, disable.base10_parse()?);
+                    if d >= e || e == 0 {
+                        return Err(syn::Error::new(
+                            if e == 0 { enable.span() } else { disable.span() },
+                            "`long_mailbox = (enable, disable)` needs 0 < enable and disable < enable",
+                        ));
+                    }
+                    quote! { #limit::At((#e, #d)) }
+                };
+                out = quote! { #out.long_mailbox(#value) };
+            }
+            _ => {
+                return Err(syn::Error::new(
+                    key.span(),
+                    "unknown stall limit, expected `long_turn`, `long_poll` or `long_mailbox`",
+                ))
+            }
+        }
+        given.push(name);
+        if !input.is_empty() {
+            let _: syn::Token![,] = input.parse()?;
+        }
+    }
+    Ok(out)
+}
+
+/// `"off"` is `Some(None)`; a positive duration in ms, `s` or `m` is its
+/// milliseconds; anything else `None`.
+fn parse_duration_ms(text: &str) -> Option<Option<u64>> {
+    if text == "off" {
+        return Some(None);
+    }
+    let (number, scale) = if let Some(n) = text.strip_suffix("ms") {
+        (n, 1)
+    } else if let Some(n) = text.strip_suffix('s') {
+        (n, 1_000)
+    } else {
+        (text.strip_suffix('m')?, 60_000)
+    };
+    let value: u64 = number.trim().parse().ok()?;
+    let ms = value.checked_mul(scale)?;
+    (ms > 0).then_some(Some(ms))
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::parse_duration_ms;
+
+    #[test]
+    fn durations_parse_or_refuse() {
+        assert_eq!(parse_duration_ms("off"), Some(None));
+        assert_eq!(parse_duration_ms("250ms"), Some(Some(250)));
+        assert_eq!(parse_duration_ms("3s"), Some(Some(3000)));
+        assert_eq!(parse_duration_ms("2m"), Some(Some(120_000)));
+        assert_eq!(parse_duration_ms("0s"), None);
+        assert_eq!(parse_duration_ms("3h"), None);
+        assert_eq!(parse_duration_ms("fast"), None);
+    }
 }

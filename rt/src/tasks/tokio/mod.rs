@@ -6,7 +6,7 @@ pub use tokio::sync::watch;
 pub use tokio::task::{AbortHandle, JoinError, JoinSet};
 pub use tokio::time::MissedTickBehavior;
 pub use tokio::{
-    runtime::{Handle, Runtime, RuntimeFlavor},
+    runtime::{Handle, Id as RuntimeId, Runtime, RuntimeFlavor},
     task::{
         block_in_place, id as task_id, spawn, spawn_blocking, unconstrained, yield_now, JoinHandle,
     },

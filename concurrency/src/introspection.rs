@@ -41,9 +41,14 @@ pub(crate) mod activity;
 /// The process-wide actor and system tables.
 #[cfg(any(feature = "console", feature = "introspection"))]
 pub(crate) mod table;
+/// The stall watchdog (tier 1).
+#[cfg(feature = "introspection")]
+mod watchdog;
 /// The JSON wire form.
 #[cfg(any(feature = "console", feature = "introspection"))]
 mod wire;
+#[cfg(feature = "introspection")]
+pub use watchdog::*;
 
 /// An instance's tier 1 slot, shared by its mailbox and its metadata; `()`
 /// without the `introspection` feature.
@@ -298,6 +303,77 @@ pub struct MailboxCounts {
 }
 
 // ---------------------------------------------------------------------------
+// Stall limits (read only by the watchdog)
+// ---------------------------------------------------------------------------
+
+/// An actor type's own stall limits (`Actor::STALL`, set with
+/// `#[actor(stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500)))]`).
+/// Each limit left unset uses the watchdog's `WatchdogConfig` default; `off`
+/// disables that detector for the type. Read only by the watchdog
+/// (`introspection` feature); a constant, so it costs nothing otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StallLimits {
+    /// D2: one activity (turn, hook or status turn) open this long.
+    pub long_turn: Limit<Duration>,
+    /// D1: one poll of an async activity this long (shared async workers only).
+    pub long_poll: Limit<Duration>,
+    /// D4: report at `enable` queued messages, clear at `disable`.
+    pub long_mailbox: Limit<(u64, u64)>,
+}
+
+/// One stall limit of an actor type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Limit<T> {
+    /// The watchdog's default.
+    Inherit,
+    /// This detector does not apply to the type.
+    Off,
+    /// This limit, whatever the default.
+    At(T),
+}
+
+impl<T: Copy> Limit<T> {
+    /// The limit in force given the watchdog's `default` (`None`: that
+    /// detector is off): the type's, else the default.
+    pub fn resolve(self, default: Option<T>) -> Option<T> {
+        match self {
+            Limit::Inherit => default,
+            Limit::Off => None,
+            Limit::At(value) => Some(value),
+        }
+    }
+}
+
+impl StallLimits {
+    /// Every limit from the watchdog's defaults.
+    pub const INHERIT: Self = Self {
+        long_turn: Limit::Inherit,
+        long_poll: Limit::Inherit,
+        long_mailbox: Limit::Inherit,
+    };
+    pub const fn long_turn(mut self, limit: Limit<Duration>) -> Self {
+        self.long_turn = limit;
+        self
+    }
+    pub const fn long_poll(mut self, limit: Limit<Duration>) -> Self {
+        self.long_poll = limit;
+        self
+    }
+    pub const fn long_mailbox(mut self, limit: Limit<(u64, u64)>) -> Self {
+        self.long_mailbox = limit;
+        self
+    }
+}
+
+impl Default for StallLimits {
+    fn default() -> Self {
+        Self::INHERIT
+    }
+}
+
+// ---------------------------------------------------------------------------
 // State and status (`sys:get_state`, `sys:get_status`)
 // ---------------------------------------------------------------------------
 
@@ -472,6 +548,9 @@ pub(crate) struct Meta {
     /// Tier 1: the run loop's activity and the mailbox counters.
     #[cfg(feature = "introspection")]
     activity: activity::Slot,
+    /// The actor type's `STALL` (read by the watchdog).
+    #[cfg(feature = "introspection")]
+    stall: StallLimits,
 }
 
 impl Meta {
@@ -488,7 +567,27 @@ impl Meta {
             scope: OnceLock::new(),
             #[cfg(feature = "introspection")]
             activity,
+            #[cfg(feature = "introspection")]
+            stall: StallLimits::INHERIT,
         }
+    }
+
+    /// The actor type's stall limits (`Actor::STALL`).
+    pub(crate) fn with_stall(self, stall: StallLimits) -> Self {
+        #[cfg(feature = "introspection")]
+        {
+            Self { stall, ..self }
+        }
+        #[cfg(not(feature = "introspection"))]
+        {
+            let _ = stall;
+            self
+        }
+    }
+
+    #[cfg(feature = "introspection")]
+    pub(crate) fn stall(&self) -> StallLimits {
+        self.stall
     }
 
     /// The instance's activity slot for the run loop.

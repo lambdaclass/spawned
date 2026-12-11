@@ -8,7 +8,7 @@ repository.workspace = true
 
 [dependencies]
 # Only what spawned uses: no fs, net, process or io-util for downstream users.
-tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "sync", "time", "signal", "macros"] }
+tokio = { version = "1.49", optional = true, features = ["rt", "rt-multi-thread", "sync", "time", "signal", "macros"] }
 tokio-util = { version = "0.7.15", optional = true }
 tokio-stream = { version = "0.1.17", optional = true, features = ["sync"] }
 ctrlc = "3.4"

@@ -111,6 +111,11 @@ pub trait Actor: Send + Sized + 'static {
     /// `#[actor(inspect = debug)]` (its `Debug` form).
     const FORMAT_STATUS: Option<fn(&Self) -> String> = None;
 
+    /// This type's stall limits for the watchdog (`introspection` feature),
+    /// set with `#[actor(stall(...))]`; unset limits use the watchdog's
+    /// defaults. Overridden per `ChildSpec` or group in a later release.
+    const STALL: crate::introspection::StallLimits = crate::introspection::StallLimits::INHERIT;
+
     /// Initialisation, before any message (OTP `init/1`). Returns `()`,
     /// `Result<(), E>`, `Result<Init<Self>, E>` or [`Init<Self>`]: ready, a
     /// continuation, an error, a stop or ignore. The waiting starts
@@ -353,7 +358,8 @@ fn test_context<A: Actor>(
             std::any::type_name::<A>(),
             crate::introspection::Host::Async,
             tx.activity(),
-        ),
+        )
+        .with_stall(A::STALL),
     );
     let ctx = Context {
         shared: Arc::new(ActorShared {
@@ -426,50 +432,6 @@ where
         }
     });
     join_handle
-}
-
-// ---------------------------------------------------------------------------
-// WarnOnBlocking (debug only)
-// ---------------------------------------------------------------------------
-
-#[cfg(debug_assertions)]
-mod warn_on_block {
-    use super::*;
-    use std::time::Instant;
-    use tracing::warn;
-
-    pin_project_lite::pin_project! {
-        pub struct WarnOnBlocking<F: Future>{
-            #[pin]
-            inner: F
-        }
-    }
-
-    impl<F: Future> WarnOnBlocking<F> {
-        pub fn new(inner: F) -> Self {
-            Self { inner }
-        }
-    }
-
-    impl<F: Future> Future for WarnOnBlocking<F> {
-        type Output = F::Output;
-
-        fn poll(
-            self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<Self::Output> {
-            let type_id = std::any::type_name::<F>();
-            let task_id = rt::task_id();
-            let this = self.project();
-            let now = Instant::now();
-            let res = this.inner.poll(cx);
-            let elapsed = now.elapsed();
-            if elapsed > Duration::from_millis(10) {
-                warn!(task = ?task_id, future = ?type_id, elapsed = ?elapsed, "Blocking operation detected");
-            }
-            res
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
