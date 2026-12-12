@@ -1107,9 +1107,9 @@ remaining differences of the exit-signal design are listed in
 - Rank 19, propagated deadlines: queued work can expire before dispatch (R4).
 
 - 0.9, introspection ([introspection.md](introspection.md)): section 13
-  holds I1, I2, I3, I4, I5, I6, I7, I8 (the report-only watchdog), I10
-  (crash and supervisor reports) and I11 so far; the rest (the fenced kill,
-  the console) join it step by step. L3 and L5 are unchanged (nothing preempts a turn); R4
+  holds I1, I2, I3, I4, I5, I6, I7, I8 (the watchdog's detection), I9 (its
+  fenced kill), I10 (crash and supervisor reports) and I11 so far; the rest
+  (the console) join it step by step. L3 and L5 are unchanged (nothing preempts a turn); R4
   has one exception (I4): a status request whose caller gave up before
   dispatch is not run.
 
@@ -1121,8 +1121,8 @@ Design: [introspection.md](introspection.md). Tier 0 is implemented (0.9
 step 1): `info()`, labels, crash and supervisor reports, the status turn
 and supervision trees; listings and snapshots (step 2a); tier 1, the
 `introspection` feature (turn ids, message types, ages, mailbox counters;
-step 2b); the report-only stall watchdog (step 3, I8). The fenced kill and
-the console are later steps; their guarantees (I9, I12, I13) are listed in
+step 2b); the stall watchdog (step 3, I8) and its fenced kill (step 4,
+I9). The console is a later step; its guarantees (I12, I13) are listed in
 the design and enter this section with their code. L3, L5, M1, M2, R1 and R3 are unchanged; R4 has one
 exception (I4).
 
@@ -1339,10 +1339,26 @@ reported for a stall observed for less than its threshold; durations are
 the watchdog's own observation, never the coarse stamp. Each stall reports
 at 1x, 2x and 4x (D4: 1x, 2x and 4x `enable` queued) and once when it
 ends. Sampling continues while delivery
-is blocked; reports beyond the channel are dropped and counted. Reports
-change nothing (no kill in this step), and under the simulator `check_now`
+is blocked; reports beyond the channel are dropped and counted. Without
+`kill_after` reports change nothing, and under the simulator `check_now`
 leaves the decision tape unchanged. Checked by `stall_watchdog`,
 `stall_watchdog_delivery`.
+
+**I9. Fenced kill.** With `kill_after` (off by default; per type with
+`StallLimits::kill_after`), the watchdog kills an activity it has itself
+seen open for `kill_after` (D2 only). The kill commits only on the open
+activity it observed (one CAS on the activity word); a failed commit has no
+effect (`kill_skipped`). A commit before D makes the final reason `Killed`
+however the activity ends (return; a panic in `started()`, a handler or
+`stopped()`; a status turn's end; the runtime drop); nothing is dispatched
+after it; `stopped()` is never decided after a commit, and one already
+running finishes (L3: nothing is preempted); no commit after D. Under the
+simulator a kill-capable check replays identically for the same seed.
+Checked by `Introspection!NoChargeFinishedTurn`, `!CommitOnOpen`,
+`!KillDominates`, `!NoDispatchAfterStop`, `!KillSkipsStopped`,
+`!NoCommitAfterD`; the trace mapping of the CAS and the record
+(`watchdog_kill_trace`, recorded-trace controls); `activity_slot_loom`;
+`watchdog_kill` and the per-end unit tests (`introspection::kill_tests`).
 
 [start_contract]: ../../concurrency/tests/start_contract.rs
 [start_scope]: ../../concurrency/tests/start_scope.rs

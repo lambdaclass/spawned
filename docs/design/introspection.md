@@ -6,8 +6,12 @@ done: the `console` tables, listings, snapshots and the wire encoder (2a,
 (#353): D1-D4, rate-limited reports, delivery that never blocks sampling,
 dumps, metrics counters, `check_now`/`check_now_for` and per-type
 `STALL`; the event-sink sessions, per-ChildSpec and per-group overrides, the
-gauges and the per-group starvation labels follow. Steps 4 (fenced kill,
-Loom, trace events) and 5 (console) remain. Revisions 2 and 3 answer two rounds of
+gauges and the per-group starvation labels follow. Step 4, the fenced
+kill, is implemented: the CAS on the activity word, every end consuming the
+bit, `kill_after` (config, per type, macro), the reports and counters,
+the Loom model (`activity_slot_loom`) and the trace events mapped to
+`Introspection.tla` (see "Step 4 as built" for the deviations). Step 5
+(console) remains. Revisions 2 and 3 answer two rounds of
 independent reviews (Codex and agy, each round "approve after the listed
 changes"; no P0 remained after round one); see
 [Review resolutions](#review-resolutions). Priority tier 2 of the
@@ -507,6 +511,35 @@ loaded separately, is checked by Loom (`activity_slot_loom`, test plan).
 
 Trace instrumentation (below) records the CAS and the kill record as separate
 events, never in one critical section, so the race stays observable.
+
+**Step 4 as built.** The protocol is as above; where the code differs from
+the text of this design:
+
+- *No `check_now_with(cfg)`.* `check_now()` is kill-capable when the
+  watchdog's config (or a type's `STALL`) sets `kill_after`; a report-only
+  watchdog stays neutral. The simulator test is `kill_check_replays`.
+- *`kill_after` is independent of `long_turn`.* A due kill is tried once
+  per observed activity (turn id and kind), whether or not D2 reported it;
+  the report is `kill_committed` or `kill_skipped` and is not repeated.
+- *The end swaps' trace steps.* The swap that consumes the bit is in the
+  same trace step as the end it belongs to: `End` and `Panic` of a turn,
+  `StartEnd`/`StartPanic` (the swap of `started()` moved into the startup
+  decision's step, so a kill committed until then is the decision's),
+  `HookEnd`/`HookPanic`. The runtime drop's swap is its own step (`Drop`),
+  no longer in D's. A ready `started()` that a kill ended records its
+  `Exit skip` in the decision's step. The watchdog's `Observe` is a silent
+  step taken right before its `Cas`.
+- *Where the record runs.* The watchdog records `Killed` itself (after a
+  successful CAS, `link::kill_request`: the exit-request lock, the stop
+  wake, abandoned start waits); an end swap that finds the bit records it
+  again through the same idempotent path, so whichever runs first wins.
+- *Tests.* Integration tests are in `tests/watchdog_kill.rs` (tasks on
+  every backend, threads, sim), CAS-only unit tests per end in
+  `introspection/kill_tests.rs`, recorded traces in
+  `tests/watchdog_kill_trace.rs`. Not yet: the DFS simulator test
+  `fenced_kill_races_turn_end`, the fuzzer's `WatchdogCheck { kill_after_ms }`,
+  an ordinary kill between the drop swap and D, and per-ChildSpec/group
+  `kill_after` overrides.
 
 ## Cost table
 

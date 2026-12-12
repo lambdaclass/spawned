@@ -1817,19 +1817,46 @@ the activity, the message type and its group; `dump_dir` also writes the
 process snapshot as JSON (at most once a second, the newest 16 kept), and
 with `metrics` the `spawned_watchdog_*_total` counters count reports. A
 `tracing` subscriber that blocks never stops sampling: reports past
-`report_capacity` are dropped and counted in `watchdog.stats()`. It only
-reports: nothing is stopped (an opt-in kill is a later release).
+`report_capacity` are dropped and counted in `watchdog.stats()`. By
+default it only reports: nothing is stopped.
+
+**The fenced kill (opt-in).** With `kill_after`, an actor whose turn or
+hook the watchdog has seen open for that long is killed (`Killed`):
+
+```rust
+let watchdog = Watchdog::start(
+    WatchdogConfig::new().kill_after(Some(Duration::from_secs(30))),
+)?;
+```
+
+Only long turns are killed (a long poll can be legitimate CPU work), and
+the age is the watchdog's own observation. The kill is fenced to the exact
+activity it observed: if that turn ended or a new one began in between,
+nothing happens and the report says `kill_skipped`; otherwise it says
+`kill_committed`. Spawned cannot preempt Rust code, so a committed kill
+takes effect when the wedged turn returns (or panics, or its runtime is
+dropped): the final reason is then `Killed` whatever the turn did,
+nothing queued is handled, `stopped()` is skipped (a `stopped()` already
+running finishes), and links, monitors and supervisors see `Killed`, so a
+supervisor restarts the child as usual. A turn blocked forever is
+reported but not freed; isolate such work instead. `watchdog.stats()`
+counts kills, and with `metrics` `spawned_watchdog_kills_total` and
+`spawned_watchdog_kills_skipped_total` do.
 
 A type sets its own limits; unset ones use the watchdog's:
 
 ```rust
-#[actor(protocol = ChainProtocol, stall(long_turn = "3s", long_poll = "off"))]
+#[actor(protocol = ChainProtocol, stall(long_turn = "3s", long_poll = "off", kill_after = "off"))]
 impl BlockChain { /* ... */ }
 ```
 
+`kill_after = "30s"` opts one type into the kill under a watchdog that
+does not kill; `kill_after = "off"` keeps a type out of it.
+
 In tests, `Watchdog::manual(config)` has no threads and samples on
 `check_now()`; under the simulator it runs on virtual time and leaves the
-schedule unchanged.
+schedule unchanged (a check that kills changes the run, and replays
+identically for the same seed).
 
 Label actors that exist in large numbers so operators can tell them apart:
 
