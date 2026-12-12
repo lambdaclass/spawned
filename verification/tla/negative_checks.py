@@ -605,6 +605,65 @@ def introspection_trace_controls(traces, tlc):
     require_rejected(by_name["introspection_kill_during_stopped"], wrong_reason,
                      "a kill during stopped() not the final reason", tlc)
 
+    # The watchdog's fenced kill (design step 4).
+    wedged = by_name["introspection_fenced_kill_of_a_wedged_turn"]
+
+    def cas_on_a_closed_word(events):
+        # The CAS reported committed after the turn it observed ended.
+        cas = events.pop(at(events, "Cas", "ok"))
+        events.insert(at(events, "End", "msg") + 1, cas)
+    require_rejected(wedged, cas_on_a_closed_word, "a fenced kill committed on a closed word", tlc)
+
+    def failed_cas_kills(events):
+        # A failed CAS still records the kill.
+        events[at(events, "Cas", "ok")]["x"] = "fail"
+    require_rejected(wedged, failed_cas_kills, "a failed CAS that still kills", tlc)
+
+    def commit_after_death(events):
+        # The commit and its record after D.
+        cas = events.pop(at(events, "Cas", "ok"))
+        record = events.pop(at(events, "Record"))
+        die = at(events, "Die")
+        events[die + 1:die + 1] = [cas, record]
+    require_rejected(wedged, commit_after_death, "a fenced kill committed after D", tlc)
+
+    def lost_bit_runs_stopped(events):
+        # The record is lost and the end ignores the bit: stopped() runs.
+        events.pop(at(events, "Record"))
+        exit_at = at(events, "Exit", "skip")
+        events[exit_at]["x"] = "run"
+        events[exit_at + 1:exit_at + 1] = [{"a": "HookBegin", "x": ""},
+                                           {"a": "HookEnd", "x": ""}]
+    require_rejected(wedged, lost_bit_runs_stopped,
+                     "stopped() begun after a commit whose bit no end consumed", tlc)
+
+    def record_after_next_dispatch(events):
+        # The record moved after a later dispatch (nothing may dispatch).
+        record = events.pop(at(events, "Record"))
+        end = at(events, "End", "msg")
+        events[end + 1:end + 1] = [{"a": "Send", "x": "queued"},
+                                   {"a": "Dispatch", "x": "msg"}, record]
+    require_rejected(wedged, record_after_next_dispatch,
+                     "a dispatch after the end of a committed activity", tlc)
+
+    for name, label in [("introspection_fenced_kill_then_handler_panic", "handler"),
+                        ("introspection_fenced_kill_then_panic_in_started", "started()"),
+                        ("introspection_fenced_kill_then_panic_in_stopped", "stopped()")]:
+        def panic_over_kill(events):
+            # A panic after the commit wins over the kill.
+            events[at(events, "Die")]["x"] = "Panic"
+        require_rejected(by_name[name], panic_over_kill,
+                         f"a panic in {label} after a commit over Killed", tlc)
+
+    def started_kill_runs_stopped(events):
+        # A kill during started(): stopped() run anyway.
+        exit_at = at(events, "Exit", "skip")
+        events[exit_at]["x"] = "run"
+        events[exit_at + 1:exit_at + 1] = [{"a": "HookBegin", "x": ""},
+                                           {"a": "HookEnd", "x": ""}]
+    require_rejected(by_name["introspection_fenced_kill_during_started"],
+                     started_kill_runs_stopped, "stopped() run after a kill in started()", tlc)
+
 
 def disposal_trace_controls(traces, tlc, directory):
     """Disposal traces Disposal.tla must reject: edits of recorded traces,

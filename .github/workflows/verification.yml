@@ -82,6 +82,12 @@ jobs:
         env:
           LIFECYCLE_TRACE_DIR: ${{ github.workspace }}/lifecycle-traces
         run: cargo test --locked -p spawned-concurrency --features lifecycle-trace,failpoints --test supervision_trace --test cohort_trace --test tree_trace --test nested_supervision --test coverage_trace --test job_trace --test reply_trace --test disposal_trace --test lifecycle_trace --test start_trace --test coordinator_trace --test introspection_trace
+      # The watchdog's fenced kill needs the `introspection` feature (the
+      # activity word); its traces join the same directory.
+      - name: Record fenced-kill traces
+        env:
+          LIFECYCLE_TRACE_DIR: ${{ github.workspace }}/lifecycle-traces
+        run: cargo test --locked -p spawned-concurrency --features lifecycle-trace,introspection --test watchdog_kill_trace
       - name: Validate traces and negative controls
         run: nix run .#check-tla -- --traces-only lifecycle-traces --negative-controls
       # Which model actions, projected states and transitions the recorded
@@ -193,7 +199,7 @@ jobs:
       - name: Loom-checked cores synchronize only through their shim
         env:
           RUSTFLAGS: --cfg spawned_scheduler_loom
-        run: cargo clippy --locked -p spawned-concurrency --no-default-features --test mailbox_admission_loom --test reply_slot_loom --test registry_turn_loom --test job_core_loom --test link_fence_loom --test stop_token_loom --test start_commit_loom -- -A clippy::all
+        run: cargo clippy --locked -p spawned-concurrency --no-default-features --test mailbox_admission_loom --test reply_slot_loom --test registry_turn_loom --test job_core_loom --test link_fence_loom --test stop_token_loom --test start_commit_loom --test activity_slot_loom -- -A clippy::all
       - name: Model-check the production mailbox admission algorithm
         env:
           RUSTFLAGS: --cfg spawned_scheduler_loom
@@ -201,7 +207,7 @@ jobs:
       - name: Model-check the reply slot, job core, link table, monitor fence and start commits
         env:
           RUSTFLAGS: --cfg spawned_scheduler_loom
-        run: cargo test --locked --release -p spawned-concurrency --no-default-features --test reply_slot_loom --test registry_turn_loom --test job_core_loom --test link_fence_loom --test stop_token_loom --test start_commit_loom
+        run: cargo test --locked --release -p spawned-concurrency --no-default-features --test reply_slot_loom --test registry_turn_loom --test job_core_loom --test link_fence_loom --test stop_token_loom --test start_commit_loom --test activity_slot_loom
       - name: Check deferred-token ownership assertions under Loom
         env:
           RUSTFLAGS: --cfg spawned_scheduler_loom -C debug-assertions=yes
