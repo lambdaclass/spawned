@@ -540,27 +540,39 @@ the text of this design:
   `Exit skip` in the decision's step. Each kill-capable read of the word is
   its own trace step (`Observe`, the model's action), so a trace where the
   turn ends between the read and the CAS (`End`, then `Cas fail`) replays.
+  The model has one watchdog: the first watchdog to record an event claims
+  a traced actor's log, and another watchdog's `Observe`, `Cas` or `Record`
+  is recorded as `other`, which the trace spec rejects (a trace with two
+  kill-capable watchdogs is outside the model, never silently accepted).
 - *Panics end the activity before their diagnostics.* A panicked turn,
   `started()` or `stopped()` ends its activity (and records the panic, or
   the kill that dominates it) before the payload's destructor and the
   subscriber run, so a kill cannot commit on an activity that already
-  unwound and turn `Panic` into `Killed`.
+  unwound and turn `Panic` into `Killed`. A kill consumed by that end is
+  recorded at once but notified only after the payload is disposed and
+  the diagnostics have run (no user waker runs while the payload is
+  unguarded).
 - *Record and notification are separate.* The watchdog records `Killed`
   itself after a successful CAS (`link::kill_record`: the exit-request
   lock); an end swap that finds the bit records it through the same
   idempotent path, so whichever runs first wins. The notification (the
   stop wake, which may run wakers registered through `ctx.stopping()`, and
   the abandoned start waits) never runs under the sampler lock or inside a
-  trace step: `check_now` runs it on the caller's thread after the lock, a
-  started watchdog on a short-lived thread (never the sampling thread, so
-  a blocking waker stalls neither sampling nor the watchdog's drop), the
-  run loop after its step, and the runtime drop's swap after the death
-  point's discharge (every caller answered first).
+  trace step, and each is guarded against a panic. The watchdog runs each
+  notice on a short-lived thread of its own (never the sampling thread or
+  `check_now`'s caller), so a waker that blocks holds back neither
+  sampling, the watchdog's drop nor another actor's notice; the threads
+  are bounded by the kills (one per committed kill, each activity killed
+  at most once), and a notice whose thread cannot be spawned runs inline.
+  Under the simulator the notices run inline in `ActorId` order. The run
+  loop notifies after its step, and the runtime drop's swap after the
+  death point's discharge (every caller answered first).
 - *Tests.* Integration tests are in `tests/watchdog_kill.rs` (tasks on
   every backend, threads, sim), CAS-only unit tests per end in
   `introspection/kill_tests.rs`, recorded traces in
   `tests/watchdog_kill_trace.rs` (with `failpoints`, the site
-  `watchdog.before_cas` makes the end swap win). Not yet: the DFS simulator test
+  `watchdog.before_cas` holds the CAS until the observed activity has
+  ended, a bounded handshake, so the end swap wins). Not yet: the DFS simulator test
   `fenced_kill_races_turn_end`, the fuzzer's `WatchdogCheck { kill_after_ms }`,
   an ordinary kill between the drop swap and D, and per-ChildSpec/group
   `kill_after` overrides.

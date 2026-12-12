@@ -26,12 +26,14 @@
   same seed (I12). Eligibility is the watchdog's own observation between
   two reads, never a pass's start; a saturated turn id is never killed. A
   kill's notification (the stop wake, which may run `ctx.stopping()`
-  wakers) never runs under the sampler lock or on the sampling thread, and
-  after a runtime drop only once every caller is answered. A panic ends its
+  wakers) is guarded, runs on its own short-lived thread (never under the
+  sampler lock, on the sampling thread or behind another actor's notice),
+  after a panic only once its payload is disposed, and after a runtime
+  drop only once every caller is answered. A panic ends its
   activity before the payload drops or the subscriber logs. Checked by a
   Loom model of the activity word (`activity_slot_loom`), the
   `Introspection.tla` trace mapping of the observation, the CAS and the
-  record (`watchdog_kill_trace`, twelve recorded-trace controls) and
+  record (`watchdog_kill_trace`, thirteen recorded-trace controls) and
   `watchdog_kill`. New failpoint site `watchdog.before_cas`.
 
 ## 0.9.2 — 2026-12-11
