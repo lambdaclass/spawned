@@ -42,6 +42,7 @@ mod tasks_mode {
     }
 }
 
+#[cfg(not(spawned_sim))] // its only test is a real-thread test
 mod threads_mode {
     #[spawned_concurrency::protocol]
     pub trait CounterProtocol: Send + Sync {

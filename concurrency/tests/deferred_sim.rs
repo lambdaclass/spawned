@@ -195,7 +195,7 @@ async fn reply_vs_expiry_vs_death_vs_drop(seed: u64) {
         sleep(d).await;
         stopper.context().stop();
     });
-    let awaited = seed % 2 == 0;
+    let awaited = seed.is_multiple_of(2);
     let caller = spawn(async move {
         if awaited {
             Some(receiver.await)

@@ -35,8 +35,8 @@ mod tasks_mode {
     use spawned_concurrency::supervision::{ChildSpec, SupervisorConfig};
     use spawned_concurrency::system::ActorSystem;
     use spawned_concurrency::tasks::{
-        Actor, ActorRef, ActorStart, Context, Handler, Instant, JobError, JobGone, JobOptions,
-        JobOutcome, PipeError,
+        Actor, ActorRef, ActorStart, Context, Handler, Instant, JobError, JobOptions, JobOutcome,
+        PipeError,
     };
     use spawned_concurrency::{actor, send_handler};
     use std::time::Duration;
@@ -180,7 +180,7 @@ mod tasks_mode {
                     let at = Instant::now() + Duration::from_millis(80);
                     job.emit_at_blocking(at, Note("late".into()))?;
                     job.emit_blocking(Note("now".into()))?;
-                    Ok::<_, JobGone>(())
+                    Ok::<_, spawned_concurrency::tasks::JobGone>(())
                 },
                 |o| describe("job", o),
             )

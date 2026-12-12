@@ -285,6 +285,14 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo clippy --locked --workspace --all-targets --features spawned-concurrency/metrics -- -D warnings
           cargo clippy --locked --workspace --all-targets --features spawned-concurrency/introspection,spawned-concurrency/metrics -- -D warnings
+      - name: Run Clippy under the simulator
+        env:
+          RUSTFLAGS: --cfg spawned_sim --cfg tokio_unstable
+          CARGO_TARGET_DIR: target-sim
+        run: |
+          P="-p spawned-sim-libc -p spawned-rt -p spawned-concurrency -p spawned-test -p spawned-macros"
+          cargo clippy --locked $P --all-targets -- -D warnings
+          cargo clippy --locked $P --all-targets --features spawned-concurrency/introspection,spawned-concurrency/metrics -- -D warnings
 
   publish-dry-run:
     runs-on: ubuntu-latest
