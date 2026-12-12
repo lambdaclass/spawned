@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+- Introspection: the watchdog's fenced kill (`introspection` feature,
+  design step 4, I9). `WatchdogConfig::kill_after(Some(d))` (off by
+  default; per type with `StallLimits::kill_after` or
+  `#[actor(stall(kill_after = "30s" | "off"))]`) kills an activity the
+  watchdog itself has seen open for `d` (a long turn, D2, only: a long poll
+  can be legitimate CPU work). The kill is fenced: one CAS sets a kill bit
+  on the exact open activity the watchdog observed, and fails, with no
+  effect, if it ended, a new one began or the actor is dead; only a
+  successful CAS records `Killed`, through the ordinary kill path. Every
+  end of an activity (return, handler or callback panic, status turn,
+  `started()`, `stopped()`, the runtime drop) consumes the bit, so a kill
+  that won the race is never lost and never hits the next turn: the final
+  reason is `Killed` (over a panic or a self-stop), nothing is dispatched
+  after it, `stopped()` is skipped (one already running finishes), and
+  links, monitors and supervisors see `Killed`. Nothing is preempted: a
+  wedged turn is killed when it returns or its runtime drops it. Reports
+  carry `kill_committed` or `kill_skipped` (`ReportAction::KillCommitted`,
+  `KillSkipped`), `WatchdogStats` counts them, and with `metrics`
+  `spawned_watchdog_kills_total` / `spawned_watchdog_kills_skipped_total`.
+  `check_now()` is kill-capable when `kill_after` is set; under the
+  simulator such a check changes the run and replays identically for the
+  same seed (I12). Eligibility is the watchdog's own observation between
+  two reads, never a pass's start; a saturated turn id is never killed. A
+  kill's notification (the stop wake, which may run `ctx.stopping()`
+  wakers) is guarded, runs on its own short-lived thread (never under the
+  sampler lock, on the sampling thread or behind another actor's notice),
+  after a panic only once its payload is disposed, and after a runtime
+  drop only once every caller is answered. A panic ends its
+  activity before the payload drops or the subscriber logs. Checked by a
+  Loom model of the activity word (`activity_slot_loom`), the
+  `Introspection.tla` trace mapping of the observation, the CAS and the
+  record (`watchdog_kill_trace`, thirteen recorded-trace controls) and
+  `watchdog_kill`. New failpoint site `watchdog.before_cas`.
+
 ## 0.9.2 — 2026-12-11
 
 - Introspection: the stall watchdog (`introspection` feature, design step

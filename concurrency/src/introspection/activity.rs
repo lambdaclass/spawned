@@ -10,56 +10,32 @@
 //! of the word's, and is retried at most three times before it reports
 //! [`Unavailable::ReadContended`].
 //!
-//! The kill bit is reserved in the word layout; the fenced kill that sets it
-//! is step 4 of the design. Every end of an activity already returns the
-//! previous word, so step 4 only has to act on it.
+//! The word protocol (begin, poll stamps, the end and death swaps, the
+//! fenced kill's commit CAS and the seqlock read) is in [`word`], which
+//! `tests/activity_slot_loom.rs` checks with Loom. Every end of an activity
+//! returns the word it replaced; a kill bit in it is a committed fenced kill,
+//! which the run loop records as `Killed` before anything else (I9).
 
 // Poll stamps are written only by tasks-mode run loops.
 #![cfg_attr(not(feature = "async"), allow(dead_code))]
 
 use super::{Activity, ActivityKind, Field, MailboxCounts, PollState, TurnId, Unavailable};
-use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-// ---------------------------------------------------------------------------
-// The activity word: turn_id:56 | kill:1 | open:1 | kind:3 | spare:3
-// ---------------------------------------------------------------------------
-
-const TURN_SHIFT: u32 = 8;
-const KILL: u64 = 1 << 7;
-const OPEN: u64 = 1 << 6;
-const KIND_SHIFT: u32 = 3;
-const KIND_MASK: u64 = 0b111 << KIND_SHIFT;
-/// The largest turn id; a run loop that reaches it stops publishing new ids.
-pub(crate) const MAX_TURN: u64 = (1 << 56) - 1;
-
-/// Activity kinds as stored in the word (`DEAD` keeps the last turn id).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub(crate) enum Kind {
-    Idle = 0,
-    Started = 1,
-    MessageTurn = 2,
-    ExitReceived = 3,
-    Status = 4,
-    Stopped = 5,
-    Dead = 7,
+/// The word protocol's atomics: std's here, Loom's in the Loom harness.
+mod sync {
+    pub(crate) use std::sync::atomic::{fence, AtomicU64, Ordering};
 }
+/// The word protocol (Loom-checked core).
+pub(crate) mod word;
+pub(crate) use word::{kill_committed, CommitRefused, Kind, Read};
+#[cfg(test)]
+use word::{poll_word, word, COUNT_SHIFT, IN_POLL, MAX_TURN, STAMP_MASK};
+use word::{Words, STAMP_MASK as POLL_STAMP_MASK};
 
 impl Kind {
-    fn from_bits(bits: u64) -> Self {
-        match (bits & KIND_MASK) >> KIND_SHIFT {
-            1 => Kind::Started,
-            2 => Kind::MessageTurn,
-            3 => Kind::ExitReceived,
-            4 => Kind::Status,
-            5 => Kind::Stopped,
-            7 => Kind::Dead,
-            _ => Kind::Idle,
-        }
-    }
-
     fn public(self) -> ActivityKind {
         match self {
             Kind::Started => ActivityKind::Started,
@@ -70,34 +46,6 @@ impl Kind {
             Kind::Idle | Kind::Dead => ActivityKind::Idle,
         }
     }
-
-    /// Message and `exit_received` turns name what they handle.
-    fn writes_tag(self) -> bool {
-        matches!(self, Kind::MessageTurn | Kind::ExitReceived)
-    }
-}
-
-#[inline]
-fn word(turn: u64, open: bool, kind: Kind) -> u64 {
-    (turn << TURN_SHIFT) | if open { OPEN } else { 0 } | ((kind as u64) << KIND_SHIFT)
-}
-
-#[inline]
-fn turn_of(word: u64) -> u64 {
-    word >> TURN_SHIFT
-}
-
-// ---------------------------------------------------------------------------
-// The poll word: poll_count:23 | in_poll:1 | poll_stamp_ms:40
-// ---------------------------------------------------------------------------
-
-const STAMP_MASK: u64 = (1 << 40) - 1;
-const IN_POLL: u64 = 1 << 40;
-const COUNT_SHIFT: u32 = 41;
-
-#[inline]
-fn poll_word(count: u64, in_poll: bool, stamp: u64) -> u64 {
-    (count << COUNT_SHIFT) | if in_poll { IN_POLL } else { 0 } | (stamp & STAMP_MASK)
 }
 
 // ---------------------------------------------------------------------------
@@ -108,12 +56,8 @@ fn poll_word(count: u64, in_poll: bool, stamp: u64) -> u64 {
 #[repr(align(128))]
 #[derive(Default)]
 struct RunLine {
-    word: AtomicU64,
-    /// turn_id_low:32 | interned message type:32 (message kinds only).
-    tag: AtomicU64,
-    /// Coarse clock (ms) at activity begin; 0 = the clock had not started.
-    since: AtomicU64,
-    poll: AtomicU64,
+    /// `word`, `tag`, `since`, `poll`: the Loom-checked protocol.
+    words: Words,
     /// 0 = off, else the console session tracing this actor (the console
     /// owns it; read at activity ends from step 5 on).
     #[allow(dead_code)]
@@ -162,62 +106,34 @@ impl ActivitySlot {
     /// Begin the next activity; returns its turn id.
     #[inline]
     pub(crate) fn begin(&self, what: Begin, cache: &mut TagCache) -> u64 {
-        let run = &self.run;
-        let previous = run.word.load(Ordering::Relaxed);
-        if Kind::from_bits(previous) == Kind::Dead {
-            return turn_of(previous);
-        }
-        let turn = turn_of(previous).saturating_add(1).min(MAX_TURN);
-        let kind = match what {
-            Begin::Started => Kind::Started,
-            Begin::Message(kind, _) => kind,
-            Begin::Status => Kind::Status,
-            Begin::Stopped => Kind::Stopped,
+        let (kind, tag) = match what {
+            Begin::Started => (Kind::Started, None),
+            Begin::Message(kind, message) => (kind, Some(cache.tag(message))),
+            Begin::Status => (Kind::Status, None),
+            Begin::Stopped => (Kind::Stopped, None),
         };
-        let now = clock::now_ms();
-        // Orders this activity's payload stores after the previous end's
-        // swap (a seqlock writer, Boehm 2012).
-        fence(Ordering::Release);
-        if let Begin::Message(kind, message) = what {
-            debug_assert!(kind.writes_tag());
-            let tag = cache.tag(message);
-            run.tag
-                .store(((turn & 0xffff_ffff) << 32) | tag as u64, Ordering::Relaxed);
-        }
-        run.since.store(now, Ordering::Relaxed);
-        run.poll.store(0, Ordering::Relaxed);
-        run.word.store(word(turn, true, kind), Ordering::Release);
-        turn
+        self.run.words.begin(kind, tag, clock::now_ms())
     }
 
-    /// End the current activity; returns the word it replaced (its kill
-    /// bit is the fenced kill's, consumed from step 4 on).
+    /// End the current activity; returns the word it replaced. Its kill bit
+    /// ([`kill_committed`]) is a committed fenced kill: the run loop records
+    /// `Killed` before anything else (`introspection::end_activity`).
     pub(crate) fn end(&self) -> u64 {
-        let run = &self.run;
-        let current = run.word.load(Ordering::Relaxed);
-        if Kind::from_bits(current) == Kind::Dead {
-            return current;
-        }
-        run.word
-            .swap(word(turn_of(current), false, Kind::Idle), Ordering::AcqRel)
+        self.run.words.end()
     }
 
     /// Before one poll of the current async activity; returns the word to
     /// pass to [`poll_end`](Self::poll_end).
     #[inline]
     pub(crate) fn poll_begin(&self) -> u64 {
-        let run = &self.run;
-        let count = (run.poll.load(Ordering::Relaxed) >> COUNT_SHIFT).wrapping_add(1);
-        let word = poll_word(count, true, clock::now_ms());
-        run.poll.store(word, Ordering::Relaxed);
-        word
+        self.run.words.poll_begin(clock::now_ms())
     }
 
     /// After that poll: the same count and stamp, out of the poll (a
     /// suspended activity reports no poll age, so no clock read).
     #[inline]
     pub(crate) fn poll_end(&self, began: u64) {
-        self.run.poll.store(began & !IN_POLL, Ordering::Relaxed);
+        self.run.words.poll_end(began);
     }
 
     /// One more envelope taken from the mailbox for dispatch.
@@ -235,16 +151,21 @@ impl ActivitySlot {
         }
     }
 
-    /// The death point D: the word is DEAD for good, keeping the last turn
-    /// id. Returns the word it replaced.
+    /// The death point D, or a runtime drop's swap before it: the word is
+    /// DEAD for good, keeping the last turn id. Returns the word it replaced
+    /// (an open activity's committed kill included).
     pub(crate) fn die(&self) -> u64 {
-        let run = &self.run;
-        let current = run.word.load(Ordering::Relaxed);
-        if Kind::from_bits(current) == Kind::Dead {
-            return current;
-        }
-        run.word
-            .swap(word(turn_of(current), false, Kind::Dead), Ordering::AcqRel)
+        self.run.words.die()
+    }
+
+    // ----- the fenced kill (the watchdog) -----
+
+    /// Commit a fenced kill on the open activity of `observed` (design, "The
+    /// fenced kill", step 2): one CAS that sets the kill bit only if the
+    /// word is still that open activity without one. On success the caller
+    /// records `Killed` on the exit request; on failure nothing happens.
+    pub(crate) fn commit_kill(&self, observed: &Read) -> Result<u64, (CommitRefused, u64)> {
+        self.run.words.commit_kill(observed.word)
     }
 
     // ----- senders -----
@@ -260,7 +181,7 @@ impl ActivitySlot {
     /// The mailbox counters. `len` reads 0 from D.
     pub(crate) fn mailbox(&self) -> MailboxCounts {
         let run = &self.run;
-        let dead = Kind::from_bits(run.word.load(Ordering::Acquire)) == Kind::Dead;
+        let dead = run.words.is_dead();
         let accepted = self.send.accepted.load(Ordering::Relaxed);
         let dequeued = run.dequeued.load(Ordering::Relaxed);
         let discarded = run.discarded.load(Ordering::Relaxed);
@@ -298,73 +219,11 @@ impl ActivitySlot {
 
     /// The raw seqlock read.
     pub(crate) fn read(&self) -> Option<Read> {
-        let run = &self.run;
-        for _ in 0..3 {
-            let w1 = run.word.load(Ordering::Acquire);
-            let tag = run.tag.load(Ordering::Relaxed);
-            let since = run.since.load(Ordering::Relaxed);
-            let poll = run.poll.load(Ordering::Relaxed);
-            fence(Ordering::Acquire);
-            let w2 = run.word.load(Ordering::Relaxed);
-            if (w1 & !KILL) != (w2 & !KILL) {
-                continue;
-            }
-            // A tag stamped ahead of w1 belongs to an activity not yet
-            // published: retry (the design's round-three race).
-            let tag_turn = (tag >> 32) as u32;
-            let word_turn = turn_of(w1) as u32;
-            if tag != 0 && (tag_turn.wrapping_sub(word_turn) as i32) > 0 {
-                continue;
-            }
-            return Some(Read {
-                word: w1,
-                tag,
-                since,
-                poll,
-            });
-        }
-        None
+        self.run.words.read()
     }
-}
-
-/// One accepted seqlock read.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Read {
-    word: u64,
-    tag: u64,
-    since: u64,
-    poll: u64,
 }
 
 impl Read {
-    pub(crate) fn turn(&self) -> u64 {
-        turn_of(self.word)
-    }
-
-    pub(crate) fn is_open(&self) -> bool {
-        self.word & OPEN != 0
-    }
-
-    pub(crate) fn is_dead(&self) -> bool {
-        Kind::from_bits(self.word) == Kind::Dead
-    }
-
-    pub(crate) fn kind(&self) -> Kind {
-        if self.is_open() {
-            Kind::from_bits(self.word)
-        } else if self.is_dead() {
-            Kind::Dead
-        } else {
-            Kind::Idle
-        }
-    }
-
-    /// The poll word of an open activity inside a poll: the same value
-    /// across samples means the same poll is still running.
-    pub(crate) fn open_poll(&self) -> Option<u64> {
-        (self.is_open() && self.poll & IN_POLL != 0).then_some(self.poll)
-    }
-
     pub(crate) fn activity(&self, polled: bool) -> Activity {
         let now = clock::now_ms();
         let age = |stamp: u64| -> Field<Duration> {
@@ -375,9 +234,9 @@ impl Read {
             }
         };
         let open = self.is_open();
-        let poll = (polled && open).then(|| {
-            if self.poll & IN_POLL != 0 {
-                let stamp = self.poll & STAMP_MASK;
+        let poll = (polled && open).then(|| match self.open_poll() {
+            Some(poll) => {
+                let stamp = poll & POLL_STAMP_MASK;
                 PollState::InPoll {
                     age: Duration::from_millis(if stamp == 0 {
                         0
@@ -385,17 +244,16 @@ impl Read {
                         now.saturating_sub(stamp)
                     }),
                 }
-            } else {
-                PollState::Suspended
             }
+            None => PollState::Suspended,
         });
         Activity {
             kind: self.kind().public(),
             turn: TurnId(self.turn()),
-            message: interner::name((self.tag & 0xffff_ffff) as u32),
+            message: interner::name(self.tag_type()),
             age: age(self.since),
             poll,
-            kill_pending: open && self.word & KILL != 0,
+            kill_pending: self.kill_pending(),
         }
     }
 }
@@ -598,13 +456,17 @@ mod tests {
     fn a_tag_ahead_of_the_word_is_retried_then_contended() {
         let slot = ActivitySlot::default();
         // Activity 1 wrote its tag but has not published its word.
-        slot.run.tag.store((1u64 << 32) | 1, Ordering::Relaxed);
+        slot.run
+            .words
+            .tag
+            .store((1u64 << 32) | 1, Ordering::Relaxed);
         assert!(slot.read().is_none());
         assert_eq!(
             slot.activity(false),
             Field::Unavailable(Unavailable::ReadContended)
         );
         slot.run
+            .words
             .word
             .store(word(1, true, Kind::MessageTurn), Ordering::Release);
         assert_eq!(slot.read().unwrap().turn(), 1);
@@ -637,11 +499,127 @@ mod tests {
         let slot = ActivitySlot::default();
         let mut cache = TagCache::default();
         slot.run
+            .words
             .word
             .store(word(MAX_TURN, false, Kind::Idle), Ordering::Relaxed);
         assert_eq!(slot.begin(Begin::Started, &mut cache), MAX_TURN);
         slot.end();
         assert_eq!(slot.read().unwrap().turn(), MAX_TURN);
+    }
+
+    /// A saturated slot is never killed: two consecutive activities of one
+    /// kind have the same word there, so an observation of the first would
+    /// otherwise commit on the second (the finite-identifier rule).
+    #[test]
+    fn a_saturated_slot_takes_no_fenced_kill() {
+        let slot = ActivitySlot::default();
+        let mut cache = TagCache::default();
+        let ping = Begin::Message(Kind::MessageTurn, "app::Ping");
+        slot.run
+            .words
+            .word
+            .store(word(MAX_TURN - 2, false, Kind::Idle), Ordering::Relaxed);
+        // The last unsaturated id still takes a commit.
+        assert_eq!(slot.begin(ping, &mut cache), MAX_TURN - 1);
+        assert!(slot.commit_kill(&slot.read().unwrap()).is_ok());
+        assert!(kill_committed(slot.end()));
+        // Saturated: the first activity is observed, ends, and the next one
+        // (same kind, same word) is open when the stale CAS would run.
+        assert_eq!(slot.begin(ping, &mut cache), MAX_TURN);
+        let stale = slot.read().unwrap();
+        assert!(!kill_committed(slot.end()));
+        assert_eq!(slot.begin(ping, &mut cache), MAX_TURN);
+        assert_eq!(slot.read().unwrap().word, stale.word);
+        assert_eq!(
+            slot.commit_kill(&stale).unwrap_err().0,
+            CommitRefused::Exhausted
+        );
+        assert!(!slot.read().unwrap().kill_pending());
+        assert!(!kill_committed(slot.end()));
+    }
+
+    /// The fenced kill's commit: only on the observed open activity,
+    /// never twice, never after it ended, after another began or after D;
+    /// every end and the death swap return the bit.
+    #[test]
+    fn the_kill_commit_sets_the_bit_only_on_the_observed_open_activity() {
+        let slot = ActivitySlot::default();
+        let mut cache = TagCache::default();
+        let ping = Begin::Message(Kind::MessageTurn, "app::Ping");
+
+        // Idle: nothing to commit on.
+        let idle = slot.read().unwrap();
+        assert_eq!(slot.commit_kill(&idle).unwrap_err().0, CommitRefused::Moved);
+
+        // The observed turn is open: the CAS commits once.
+        slot.begin(ping, &mut cache);
+        let observed = slot.read().unwrap();
+        assert!(!observed.kill_pending());
+        assert!(slot.commit_kill(&observed).is_ok());
+        let after = slot.read().unwrap();
+        assert!(after.kill_pending());
+        assert_eq!(after.turn(), observed.turn());
+        assert!(slot.activity(false).value().unwrap().kill_pending);
+        // A second commit on the same activity is refused.
+        assert_eq!(
+            slot.commit_kill(&observed).unwrap_err().0,
+            CommitRefused::AlreadyKilled
+        );
+        // The end swap returns the bit and clears it.
+        assert!(kill_committed(slot.end()));
+        assert!(!slot.read().unwrap().kill_pending());
+
+        // The observed activity ended: refused, the word unchanged.
+        slot.begin(ping, &mut cache);
+        let stale = slot.read().unwrap();
+        assert!(!kill_committed(slot.end()));
+        let (refused, found) = slot.commit_kill(&stale).unwrap_err();
+        assert_eq!(refused, CommitRefused::Moved);
+        assert_eq!(found & word::OPEN, 0);
+        // A new activity began: the stale observation cannot kill it.
+        let turn = slot.begin(ping, &mut cache);
+        assert_eq!(
+            slot.commit_kill(&stale).unwrap_err().0,
+            CommitRefused::Moved
+        );
+        assert!(!slot.read().unwrap().kill_pending());
+        assert!(!kill_committed(slot.end()));
+
+        // Every activity kind takes a commit (started(), status, stopped()).
+        for what in [Begin::Started, Begin::Status, Begin::Stopped] {
+            slot.begin(what, &mut cache);
+            assert!(slot.commit_kill(&slot.read().unwrap()).is_ok());
+            assert!(kill_committed(slot.end()));
+        }
+
+        // A commit on an open activity survives to the death swap (a
+        // runtime drop), which returns it; after D nothing commits.
+        slot.begin(ping, &mut cache);
+        let open = slot.read().unwrap();
+        assert!(open.turn() > turn);
+        assert!(slot.commit_kill(&open).is_ok());
+        assert!(kill_committed(slot.die()));
+        let dead = slot.read().unwrap();
+        assert!(dead.is_dead() && !dead.kill_pending());
+        assert_eq!(slot.commit_kill(&open).unwrap_err().0, CommitRefused::Dead);
+        assert_eq!(slot.commit_kill(&dead).unwrap_err().0, CommitRefused::Dead);
+        // The end and death swaps after D return DEAD, never a bit.
+        assert!(!kill_committed(slot.end()));
+        assert!(!kill_committed(slot.die()));
+    }
+
+    /// The reader accepts a word whose kill bit changed between its two
+    /// loads (the payload is the same activity's).
+    #[test]
+    fn a_read_ignores_a_kill_bit_set_between_its_loads() {
+        let slot = ActivitySlot::default();
+        let mut cache = TagCache::default();
+        slot.begin(Begin::Message(Kind::MessageTurn, "app::Ping"), &mut cache);
+        let before = slot.read().unwrap();
+        slot.commit_kill(&before).unwrap();
+        let after = slot.read().unwrap();
+        assert_eq!(after.word & !word::KILL, before.word);
+        assert_eq!(after.tag, before.tag);
     }
 
     #[test]

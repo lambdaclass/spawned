@@ -6,8 +6,12 @@ done: the `console` tables, listings, snapshots and the wire encoder (2a,
 (#353): D1-D4, rate-limited reports, delivery that never blocks sampling,
 dumps, metrics counters, `check_now`/`check_now_for` and per-type
 `STALL`; the event-sink sessions, per-ChildSpec and per-group overrides, the
-gauges and the per-group starvation labels follow. Steps 4 (fenced kill,
-Loom, trace events) and 5 (console) remain. Revisions 2 and 3 answer two rounds of
+gauges and the per-group starvation labels follow. Step 4, the fenced
+kill, is implemented: the CAS on the activity word, every end consuming the
+bit, `kill_after` (config, per type, macro), the reports and counters,
+the Loom model (`activity_slot_loom`) and the trace events mapped to
+`Introspection.tla` (see "Step 4 as built" for the deviations). Step 5
+(console) remains. Revisions 2 and 3 answer two rounds of
 independent reviews (Codex and agy, each round "approve after the listed
 changes"; no P0 remained after round one); see
 [Review resolutions](#review-resolutions). Priority tier 2 of the
@@ -507,6 +511,71 @@ loaded separately, is checked by Loom (`activity_slot_loom`, test plan).
 
 Trace instrumentation (below) records the CAS and the kill record as separate
 events, never in one critical section, so the race stays observable.
+
+**Step 4 as built.** The protocol is as above; where the code differs from
+the text of this design:
+
+- *No `check_now_with(cfg)`.* `check_now()` is kill-capable when the
+  watchdog's config (or a type's `STALL`) sets `kill_after`; a report-only
+  watchdog stays neutral. The simulator test is `kill_check_replays`.
+- *`kill_after` is independent of `long_turn`.* A due kill is tried once
+  per observed activity (turn id and kind), whether or not D2 reported it;
+  the report is `kill_committed` or `kill_skipped` and is not repeated.
+- *Eligibility is measured between reads.* Under a kill policy each read
+  of an actor's word is timed on both sides; an activity is eligible when
+  the time from right after the first read that saw it open to right
+  before the current read (which sees it again) reaches `kill_after`. A
+  pass's own start instant is never used, so a delayed pass cannot shorten
+  the observation.
+- *Saturated slots are never killed.* At the maximum turn id consecutive
+  activities of one kind have identical words, so the CAS is refused there
+  (`CommitRefused::Exhausted`, reported `kill_skipped`; the
+  finite-identifier rule).
+- *The end swaps' trace steps.* The swap that consumes the bit is in the
+  same trace step as the end it belongs to: `End` and `Panic` of a turn,
+  `StartEnd`/`StartPanic` (the swap of `started()` moved into the startup
+  decision's step, so a kill committed until then is the decision's),
+  `HookEnd`/`HookPanic`. The runtime drop's swap is its own step (`Drop`),
+  no longer in D's. A ready `started()` that a kill ended records its
+  `Exit skip` in the decision's step. Each kill-capable read of the word is
+  its own trace step (`Observe`, the model's action), so a trace where the
+  turn ends between the read and the CAS (`End`, then `Cas fail`) replays.
+  The model has one watchdog: the first watchdog to record an event claims
+  a traced actor's log, and another watchdog's `Observe`, `Cas` or `Record`
+  is recorded as `other`, which the trace spec rejects (a trace with two
+  kill-capable watchdogs is outside the model, never silently accepted).
+- *Panics end the activity before their diagnostics.* A panicked turn,
+  `started()` or `stopped()` ends its activity (and records the panic, or
+  the kill that dominates it) before the payload's destructor and the
+  subscriber run, so a kill cannot commit on an activity that already
+  unwound and turn `Panic` into `Killed`. A kill consumed by that end is
+  recorded at once but notified only after the payload is disposed and
+  the diagnostics have run (no user waker runs while the payload is
+  unguarded).
+- *Record and notification are separate.* The watchdog records `Killed`
+  itself after a successful CAS (`link::kill_record`: the exit-request
+  lock); an end swap that finds the bit records it through the same
+  idempotent path, so whichever runs first wins. The notification (the
+  stop wake, which may run wakers registered through `ctx.stopping()`, and
+  the abandoned start waits) never runs under the sampler lock or inside a
+  trace step, and each is guarded against a panic. The watchdog runs each
+  notice on a short-lived thread of its own (never the sampling thread or
+  `check_now`'s caller), so a waker that blocks holds back neither
+  sampling, the watchdog's drop nor another actor's notice; the threads
+  are bounded by the kills (one per committed kill, each activity killed
+  at most once), and a notice whose thread cannot be spawned runs inline.
+  Under the simulator the notices run inline in `ActorId` order. The run
+  loop notifies after its step, and the runtime drop's swap after the
+  death point's discharge (every caller answered first).
+- *Tests.* Integration tests are in `tests/watchdog_kill.rs` (tasks on
+  every backend, threads, sim), CAS-only unit tests per end in
+  `introspection/kill_tests.rs`, recorded traces in
+  `tests/watchdog_kill_trace.rs` (with `failpoints`, the site
+  `watchdog.before_cas` holds the CAS until the observed activity has
+  ended, a bounded handshake, so the end swap wins). Not yet: the DFS simulator test
+  `fenced_kill_races_turn_end`, the fuzzer's `WatchdogCheck { kill_after_ms }`,
+  an ordinary kill between the drop swap and D, and per-ChildSpec/group
+  `kill_after` overrides.
 
 ## Cost table
 

@@ -234,9 +234,10 @@ coverage_floor = 29   # of 29 trace-spec arms (trace_coverage.py STATIC)
 # SendStatus, Dispatch, StatusAdmit, StatusAnswer, StatusEnd, the discharge
 # at D), the exit decision, stopped(), stops, kills, the runtime drop's
 # swap, D and publication (TraceIntrospection.tla, schema
-# introspection-v1, recorded by tests/introspection_trace.rs). The activity
-# word, the watchdog's fenced kill and the console are later steps; their
-# actions (Observe, KillCas, ...) have no trace event yet.
+# introspection-v1, recorded by tests/introspection_trace.rs), and the
+# watchdog's fenced kill: its Observe, CAS (ok or failed) and record, the
+# end swaps that consume the bit (tests/watchdog_kill_trace.rs). The
+# console is a later step.
 files = [
     "verification/tla/Introspection.tla",
     "verification/tla/MCIntrospection*",
@@ -244,6 +245,9 @@ files = [
 ]
 code = [
     "concurrency/src/introspection.rs",
+    "concurrency/src/introspection/watchdog.rs",   # Observe, Cas, Record
+    "concurrency/src/introspection/activity.rs",
+    "concurrency/src/introspection/activity/**",
     # The run loops whose activity boundaries, status envelope and exit
     # decision the model's actions are, and where their events are recorded.
     "concurrency/src/tasks/actor.rs",
@@ -298,6 +302,10 @@ code = ["concurrency/src/stop_token/core.rs"]
 [loom.MailboxAdmission]
 files = ["concurrency/tests/mailbox_admission_loom.rs"]
 code = ["concurrency/src/mailbox_admission.rs"]
+
+[loom.ActivitySlot]
+files = ["concurrency/tests/activity_slot_loom.rs"]
+code = ["concurrency/src/introspection/activity/word.rs"]
 
 # Trace events. Each [[trace]] table names one event struct of
 # concurrency/src/lifecycle_trace.rs, the calls that create one (a regex
@@ -423,6 +431,7 @@ struct = "IntroEvent"
 emitters = [
     { call = '\blifecycle_trace::intro\(', arg = 1 },
     { call = '\btrace::intro\(', arg = 1 },
+    { call = '\btrace::intro_watchdog\(', arg = 2 },
 ]
 specs = ["verification/tla/TraceIntrospection.tla"]
 [trace.unlogged]
@@ -431,7 +440,3 @@ Resume = "handlers are atomic in the trace mapping: an await inside a turn or ho
 StatusTimeout = "the caller's deadline or a dropped receiver closing the slot: a silent step, decided by the Admit or Die that follows"
 StatusFromTurn = "fault device only (Fault = StatusInTurn)"
 KillDecide = "fault device only (Fault = CheckThenAct)"
-Observe = "the watchdog is not implemented yet (step 3)"
-KillCas = "the watchdog's fenced kill is not implemented yet (step 4)"
-KillCasFail = "the watchdog's fenced kill is not implemented yet (step 4)"
-KillRecord = "the watchdog's fenced kill is not implemented yet (step 4)"

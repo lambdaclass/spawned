@@ -30,6 +30,19 @@ def require_rejected(trace, mutate, label, tlc):
     print(f"REJECTED mutation: {label}")
 
 
+def require_accepted(trace, mutate, label, tlc):
+    """The baseline of a control: a mutation that must still replay."""
+    good = copy.deepcopy(trace)
+    mutate(good["events"])
+    with tempfile.TemporaryDirectory(prefix="good-trace-") as directory:
+        path = Path(directory) / "trace.json"
+        path.write_text(json.dumps(good))
+        _, verdict, detail = trace_check.check(str(path), tlc, None)
+        if verdict != "ACCEPTED":
+            raise AssertionError(f"{label}: expected acceptance, got {verdict}: {detail}")
+    print(f"ACCEPTED baseline: {label}")
+
+
 def move_resume_early(events):
     resume = next(i for i, e in enumerate(events) if e["a"] == "CResume")
     stop = next(i for i, e in enumerate(events) if e["a"] == "CStop")
@@ -604,6 +617,100 @@ def introspection_trace_controls(traces, tlc):
         events[at(events, "Die")]["x"] = "Shutdown"
     require_rejected(by_name["introspection_kill_during_stopped"], wrong_reason,
                      "a kill during stopped() not the final reason", tlc)
+
+    # The watchdog's fenced kill (design step 4).
+    wedged = by_name["introspection_fenced_kill_of_a_wedged_turn"]
+
+    def cas_on_a_closed_word(events):
+        # The CAS reported committed after the turn it observed ended.
+        cas = events.pop(at(events, "Cas", "ok"))
+        events.insert(at(events, "End", "msg") + 1, cas)
+    require_rejected(wedged, cas_on_a_closed_word, "a fenced kill committed on a closed word", tlc)
+
+    def failed_cas_kills(events):
+        # A failed CAS still records the kill.
+        events[at(events, "Cas", "ok")]["x"] = "fail"
+    require_rejected(wedged, failed_cas_kills, "a failed CAS that still kills", tlc)
+
+    def commit_after_death(events):
+        # The commit and its record after D.
+        cas = events.pop(at(events, "Cas", "ok"))
+        record = events.pop(at(events, "Record"))
+        die = at(events, "Die")
+        events[die + 1:die + 1] = [cas, record]
+    require_rejected(wedged, commit_after_death, "a fenced kill committed after D", tlc)
+
+    def lost_bit_runs_stopped(events):
+        # The record is lost and the end ignores the bit: stopped() runs.
+        events.pop(at(events, "Record"))
+        exit_at = at(events, "Exit", "skip")
+        events[exit_at]["x"] = "run"
+        events[exit_at + 1:exit_at + 1] = [{"a": "HookBegin", "x": ""},
+                                           {"a": "HookEnd", "x": ""}]
+    require_rejected(wedged, lost_bit_runs_stopped,
+                     "stopped() begun after a commit whose bit no end consumed", tlc)
+
+    def record_after_next_dispatch(events):
+        # The record moved after a later dispatch (nothing may dispatch).
+        record = events.pop(at(events, "Record"))
+        end = at(events, "End", "msg")
+        events[end + 1:end + 1] = [{"a": "Send", "x": "queued"},
+                                   {"a": "Dispatch", "x": "msg"}, record]
+    require_rejected(wedged, record_after_next_dispatch,
+                     "a dispatch after the end of a committed activity", tlc)
+
+    for name, label in [("introspection_fenced_kill_then_handler_panic", "handler"),
+                        ("introspection_fenced_kill_then_panic_in_started", "started()"),
+                        ("introspection_fenced_kill_then_panic_in_stopped", "stopped()")]:
+        def panic_over_kill(events):
+            # A panic after the commit wins over the kill.
+            events[at(events, "Die")]["x"] = "Panic"
+        require_rejected(by_name[name], panic_over_kill,
+                         f"a panic in {label} after a commit over Killed", tlc)
+
+    def cas_without_observation(events):
+        # The CAS acts on no read of the word (its observation is lost).
+        events[:] = [e for e in events if e["a"] != "Observe"]
+    require_rejected(wedged, cas_without_observation,
+                     "a fenced-kill CAS without the watchdog's observation", tlc)
+
+    def observe_again(events):
+        events.insert(at(events, "Observe") + 1, {"a": "Observe", "x": ""})
+
+    def second_watchdog(events):
+        # Another watchdog samples the actor right after the first one's
+        # observation, where the same watchdog observing again replays
+        # (checked below): only the "other" mark rejects it.
+        events.insert(at(events, "Observe") + 1, {"a": "Observe", "x": "other"})
+    require_accepted(wedged, observe_again,
+                     "the same watchdog observing again", tlc)
+    require_rejected(wedged, second_watchdog,
+                     "a second watchdog's observation in a one-watchdog trace", tlc)
+
+    lost = by_name["introspection_fenced_kill_loses_to_the_end_swap"]
+
+    def stale_cas_commits(events):
+        # The observed turn ended, yet the stale CAS commits and records.
+        cas = at(events, "Cas", "fail")
+        events[cas]["x"] = "ok"
+        events.insert(cas + 1, {"a": "Record", "x": ""})
+    require_rejected(lost, stale_cas_commits,
+                     "a stale fenced-kill CAS committing after the end swap", tlc)
+
+    def drop_loses_kill(events):
+        # A kill committed before the runtime drop: the reason not Killed.
+        events[at(events, "Die")]["x"] = "Shutdown"
+    require_rejected(by_name["introspection_fenced_kill_then_runtime_drop"], drop_loses_kill,
+                     "a committed kill lost by the runtime drop", tlc)
+
+    def started_kill_runs_stopped(events):
+        # A kill during started(): stopped() run anyway.
+        exit_at = at(events, "Exit", "skip")
+        events[exit_at]["x"] = "run"
+        events[exit_at + 1:exit_at + 1] = [{"a": "HookBegin", "x": ""},
+                                           {"a": "HookEnd", "x": ""}]
+    require_rejected(by_name["introspection_fenced_kill_during_started"],
+                     started_kill_runs_stopped, "stopped() run after a kill in started()", tlc)
 
 
 def disposal_trace_controls(traces, tlc, directory):

@@ -523,13 +523,8 @@ fn apply_signal(
     still_wanted: impl FnOnce(&ExitRequest) -> bool,
 ) {
     if origin == Origin::Direct && reason == ExitReason::Kill {
-        let mut request = lock_request(&target.request);
-        if request.kill() {
-            let waits = request.take_waiting_starts();
-            drop(request);
+        if kill_request(target) {
             trace::intro(target.id.raw(), "Kill", "");
-            (target.wake)();
-            abandon_waits(waits);
         }
         return;
     }
@@ -580,6 +575,74 @@ fn apply_signal(
         drop(request);
         (target.wake)();
         abandon_waits(waits);
+    }
+}
+
+/// The untrappable kill on `target`'s exit request: `Killed` supersedes any
+/// reason until D, a `stopped()` that has not begun is skipped, the run loop
+/// is woken (it dispatches nothing more) and the actor's pending start waits
+/// are abandoned. The ordinary `kill` takes it, and so does the fenced kill's
+/// record (the watchdog's after a committed CAS, the run loop's when an end
+/// swap returns the kill bit). Idempotent; inert past D or once a non-ready
+/// start froze the reason. Returns whether it applied.
+pub(crate) fn kill_request(target: &SignalTarget) -> bool {
+    match kill_record(target) {
+        Some(notice) => {
+            notice.notify();
+            true
+        }
+        None => false,
+    }
+}
+
+/// [`kill_request`]'s record alone: `Killed` in the exit request (under its
+/// lock), with the notification (the run loop's wake, which may run wakers
+/// registered through `ctx.stopping()`, and the abandoned start waits)
+/// returned for the caller to run where user code may run: after its locks
+/// and trace step, after the death point's discharge, or off the watchdog's
+/// sampling thread. `None` when the kill did not apply.
+pub(crate) fn kill_record(target: &SignalTarget) -> Option<KillNotice> {
+    let mut request = lock_request(&target.request);
+    if !request.kill() {
+        return None;
+    }
+    let waits = request.take_waiting_starts();
+    drop(request);
+    Some(KillNotice {
+        wake: Arc::clone(&target.wake),
+        waits,
+    })
+}
+
+/// The notification of a recorded kill ([`kill_record`]).
+#[must_use = "a recorded kill must be notified"]
+pub(crate) struct KillNotice {
+    wake: Arc<dyn Fn() + Send + Sync>,
+    waits: Vec<std::sync::Weak<crate::start::StartupCell>>,
+}
+
+impl KillNotice {
+    /// Wake the run loop and abandon the start waits. Each part is guarded:
+    /// a waker that panics (user code registered through `ctx.stopping()`)
+    /// neither unwinds the caller nor skips the rest; its payload is
+    /// disposed of safely.
+    pub(crate) fn notify(self) {
+        let KillNotice { wake, waits } = self;
+        let woke = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+        let abandoned =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| abandon_waits(waits)));
+        for panic in [woke.err(), abandoned.err()].into_iter().flatten() {
+            crate::mailbox::dispose_panic(panic);
+            crate::actor_cleanup::log_safely(|| {
+                tracing::warn!("a waker woken by a kill panicked");
+            });
+        }
+    }
+}
+
+impl std::fmt::Debug for KillNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KillNotice").finish_non_exhaustive()
     }
 }
 
@@ -947,6 +1010,32 @@ pub(crate) fn has_link(table: &LinkTable, peer: ActorId) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// A kill's notification is guarded: a wake that panics neither
+    /// unwinds the caller nor stops the next notice (the inline paths:
+    /// the simulator, a notifier thread that could not be spawned).
+    #[test]
+    fn a_panicking_kill_wake_is_contained() {
+        let woken = Arc::new(AtomicUsize::new(0));
+        let panicking = KillNotice {
+            wake: Arc::new(|| panic!("a kill's waker panics")),
+            waits: Vec::new(),
+        };
+        let counted = {
+            let woken = Arc::clone(&woken);
+            KillNotice {
+                wake: Arc::new(move || {
+                    woken.fetch_add(1, Ordering::SeqCst);
+                }),
+                waits: Vec::new(),
+            }
+        };
+        for notice in [panicking, counted] {
+            notice.notify();
+        }
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn delivery_contains_callback_payload_and_subscriber_panics() {
         crate::drop_subprocess::run(

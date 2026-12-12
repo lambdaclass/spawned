@@ -1,0 +1,5 @@
+error: expected a duration such as "250ms", "3s" or "2m", or "off"
+ --> tests/ui/actor_stall_bad_kill_after.rs:3:28
+  |
+3 | #[actor(stall(kill_after = "soon"))]
+  |                            ^^^^^^

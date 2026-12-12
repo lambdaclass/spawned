@@ -49,6 +49,9 @@ mod watchdog;
 mod wire;
 #[cfg(feature = "introspection")]
 pub use watchdog::*;
+/// Every end consumes the fenced kill's bit (CAS only, no record).
+#[cfg(all(test, feature = "introspection", not(spawned_sim)))]
+mod kill_tests;
 
 /// An instance's tier 1 slot, shared by its mailbox and its metadata; `()`
 /// without the `introspection` feature.
@@ -74,6 +77,57 @@ pub(crate) type ActivityRef<'a> = Option<&'a activity::ActivitySlot>;
 #[cfg_attr(not(feature = "async"), allow(dead_code))]
 #[cfg(not(feature = "introspection"))]
 pub(crate) type ActivityRef<'a> = std::marker::PhantomData<&'a ()>;
+
+/// End the run loop's current activity (tier 1): the end swap, and, when the
+/// word it replaced carries a committed fenced kill, `Killed` recorded on the
+/// exit request before anything else: before `stopped()` is decided, before
+/// the startup decision, before the next receive, before panic diagnostics
+/// (I9; design, "The fenced kill", step 4). Every end of every activity
+/// comes here: a turn's return or panic, a status turn's end, `started()`
+/// and `stopped()` returning or panicking. (The runtime drop's swap is the
+/// death point's, in `actor_cleanup`.) Only the record happens here: the
+/// kill's notification (the run loop's wake, which may run wakers
+/// registered through `ctx.stopping()`, and the abandoned start waits) is
+/// returned, and the caller runs it with [`EndNotice::notify`] after its
+/// trace step and locks. Without the `introspection` feature this is
+/// nothing.
+#[inline]
+pub(crate) fn end_activity(signal: &SignalTarget) -> EndNotice {
+    #[cfg(feature = "introspection")]
+    {
+        EndNotice(if activity::kill_committed(signal.meta.activity().end()) {
+            crate::link::kill_record(signal)
+        } else {
+            None
+        })
+    }
+    #[cfg(not(feature = "introspection"))]
+    {
+        let _ = signal;
+        EndNotice
+    }
+}
+
+/// What [`end_activity`] consumed: a committed kill's notification.
+#[cfg(feature = "introspection")]
+#[must_use = "a consumed kill's notification must run (`notify`)"]
+pub(crate) struct EndNotice(Option<crate::link::KillNotice>);
+
+/// What [`end_activity`] consumed (nothing without `introspection`).
+#[cfg(not(feature = "introspection"))]
+#[must_use = "a consumed kill's notification must run (`notify`)"]
+pub(crate) struct EndNotice;
+
+impl EndNotice {
+    /// Run the notification (outside trace steps and locks).
+    #[inline]
+    pub(crate) fn notify(self) {
+        #[cfg(feature = "introspection")]
+        if let Some(notice) = self.0 {
+            notice.notify();
+        }
+    }
+}
 
 /// A new instance's tier 1 slot.
 #[inline]
@@ -307,7 +361,7 @@ pub struct MailboxCounts {
 // ---------------------------------------------------------------------------
 
 /// An actor type's own stall limits (`Actor::STALL`, set with
-/// `#[actor(stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500)))]`).
+/// `#[actor(stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500), kill_after = "30s"))]`).
 /// Each limit left unset uses the watchdog's `WatchdogConfig` default; `off`
 /// disables that detector for the type. Read only by the watchdog
 /// (`introspection` feature); a constant, so it costs nothing otherwise.
@@ -320,6 +374,9 @@ pub struct StallLimits {
     pub long_poll: Limit<Duration>,
     /// D4: report at `enable` queued messages, clear at `disable`.
     pub long_mailbox: Limit<(u64, u64)>,
+    /// D2's fenced kill: an activity open this long is killed (`Off`: never
+    /// kill this type, whatever the watchdog's `kill_after`).
+    pub kill_after: Limit<Duration>,
 }
 
 /// One stall limit of an actor type.
@@ -352,6 +409,7 @@ impl StallLimits {
         long_turn: Limit::Inherit,
         long_poll: Limit::Inherit,
         long_mailbox: Limit::Inherit,
+        kill_after: Limit::Inherit,
     };
     pub const fn long_turn(mut self, limit: Limit<Duration>) -> Self {
         self.long_turn = limit;
@@ -363,6 +421,10 @@ impl StallLimits {
     }
     pub const fn long_mailbox(mut self, limit: Limit<(u64, u64)>) -> Self {
         self.long_mailbox = limit;
+        self
+    }
+    pub const fn kill_after(mut self, limit: Limit<Duration>) -> Self {
+        self.kill_after = limit;
         self
     }
 }

@@ -132,6 +132,14 @@ pub const SITES: &[Site] = &[
                       `Handler<Down>` (OTP `demonitor(Ref, [flush])`).",
     },
     Site {
+        name: "watchdog.before_cas",
+        has_error: true,
+        description: "A kill-capable watchdog between its read of an actor's activity word \
+                      (`Observe`) and its fenced-kill CAS. Error: the watchdog waits (at \
+                      most 10 s) until the observed activity has ended, so the CAS fails and \
+                      nothing is killed (`watchdog_kill_trace`).",
+    },
+    Site {
         name: "child.factory",
         has_error: true,
         description: "Supervised child construction, before the user factory runs, inside \

@@ -104,7 +104,7 @@ jobs:
       - name: Simulated suites, one test per process
         run: python3 scripts/run-sim-tests.py -p spawned-concurrency -p spawned-rt:lib --jobs 4 --timeout 120
       - name: Simulated stall watchdog (introspection feature)
-        run: python3 scripts/run-sim-tests.py -p spawned-concurrency --test stall_watchdog --features introspection --jobs 4 --timeout 120
+        run: python3 scripts/run-sim-tests.py -p spawned-concurrency --test stall_watchdog --test watchdog_kill --features introspection --jobs 4 --timeout 120
       - name: Simulated example test (deterministic_simulation)
         run: python3 scripts/run-sim-tests.py -p spawned-capability-examples --test deterministic_simulation --jobs 4 --timeout 120
       - name: Upload decision tapes

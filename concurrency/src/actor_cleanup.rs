@@ -90,6 +90,11 @@ pub(crate) struct ActorCleanup<C: Fn()> {
     skip_log: Option<ExitReason>,
     /// [`discharged`](Self::discharged) ran.
     discharged: bool,
+    /// A fenced kill the runtime drop's swap consumed: recorded before D,
+    /// notified (the stop wake may run user wakers) once every obligation
+    /// of the death point is answered.
+    #[cfg(feature = "introspection")]
+    kill_notice: Option<crate::link::KillNotice>,
     /// The startup cell and the start edge's parent (unified start): the
     /// edge's notice is disposed of through the cell at publication.
     startup: Option<(std::sync::Arc<crate::start::StartupCell>, Option<ActorId>)>,
@@ -133,6 +138,8 @@ impl<C: Fn()> ActorCleanup<C> {
             replies: None,
             jobs: None,
             skip_log: None,
+            #[cfg(feature = "introspection")]
+            kill_notice: None,
             discharged: false,
             startup: None,
             name: None,
@@ -248,13 +255,26 @@ impl<C: Fn()> ActorCleanup<C> {
         if let Some(replies) = &self.replies {
             replies.fence();
         }
-        // Tier 1: the activity word is DEAD from here (no activity begins
-        // after D; a runtime drop's open activity ends here).
-        #[cfg(feature = "introspection")]
-        if let Some(signal) = &self.report {
-            signal.meta.activity().die();
-        }
         let id = self.id.raw();
+        // Tier 1: the activity word is DEAD from here (no activity begins
+        // and no fenced kill commits after it). A runtime drop's open
+        // activity ends in this swap, which consumes its kill bit: a kill
+        // committed on it is recorded before the reason is decided (I9);
+        // its notification waits for the discharge (no user code before
+        // every caller is answered). The drop's swap and D are two steps
+        // (`Introspection.tla` `DropSwap`, `Die`): an ordinary kill may
+        // come between them.
+        trace::intro_section(id, || {
+            #[cfg(feature = "introspection")]
+            if let Some(signal) = &self.report {
+                if crate::introspection::activity::kill_committed(signal.meta.activity().die()) {
+                    self.kill_notice = crate::link::kill_record(signal);
+                }
+            }
+            if dropped {
+                trace::intro(id, "Drop", "");
+            }
+        });
         let mut skipped = false;
         let mut own_reason = false;
         let reason = trace::life_section(id, || {
@@ -273,10 +293,6 @@ impl<C: Fn()> ActorCleanup<C> {
                 trace::LifeEvent::new(if dropped { "Drop" } else { "Die" }, id)
                     .x(trace::life_reason(&reason))
             });
-            // Introspection.tla: the drop's swap, then D, as two steps.
-            if dropped {
-                trace::intro(id, "Drop", "");
-            }
             trace::intro(id, "Die", trace::intro_reason(&reason));
             self.close(reason)
         });
@@ -344,6 +360,10 @@ impl<C: Fn()> ActorCleanup<C> {
         }
         if let Some(replies) = &self.replies {
             replies.end_discharge();
+        }
+        #[cfg(feature = "introspection")]
+        if let Some(notice) = self.kill_notice.take() {
+            notice.notify();
         }
         if let Some(reason) = self.skip_log.take() {
             log_stopped_skipped(self.id, "", "runtime_drop", Some(&reason), false);

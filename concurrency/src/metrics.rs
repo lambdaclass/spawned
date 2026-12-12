@@ -259,6 +259,10 @@ counters!(
     watchdog_long_mailboxes_total,
     watchdog_starvations_total,
     watchdog_reports_dropped_total,
+    // The fenced kill (`kill_after`): kills committed, and kills due whose
+    // CAS failed (the activity had ended).
+    watchdog_kills_total,
+    watchdog_kills_skipped_total,
 );
 
 /// A watchdog report (`detector`: 0 long poll, 1 long turn, 2 long mailbox,
@@ -276,6 +280,17 @@ pub(crate) fn watchdog(detector: u8, dropped: bool) {
         }
     };
     counter.fetch_add(1, Relaxed);
+}
+
+/// A fenced kill of the watchdog: committed, or skipped (its CAS failed).
+#[cfg(feature = "introspection")]
+pub(crate) fn watchdog_kill(committed: bool) {
+    if committed {
+        &COUNTERS.watchdog_kills_total
+    } else {
+        &COUNTERS.watchdog_kills_skipped_total
+    }
+    .fetch_add(1, Relaxed);
 }
 
 /// Process aggregates (see [`Snapshot`]). The deadline service's and the

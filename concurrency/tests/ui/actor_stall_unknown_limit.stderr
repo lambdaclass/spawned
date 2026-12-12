@@ -1,0 +1,5 @@
+error: unknown stall limit, expected `long_turn`, `long_poll`, `long_mailbox` or `kill_after`
+ --> tests/ui/actor_stall_unknown_limit.rs:3:15
+  |
+3 | #[actor(stall(kill_now = "3s"))]
+  |               ^^^^^^^^

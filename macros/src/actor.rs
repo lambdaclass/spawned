@@ -167,7 +167,8 @@ pub(crate) fn expand(attr: TokenStream, item: TokenStream) -> TokenStream {
     // `inspect` (through `Inspect`) or `inspect = debug` (the `Debug` form):
     // `Actor::FORMAT_STATUS` for `get_status`.
     let mut inspect: Option<Option<Ident>> = None;
-    // `stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500))`:
+    // `stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500),
+    // kill_after = "30s")`:
     // `Actor::STALL` for the watchdog.
     let mut stall: Option<proc_macro2::TokenStream> = None;
     let bridge_traits: Vec<Ident> = if attr.is_empty() {
@@ -862,8 +863,8 @@ fn respan(tokens: proc_macro2::TokenStream, span: proc_macro2::Span) -> proc_mac
         .collect()
 }
 
-/// The inside of `stall(...)`: `long_turn` and `long_poll` take a duration
-/// string (`"250ms"`, `"3s"`, `"2m"`) or `"off"`; `long_mailbox` takes
+/// The inside of `stall(...)`: `long_turn`, `long_poll` and `kill_after`
+/// take a duration string (`"250ms"`, `"3s"`, `"2m"`) or `"off"`; `long_mailbox` takes
 /// `(enable, disable)` or `"off"`.
 fn parse_stall(input: syn::parse::ParseStream) -> syn::Result<proc_macro2::TokenStream> {
     let limits = quote! { spawned_concurrency::introspection::StallLimits };
@@ -878,7 +879,7 @@ fn parse_stall(input: syn::parse::ParseStream) -> syn::Result<proc_macro2::Token
         }
         let _: syn::Token![=] = input.parse()?;
         match name.as_str() {
-            "long_turn" | "long_poll" => {
+            "long_turn" | "long_poll" | "kill_after" => {
                 let text: syn::LitStr = input.parse()?;
                 let value =
                     match parse_duration_ms(&text.value()) {
@@ -924,7 +925,7 @@ fn parse_stall(input: syn::parse::ParseStream) -> syn::Result<proc_macro2::Token
             _ => {
                 return Err(syn::Error::new(
                     key.span(),
-                    "unknown stall limit, expected `long_turn`, `long_poll` or `long_mailbox`",
+                    "unknown stall limit, expected `long_turn`, `long_poll`, `long_mailbox` or `kill_after`",
                 ))
             }
         }
@@ -956,7 +957,32 @@ fn parse_duration_ms(text: &str) -> Option<Option<u64>> {
 
 #[cfg(test)]
 mod stall_tests {
-    use super::parse_duration_ms;
+    use super::{parse_duration_ms, parse_stall};
+
+    fn stall(tokens: &str) -> syn::Result<String> {
+        syn::parse::Parser::parse_str(parse_stall, tokens).map(|out| out.to_string())
+    }
+
+    #[test]
+    fn kill_after_parses_like_the_other_durations() {
+        let out = stall(r#"kill_after = "30s""#).unwrap();
+        assert!(out.contains("kill_after"), "{out}");
+        assert!(out.contains("from_millis (30000u64)"), "{out}");
+        let off = stall(r#"long_turn = "3s", kill_after = "off""#).unwrap();
+        assert!(
+            off.contains("kill_after (spawned_concurrency :: introspection :: Limit :: Off)"),
+            "{off}"
+        );
+        assert!(stall(r#"kill_after = "3h""#).is_err());
+        assert!(stall(r#"kill_after = "1s", kill_after = "2s""#)
+            .unwrap_err()
+            .to_string()
+            .contains("given twice"));
+        assert!(stall(r#"kill_now = "1s""#)
+            .unwrap_err()
+            .to_string()
+            .contains("`kill_after`"));
+    }
 
     #[test]
     fn durations_parse_or_refuse() {

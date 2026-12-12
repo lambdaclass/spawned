@@ -15,12 +15,24 @@
 //!   `probe_runtime` names of it are one target) at a time.
 //! - **D4 long mailbox**: `len >= enable`, cleared at `len <= disable`.
 //!
-//! Policy: report only (the fenced kill is a later step). Each stall is
-//! reported at its threshold, again at 2x and 4x (for D4, 2x and 4x the
-//! `enable` length), and once more (`Ended`) when it is over. Reads are out of band (I1): activity words and mailbox
-//! counters, in `ActorId` order, with no waker, no user code and no
-//! scheduling decision, so a simulated run's tape is the same with or
-//! without [`Watchdog::check_now`].
+//! Policy: report D1, D3 and D4. Each stall is reported at its threshold,
+//! again at 2x and 4x (for D4, 2x and 4x the `enable` length), and once more
+//! (`Ended`) when it is over. With `kill_after` (off by default, per type
+//! with `StallLimits::kill_after`), D2 adds the **fenced kill** (I9): an
+//! activity the watchdog itself has seen open for `kill_after` is killed by
+//! one CAS on its activity word, which commits only if that same activity is
+//! still open; a failed CAS has no effect and is reported `KillSkipped`. A
+//! committed kill is recorded as `Killed` through the ordinary kill path,
+//! and whichever of that record and the activity's own end comes first makes
+//! the final reason `Killed` (the run loop's end swap returns the bit). Like
+//! any kill it never preempts the activity (L3): the actor ends `Killed` when
+//! it returns. A long poll (D1) is never killed: it can be legitimate work.
+//!
+//! Reads are out of band (I1): activity words and mailbox counters, in
+//! `ActorId` order, with no waker, no user code and no scheduling decision,
+//! so a simulated run's tape is the same with or without a report-only
+//! [`Watchdog::check_now`]. A kill-capable check changes the run, and
+//! replays identically for the same seed and script (I12).
 //!
 //! [`Watchdog::start`] runs a sampling thread and a delivery thread (OS
 //! threads, so they work when every runtime worker is blocked). Sampling
@@ -59,6 +71,11 @@ pub struct WatchdogConfig {
     pub long_mailbox: Option<(u64, u64)>,
     /// D3 (default 250 ms). Not under the simulator.
     pub starvation: Option<Duration>,
+    /// The fenced kill (default `None`: off): an activity the watchdog has
+    /// itself seen open this long is killed, for D2 (long turns) only. The
+    /// actor ends `Killed` when the activity returns (a kill never preempts,
+    /// L3), without `stopped()` unless `stopped()` is the activity.
+    pub kill_after: Option<Duration>,
     /// Write a process snapshot (JSON) here when a stall is reported: at
     /// most one file a second, the newest 16 kept.
     pub dump_dir: Option<std::path::PathBuf>,
@@ -75,6 +92,7 @@ impl Default for WatchdogConfig {
             long_turn: Some(Duration::from_secs(10)),
             long_mailbox: Some((10_000, 1_000)),
             starvation: Some(Duration::from_millis(250)),
+            kill_after: None,
             dump_dir: None,
             report_capacity: 1024,
         }
@@ -104,6 +122,11 @@ impl WatchdogConfig {
     }
     pub fn starvation(mut self, limit: Option<Duration>) -> Self {
         self.starvation = limit;
+        self
+    }
+    /// The fenced kill's threshold (`None`: never kill).
+    pub fn kill_after(mut self, limit: Option<Duration>) -> Self {
+        self.kill_after = limit;
         self
     }
     pub fn dump_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
@@ -152,6 +175,13 @@ pub enum ReportAction {
     /// mailbox drained, the probe ran, the actor is gone, or the runtime is
     /// no longer probed (its group retired, or `remove_probe`).
     Ended,
+    /// D2 with `kill_after`: the fenced kill committed on the open activity
+    /// the report names; the actor ends `Killed` when it returns.
+    KillCommitted,
+    /// D2 with `kill_after`: the kill was due but its CAS failed (the
+    /// activity ended or another began first, a kill was already committed,
+    /// or the actor is past its death point). Nothing was done.
+    KillSkipped,
 }
 
 impl ReportAction {
@@ -159,6 +189,8 @@ impl ReportAction {
         match self {
             ReportAction::Reported => "reported",
             ReportAction::Ended => "ended",
+            ReportAction::KillCommitted => "kill_committed",
+            ReportAction::KillSkipped => "kill_skipped",
         }
     }
 }
@@ -239,6 +271,10 @@ pub struct WatchdogStats {
     pub reports: u64,
     /// Reports dropped because delivery was behind.
     pub reports_dropped: u64,
+    /// Fenced kills committed (`kill_after`).
+    pub kills: u64,
+    /// Fenced kills due whose CAS failed.
+    pub kills_skipped: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -320,7 +356,9 @@ impl Watchdog {
     }
 
     /// One sampling pass over every actor and runtime, now; returns its
-    /// reports. A started watchdog also delivers them.
+    /// reports. A started watchdog also delivers them. Report-only unless
+    /// the config sets `kill_after` (or a type sets its own): then a due
+    /// long turn is killed in this pass (`KillCommitted`).
     pub fn check_now(&self) -> Vec<StallReport> {
         self.pass(None)
     }
@@ -336,7 +374,10 @@ impl Watchdog {
     }
 
     fn pass(&self, only: Option<SystemId>) -> Vec<StallReport> {
-        let reports = run_pass(&self.shared, only);
+        let (reports, kills) = run_pass(&self.shared, only);
+        // After the sampler lock: a woken waker may even call `check_now`
+        // again.
+        notify_all(kills);
         #[cfg(not(spawned_sim))]
         if let Some(threads) = &self.threads {
             threads.deliver(&self.shared, &reports);
@@ -349,19 +390,78 @@ impl Watchdog {
     }
 }
 
-fn run_pass(shared: &Shared, only: Option<SystemId>) -> Vec<StallReport> {
-    let reports = lock(&shared.sampler).pass(Instant::now(), only);
+/// Run the notifications of the kills one pass recorded. They run user code
+/// (wakers registered through `Context::stopping()`), so each is isolated:
+/// guarded against a panic ([`KillNotice::notify`]) and, outside the
+/// simulator, on a short-lived thread of its own, so a waker that blocks
+/// holds back neither sampling, the watchdog's drop, `check_now`'s caller,
+/// nor another actor's notice. The threads are bounded by the kills: one per
+/// committed kill, and an activity is killed at most once (after being seen
+/// open for `kill_after`). A notice whose thread cannot be spawned runs on
+/// the calling thread rather than be lost. Under the simulator (no threads)
+/// they run on the calling thread, in `ActorId` order, each guarded.
+///
+/// [`KillNotice::notify`]: crate::link::KillNotice::notify
+fn notify_all(kills: Vec<crate::link::KillNotice>) {
+    for notice in kills {
+        #[cfg(not(spawned_sim))]
+        {
+            let notice = Arc::new(Mutex::new(Some(notice)));
+            let handed = Arc::clone(&notice);
+            let spawned = std::thread::Builder::new()
+                .name("spawned-watchdog-kill".into())
+                .spawn(move || {
+                    if let Some(notice) = lock(&handed).take() {
+                        notice.notify();
+                    }
+                });
+            if spawned.is_err() {
+                if let Some(notice) = lock(&notice).take() {
+                    notice.notify();
+                }
+            }
+        }
+        #[cfg(spawned_sim)]
+        notice.notify();
+    }
+}
+
+/// One pass; returns its reports and the notifications of the kills it
+/// recorded, which the caller runs outside the sampler lock and off the
+/// sampling thread (they may run user wakers registered through
+/// `Context::stopping()`).
+fn run_pass(
+    shared: &Shared,
+    only: Option<SystemId>,
+) -> (Vec<StallReport>, Vec<crate::link::KillNotice>) {
+    let (reports, kills) = {
+        let mut sampler = lock(&shared.sampler);
+        let reports = sampler.pass(Instant::now(), only);
+        (reports, std::mem::take(&mut sampler.kills))
+    };
     let mut stats = lock(&shared.stats);
     stats.passes += 1;
     stats.reports += reports.len() as u64;
+    for report in &reports {
+        match report.action {
+            ReportAction::KillCommitted => stats.kills += 1,
+            ReportAction::KillSkipped => stats.kills_skipped += 1,
+            _ => {}
+        }
+    }
     drop(stats);
     #[cfg(feature = "metrics")]
     for report in &reports {
-        if report.action == ReportAction::Reported {
-            crate::metrics::watchdog(detector_index(report.detector), false);
+        match report.action {
+            ReportAction::Reported => {
+                crate::metrics::watchdog(detector_index(report.detector), false)
+            }
+            ReportAction::KillCommitted => crate::metrics::watchdog_kill(true),
+            ReportAction::KillSkipped => crate::metrics::watchdog_kill(false),
+            ReportAction::Ended => {}
         }
     }
-    reports
+    (reports, kills)
 }
 
 #[cfg(feature = "metrics")]
@@ -476,14 +576,26 @@ struct Seen {
     poll: Option<Watch<(u64, u64)>>,
     /// The mailbox is over its limit since this sighting.
     mailbox: Option<Watch<()>>,
+    /// The open activity a fenced kill was attempted on (once per activity).
+    kill_tried: Option<(u64, Kind)>,
+    /// The open activity and the instant right after the watchdog's first
+    /// read that saw it open: the start of its kill eligibility (I9: the
+    /// watchdog itself has seen it open for `kill_after`).
+    kill_since: Option<((u64, Kind), Instant)>,
     /// Set by the first report of any detector.
     who: Option<Who>,
 }
 
-struct Sampler {
+pub(super) struct Sampler {
     config: WatchdogConfig,
     actors: BTreeMap<ActorId, Seen>,
     probes: probes::Probes,
+    /// This watchdog, for the trace's one-watchdog rule
+    /// (`lifecycle_trace::intro_watchdog`).
+    id: u64,
+    /// The notifications of kills recorded in this pass, taken by
+    /// [`run_pass`] and run outside the sampler lock.
+    pub(super) kills: Vec<crate::link::KillNotice>,
 }
 
 /// One actor in one pass.
@@ -492,6 +604,12 @@ struct Context<'a> {
     read: &'a Read,
     /// Its turns are futures: its activity has a poll state.
     has_poll_state: bool,
+    /// With a kill policy: instants right before and right after `read`.
+    read_window: Option<(Instant, Instant)>,
+    /// D1 applies: its polls run on a shared async worker.
+    d1_applies: bool,
+    /// The sampling watchdog's id (trace recording).
+    watchdog: u64,
 }
 
 /// A usable config: zero durations become 1 ms; a mailbox limit gets
@@ -501,6 +619,7 @@ fn normalized(mut config: WatchdogConfig) -> WatchdogConfig {
     config.long_poll = floor(config.long_poll);
     config.long_turn = floor(config.long_turn);
     config.starvation = floor(config.starvation);
+    config.kill_after = floor(config.kill_after);
     config.long_mailbox = config.long_mailbox.map(|(enable, disable)| {
         let enable = enable.max(1);
         (enable, disable.min(enable - 1))
@@ -509,15 +628,20 @@ fn normalized(mut config: WatchdogConfig) -> WatchdogConfig {
 }
 
 impl Sampler {
-    fn new(config: WatchdogConfig) -> Self {
+    pub(super) fn new(config: WatchdogConfig) -> Self {
         Self {
             config: normalized(config),
             actors: BTreeMap::new(),
             probes: probes::Probes::default(),
+            id: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
+            kills: Vec::new(),
         }
     }
 
-    fn pass(&mut self, now: Instant, only: Option<SystemId>) -> Vec<StallReport> {
+    pub(super) fn pass(&mut self, now: Instant, only: Option<SystemId>) -> Vec<StallReport> {
         let mut reports = Vec::new();
         // In `ActorId` order (the table sorts its listing).
         let handles = super::table::all();
@@ -530,10 +654,27 @@ impl Sampler {
                 continue;
             }
             listed.push(handle.id());
-            // A contended read keeps the previous observation.
-            let Some(read) = meta.activity().read() else {
+            // Under a kill policy the read is timed on both sides: kill
+            // eligibility is measured between reads, never from the pass's
+            // start (a pass can be delayed after it took `now`).
+            let kill_policy = meta
+                .stall()
+                .kill_after
+                .resolve(self.config.kill_after)
+                .is_some();
+            let before = kill_policy.then(Instant::now);
+            // A contended read keeps the previous observation. Under a kill
+            // policy the read is the fenced kill's observation
+            // (`Introspection.tla` `Observe`), one trace step.
+            let read = if kill_policy {
+                observe(handle, self.id)
+            } else {
+                meta.activity().read()
+            };
+            let Some(read) = read else {
                 continue;
             };
+            let read_window = before.map(|before| (before, Instant::now()));
             let seen = self.actors.entry(handle.id()).or_insert_with(|| Seen {
                 system,
                 ..Seen::default()
@@ -542,16 +683,18 @@ impl Sampler {
                 handle,
                 read: &read,
                 has_poll_state: meta.host != Host::Native,
+                read_window,
+                d1_applies: polls_on_shared_worker(handle),
+                watchdog: self.id,
             };
-            let d1_applies = polls_on_shared_worker(handle);
             sample_actor(
                 &self.config,
                 meta.stall(),
                 seen,
                 &cx,
-                d1_applies,
                 now,
                 &mut reports,
+                &mut self.kills,
             );
         }
         debug_assert!(
@@ -637,9 +780,9 @@ fn sample_actor(
     limits: StallLimits,
     seen: &mut Seen,
     cx: &Context<'_>,
-    d1_applies: bool,
     now: Instant,
     reports: &mut Vec<StallReport>,
+    kills: &mut Vec<crate::link::KillNotice>,
 ) {
     let read = cx.read;
     let id = cx.handle.id();
@@ -682,8 +825,39 @@ fn sample_actor(
         }
     }
 
+    // D2's fenced kill (design, "The fenced kill"): eligible once the
+    // watchdog itself has seen this open activity for `kill_after`: from
+    // right after the first read that saw it open to right before this
+    // read, which saw it again (the stamp and the pass's start never
+    // decide); one CAS, once per activity.
+    let kill_after = limits.kill_after.resolve(config.kill_after);
+    match (open, kill_after, cx.read_window) {
+        (Some(key), Some(kill_after), Some((before, after))) => {
+            let since = match seen.kill_since {
+                Some((seen_key, since)) if seen_key == key => since,
+                _ => {
+                    seen.kill_since = Some((key, after));
+                    after
+                }
+            };
+            let observed = before.saturating_duration_since(since);
+            if seen.kill_tried != Some(key) && observed >= kill_after {
+                seen.kill_tried = Some(key);
+                let committed = fenced_kill(cx.handle, read, kills, cx.watchdog);
+                let mut report = report(Detector::LongTurn, cx, message_kind, observed, 0, None);
+                report.action = if committed {
+                    ReportAction::KillCommitted
+                } else {
+                    ReportAction::KillSkipped
+                };
+                reports.push(remember(&mut seen.who, report));
+            }
+        }
+        _ => seen.kill_since = None,
+    }
+
     // D1: the same poll, still running.
-    let poll = if d1_applies {
+    let poll = if cx.d1_applies {
         read.open_poll().map(|word| (read.turn(), word))
     } else {
         None
@@ -755,6 +929,70 @@ fn sample_actor(
         (Some(watch), _) => watch.last = now,
         (None, _) => {}
     }
+}
+
+/// A kill-capable read of the actor's activity word: one trace step
+/// (`Introspection.tla` `Observe`), so the run loop's begins and ends are
+/// ordered around it in a recorded trace.
+fn observe(handle: &ChildHandle, watchdog: u64) -> Option<Read> {
+    use crate::lifecycle_trace as trace;
+    let target = handle.signal_target();
+    let id = target.id.raw();
+    trace::intro_section(id, || {
+        let read = target.meta.activity().read();
+        if read.is_some() {
+            trace::intro_watchdog(id, watchdog, "Observe", "");
+        }
+        read
+    })
+}
+
+/// Failpoint `watchdog.before_cas` (error path): wait, at most 10 s, until
+/// the observed activity has ended or the actor died, so the end swap wins
+/// the race deterministically.
+#[cfg(feature = "failpoints")]
+fn wait_until_moved(target: &crate::link::SignalTarget, read: &Read) {
+    let observed = read.word & !super::activity::word::KILL;
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < until {
+        match target.meta.activity().read() {
+            Some(now) if now.word & !super::activity::word::KILL == observed => {}
+            _ => return,
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// The fenced kill on the activity `read` observed: the commit CAS, then,
+/// only if it succeeded, `Killed` recorded through the ordinary kill path
+/// (idempotent; inert past D), its notification pushed to `kills` (run by
+/// the caller outside the sampler lock and off the sampling thread). Two
+/// trace steps, never one critical section, so the race with the run
+/// loop's end swap stays observable (`Introspection.tla` `KillCas` /
+/// `KillCasFail`, then `KillRecord`; the read it acts on was the
+/// `Observe` step, [`observe`]). Returns whether it committed.
+fn fenced_kill(
+    handle: &ChildHandle,
+    read: &Read,
+    kills: &mut Vec<crate::link::KillNotice>,
+    watchdog: u64,
+) -> bool {
+    use crate::lifecycle_trace as trace;
+    let target = handle.signal_target();
+    let id = target.id.raw();
+    fail_point!("watchdog.before_cas" => wait_until_moved(target, read));
+    let committed = trace::intro_section(id, || {
+        let committed = target.meta.activity().commit_kill(read).is_ok();
+        trace::intro_watchdog(id, watchdog, "Cas", if committed { "ok" } else { "fail" });
+        committed
+    });
+    if committed {
+        trace::intro_section(id, || {
+            kills.extend(crate::link::kill_record(target));
+            trace::intro_watchdog(id, watchdog, "Record", "");
+        });
+    }
+    committed
 }
 
 /// The highest of 1x, 2x and 4x `enable` that `len` reaches and `watch` has
@@ -1290,7 +1528,8 @@ mod threads {
                 .spawn(move || {
                     // A message or a dropped sender is the stop.
                     while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
-                        let found = run_pass(&shared, None);
+                        let (found, kills) = run_pass(&shared, None);
+                        notify_all(kills);
                         send_all(&shared, &sender, found);
                     }
                 })

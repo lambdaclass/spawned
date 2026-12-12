@@ -741,12 +741,16 @@ mod imp {
     // recording is on, one log each.
     static INTRO_ON: AtomicBool = AtomicBool::new(false);
     static INTRO: Mutex<BTreeMap<u64, Vec<super::IntroEvent>>> = Mutex::new(BTreeMap::new());
+    /// The one watchdog whose events a traced actor's log records (the
+    /// model has one watchdog): the first to record one claims the actor.
+    static INTRO_WATCHDOG: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
     /// Start recording the introspection events of every actor spawned
     /// from now on. Tests that record must not run concurrently.
     pub fn record_introspection() {
         atomic(|| {
             lock(&INTRO).clear();
+            lock(&INTRO_WATCHDOG).clear();
             INTRO_ON.store(true, Ordering::Release);
         });
     }
@@ -755,6 +759,7 @@ mod imp {
     pub fn take_introspection(id: u64) -> Vec<super::IntroEvent> {
         atomic(|| {
             INTRO_ON.store(false, Ordering::Release);
+            lock(&INTRO_WATCHDOG).remove(&id);
             lock(&INTRO).remove(&id).unwrap_or_default()
         })
     }
@@ -780,6 +785,20 @@ mod imp {
                 events.push(super::IntroEvent { action, x });
             }
         }
+    }
+
+    /// Record a watchdog's action on actor `id` (inside its section).
+    /// `Introspection.tla` has one watchdog: the first watchdog to record
+    /// one claims the actor's log, and any other watchdog's actions are
+    /// recorded with `x = "other"`, which `TraceIntrospection.tla` rejects
+    /// (such a trace is outside the model, never silently accepted).
+    #[cfg(feature = "introspection")]
+    pub(crate) fn intro_watchdog(id: u64, watchdog: u64, action: &'static str, x: &'static str) {
+        if !intro_traced(id) {
+            return;
+        }
+        let claimed = *lock(&INTRO_WATCHDOG).entry(id).or_insert(watchdog);
+        intro(id, action, if claimed == watchdog { x } else { "other" });
     }
 
     /// Record an event of actor `t` (inside its section).
@@ -1604,6 +1623,9 @@ mod imp {
     #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn intro(_: u64, _: &'static str, _: &'static str) {}
+    #[allow(dead_code)]
+    #[inline(always)]
+    pub(crate) fn intro_watchdog(_: u64, _: u64, _: &'static str, _: &'static str) {}
     #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn life_spawn(_: u64, _: u64) {}
