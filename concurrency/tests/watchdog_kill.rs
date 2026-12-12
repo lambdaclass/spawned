@@ -752,6 +752,142 @@ mod real_time {
             assert!(log.stopped_done.load(Ordering::SeqCst));
         }
     }
+
+    /// A kill's notification runs user code: wakers registered through
+    /// `Context::stopping()`. It runs outside the sampler lock (a waker may
+    /// call `check_now` again) and, for a started watchdog, off the
+    /// sampling thread (a waker that blocks stalls neither sampling nor the
+    /// watchdog's drop).
+    #[cfg(feature = "async")]
+    mod wakers {
+        use super::*;
+        use spawned_concurrency::introspection::{Limit, StallLimits};
+        use spawned_concurrency::tasks::{Actor, ActorStart, Backend, Context, Handler};
+        use std::future::Future;
+        use std::sync::OnceLock;
+        use std::task::{Wake, Waker};
+
+        /// What the woken waker does.
+        type OnWake = Box<dyn Fn() + Send + Sync>;
+
+        struct Probe(OnWake);
+        impl Wake for Probe {
+            fn wake(self: Arc<Self>) {
+                (self.0)();
+            }
+        }
+
+        /// Killed by its own limit only (the watchdogs here kill nothing
+        /// else in the process).
+        struct Wakes;
+        impl Actor for Wakes {
+            const STALL: StallLimits = StallLimits::INHERIT.kill_after(Limit::At(KILL_AFTER));
+        }
+
+        /// Poll `ctx.stopping()` once with a waker running `on_wake`, then
+        /// hold the turn on the gate (the future stays registered).
+        struct Park(OnWake, Gate);
+        impl Message for Park {
+            type Result = ();
+        }
+        impl Handler<Park> for Wakes {
+            async fn handle(
+                &mut self,
+                msg: Park,
+                reply: PendingReply<'_, ()>,
+                ctx: &Context<Self>,
+            ) {
+                let Park(on_wake, gate) = msg;
+                let mut stopping = Box::pin(ctx.stopping());
+                let waker = Waker::from(Arc::new(Probe(on_wake)));
+                let polled = stopping
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker));
+                assert!(polled.is_pending());
+                gate.pass();
+                drop(stopping);
+                reply.reply(());
+            }
+        }
+
+        fn quiet() -> WatchdogConfig {
+            killing(None)
+        }
+
+        /// The waker calls `check_now` on the watchdog whose pass killed:
+        /// it runs after the sampler lock is released, so it returns.
+        #[test]
+        fn a_kill_waker_may_check_again() {
+            let _serial = serial();
+            static WATCHDOG: OnceLock<Watchdog> = OnceLock::new();
+            let watchdog = WATCHDOG.get_or_init(|| Watchdog::manual(quiet()));
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            let _guard = rt.enter();
+            let actor = Wakes.with_options(Backend::Thread).spawn().unwrap();
+            let (woke_tx, woke) = std_mpsc::channel();
+            let woke_tx = Mutex::new(woke_tx);
+            let (gate, entered, release) = Gate::new();
+            let on_wake: OnWake = Box::new(move || {
+                let again = WATCHDOG.get().unwrap().check_now();
+                let _ = woke_tx.lock().unwrap().send(again.len());
+            });
+            actor.send(Park(on_wake, gate)).unwrap();
+            entered.recv_timeout(LIMIT).unwrap();
+            let id = actor.id();
+            let (done_tx, done) = std_mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(until_kill(watchdog, id));
+            });
+            let reports = done
+                .recv_timeout(LIMIT)
+                .expect("check_now deadlocked in the kill's waker");
+            committed(&reports);
+            woke.recv_timeout(LIMIT).expect("the waker ran");
+            release.send(()).unwrap();
+            assert_eq!(exit_of(&actor.child_handle()), ExitReason::Killed);
+        }
+
+        /// A started watchdog: the waker blocks until released. Sampling
+        /// goes on meanwhile, and dropping the watchdog returns.
+        #[test]
+        fn a_blocking_kill_waker_stalls_neither_sampling_nor_drop() {
+            let _serial = serial();
+            let watchdog = Watchdog::start(quiet().sample_every(Duration::from_millis(5))).unwrap();
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            let _guard = rt.enter();
+            let actor = Wakes.with_options(Backend::Thread).spawn().unwrap();
+            let (woke_tx, woke) = std_mpsc::channel();
+            let (unblock_tx, unblock) = std_mpsc::channel::<()>();
+            let blocking = Mutex::new((woke_tx, unblock));
+            let (gate, entered, release) = Gate::new();
+            let on_wake: OnWake = Box::new(move || {
+                let blocking = blocking.lock().unwrap();
+                let _ = blocking.0.send(());
+                let _ = blocking.1.recv_timeout(LIMIT);
+            });
+            actor.send(Park(on_wake, gate)).unwrap();
+            entered.recv_timeout(LIMIT).unwrap();
+            woke.recv_timeout(LIMIT).expect("the kill woke the waker");
+            assert_eq!(watchdog.stats().kills, 1);
+            let passes = watchdog.stats().passes;
+            let until = Instant::now() + LIMIT;
+            while watchdog.stats().passes < passes + 5 {
+                assert!(Instant::now() < until, "sampling stalled behind the waker");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (dropped_tx, dropped) = std_mpsc::channel();
+            std::thread::spawn(move || {
+                drop(watchdog);
+                let _ = dropped_tx.send(());
+            });
+            dropped
+                .recv_timeout(LIMIT)
+                .expect("dropping the watchdog waited for the waker");
+            unblock_tx.send(()).unwrap();
+            release.send(()).unwrap();
+            assert_eq!(exit_of(&actor.child_handle()), ExitReason::Killed);
+        }
+    }
 }
 
 /// Under the simulator: a kill-capable check changes the run, and replays

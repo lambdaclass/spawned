@@ -109,6 +109,11 @@ pub(crate) enum CommitRefused {
     AlreadyKilled,
     /// The actor is past its death point.
     Dead,
+    /// The turn id is saturated at [`MAX_TURN`]: consecutive activities of
+    /// one kind would have identical words, so a stale observation could
+    /// commit on a later activity. Such a slot is never killed (the design's
+    /// finite-identifier rule).
+    Exhausted,
 }
 
 impl Words {
@@ -182,14 +187,18 @@ impl Words {
 
     /// Commit a kill on the activity `observed` was read from: one CAS from
     /// `(N, open, kill=0)` to `(N, open, kill=1)`. It fails, with no effect,
-    /// when that activity ended, another began, the word is DEAD, or a kill
-    /// is already committed. Returns the word the CAS found.
+    /// when that activity ended, another began, the word is DEAD, a kill
+    /// is already committed, or the turn id is saturated (no CAS then).
+    /// Returns the word the CAS found.
     pub(crate) fn commit_kill(&self, observed: u64) -> Result<u64, (CommitRefused, u64)> {
         if Kind::from_bits(observed) == Kind::Dead {
             return Err((CommitRefused::Dead, observed));
         }
         if observed & OPEN == 0 {
             return Err((CommitRefused::Moved, observed));
+        }
+        if turn_of(observed) >= MAX_TURN {
+            return Err((CommitRefused::Exhausted, observed));
         }
         let expected = observed & !KILL;
         match self.word.compare_exchange(

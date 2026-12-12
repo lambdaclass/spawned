@@ -507,6 +507,37 @@ mod tests {
         assert_eq!(slot.read().unwrap().turn(), MAX_TURN);
     }
 
+    /// A saturated slot is never killed: two consecutive activities of one
+    /// kind have the same word there, so an observation of the first would
+    /// otherwise commit on the second (the finite-identifier rule).
+    #[test]
+    fn a_saturated_slot_takes_no_fenced_kill() {
+        let slot = ActivitySlot::default();
+        let mut cache = TagCache::default();
+        let ping = Begin::Message(Kind::MessageTurn, "app::Ping");
+        slot.run
+            .words
+            .word
+            .store(word(MAX_TURN - 2, false, Kind::Idle), Ordering::Relaxed);
+        // The last unsaturated id still takes a commit.
+        assert_eq!(slot.begin(ping, &mut cache), MAX_TURN - 1);
+        assert!(slot.commit_kill(&slot.read().unwrap()).is_ok());
+        assert!(kill_committed(slot.end()));
+        // Saturated: the first activity is observed, ends, and the next one
+        // (same kind, same word) is open when the stale CAS would run.
+        assert_eq!(slot.begin(ping, &mut cache), MAX_TURN);
+        let stale = slot.read().unwrap();
+        assert!(!kill_committed(slot.end()));
+        assert_eq!(slot.begin(ping, &mut cache), MAX_TURN);
+        assert_eq!(slot.read().unwrap().word, stale.word);
+        assert_eq!(
+            slot.commit_kill(&stale).unwrap_err().0,
+            CommitRefused::Exhausted
+        );
+        assert!(!slot.read().unwrap().kill_pending());
+        assert!(!kill_committed(slot.end()));
+    }
+
     /// The fenced kill's commit: only on the observed open activity,
     /// never twice, never after it ended, after another began or after D;
     /// every end and the death swap return the bit.

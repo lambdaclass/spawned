@@ -81,18 +81,52 @@ pub(crate) type ActivityRef<'a> = std::marker::PhantomData<&'a ()>;
 /// End the run loop's current activity (tier 1): the end swap, and, when the
 /// word it replaced carries a committed fenced kill, `Killed` recorded on the
 /// exit request before anything else: before `stopped()` is decided, before
-/// the startup decision, before the next receive (I9; design, "The fenced
-/// kill", step 4). Every end of every activity comes here: a turn's return
-/// or panic, a status turn's end, `started()` and `stopped()` returning or
-/// panicking. (The runtime drop's swap is the death point's, in
-/// `actor_cleanup`.) Returns whether a kill was consumed.
-#[cfg(feature = "introspection")]
-pub(crate) fn end_activity(signal: &SignalTarget) -> bool {
-    let killed = activity::kill_committed(signal.meta.activity().end());
-    if killed {
-        crate::link::kill_request(signal);
+/// the startup decision, before the next receive, before panic diagnostics
+/// (I9; design, "The fenced kill", step 4). Every end of every activity
+/// comes here: a turn's return or panic, a status turn's end, `started()`
+/// and `stopped()` returning or panicking. (The runtime drop's swap is the
+/// death point's, in `actor_cleanup`.) Only the record happens here: the
+/// kill's notification (the run loop's wake, which may run wakers
+/// registered through `ctx.stopping()`, and the abandoned start waits) is
+/// returned, and the caller runs it with [`EndNotice::notify`] after its
+/// trace step and locks. Without the `introspection` feature this is
+/// nothing.
+#[inline]
+pub(crate) fn end_activity(signal: &SignalTarget) -> EndNotice {
+    #[cfg(feature = "introspection")]
+    {
+        EndNotice(if activity::kill_committed(signal.meta.activity().end()) {
+            crate::link::kill_record(signal)
+        } else {
+            None
+        })
     }
-    killed
+    #[cfg(not(feature = "introspection"))]
+    {
+        let _ = signal;
+        EndNotice
+    }
+}
+
+/// What [`end_activity`] consumed: a committed kill's notification.
+#[cfg(feature = "introspection")]
+#[must_use = "a consumed kill's notification must run (`notify`)"]
+pub(crate) struct EndNotice(Option<crate::link::KillNotice>);
+
+/// What [`end_activity`] consumed (nothing without `introspection`).
+#[cfg(not(feature = "introspection"))]
+#[must_use = "a consumed kill's notification must run (`notify`)"]
+pub(crate) struct EndNotice;
+
+impl EndNotice {
+    /// Run the notification (outside trace steps and locks).
+    #[inline]
+    pub(crate) fn notify(self) {
+        #[cfg(feature = "introspection")]
+        if let Some(notice) = self.0 {
+            notice.notify();
+        }
+    }
 }
 
 /// A new instance's tier 1 slot.

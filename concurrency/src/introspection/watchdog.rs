@@ -374,7 +374,12 @@ impl Watchdog {
     }
 
     fn pass(&self, only: Option<SystemId>) -> Vec<StallReport> {
-        let reports = run_pass(&self.shared, only);
+        let (reports, kills) = run_pass(&self.shared, only);
+        // The caller's thread, after the sampler lock: a woken waker may
+        // even call `check_now` again.
+        for notice in kills {
+            notice.notify();
+        }
         #[cfg(not(spawned_sim))]
         if let Some(threads) = &self.threads {
             threads.deliver(&self.shared, &reports);
@@ -387,8 +392,19 @@ impl Watchdog {
     }
 }
 
-fn run_pass(shared: &Shared, only: Option<SystemId>) -> Vec<StallReport> {
-    let reports = lock(&shared.sampler).pass(Instant::now(), only);
+/// One pass; returns its reports and the notifications of the kills it
+/// recorded, which the caller runs outside the sampler lock and off the
+/// sampling thread (they may run user wakers registered through
+/// `Context::stopping()`).
+fn run_pass(
+    shared: &Shared,
+    only: Option<SystemId>,
+) -> (Vec<StallReport>, Vec<crate::link::KillNotice>) {
+    let (reports, kills) = {
+        let mut sampler = lock(&shared.sampler);
+        let reports = sampler.pass(Instant::now(), only);
+        (reports, std::mem::take(&mut sampler.kills))
+    };
     let mut stats = lock(&shared.stats);
     stats.passes += 1;
     stats.reports += reports.len() as u64;
@@ -411,7 +427,7 @@ fn run_pass(shared: &Shared, only: Option<SystemId>) -> Vec<StallReport> {
             ReportAction::Ended => {}
         }
     }
-    reports
+    (reports, kills)
 }
 
 #[cfg(feature = "metrics")]
@@ -528,14 +544,21 @@ struct Seen {
     mailbox: Option<Watch<()>>,
     /// The open activity a fenced kill was attempted on (once per activity).
     kill_tried: Option<(u64, Kind)>,
+    /// The open activity and the instant right after the watchdog's first
+    /// read that saw it open: the start of its kill eligibility (I9: the
+    /// watchdog itself has seen it open for `kill_after`).
+    kill_since: Option<((u64, Kind), Instant)>,
     /// Set by the first report of any detector.
     who: Option<Who>,
 }
 
-struct Sampler {
+pub(super) struct Sampler {
     config: WatchdogConfig,
     actors: BTreeMap<ActorId, Seen>,
     probes: probes::Probes,
+    /// The notifications of kills recorded in this pass, taken by
+    /// [`run_pass`] and run outside the sampler lock.
+    pub(super) kills: Vec<crate::link::KillNotice>,
 }
 
 /// One actor in one pass.
@@ -544,6 +567,10 @@ struct Context<'a> {
     read: &'a Read,
     /// Its turns are futures: its activity has a poll state.
     has_poll_state: bool,
+    /// With a kill policy: instants right before and right after `read`.
+    read_window: Option<(Instant, Instant)>,
+    /// D1 applies: its polls run on a shared async worker.
+    d1_applies: bool,
 }
 
 /// A usable config: zero durations become 1 ms; a mailbox limit gets
@@ -562,15 +589,16 @@ fn normalized(mut config: WatchdogConfig) -> WatchdogConfig {
 }
 
 impl Sampler {
-    fn new(config: WatchdogConfig) -> Self {
+    pub(super) fn new(config: WatchdogConfig) -> Self {
         Self {
             config: normalized(config),
             actors: BTreeMap::new(),
             probes: probes::Probes::default(),
+            kills: Vec::new(),
         }
     }
 
-    fn pass(&mut self, now: Instant, only: Option<SystemId>) -> Vec<StallReport> {
+    pub(super) fn pass(&mut self, now: Instant, only: Option<SystemId>) -> Vec<StallReport> {
         let mut reports = Vec::new();
         // In `ActorId` order (the table sorts its listing).
         let handles = super::table::all();
@@ -583,10 +611,27 @@ impl Sampler {
                 continue;
             }
             listed.push(handle.id());
-            // A contended read keeps the previous observation.
-            let Some(read) = meta.activity().read() else {
+            // Under a kill policy the read is timed on both sides: kill
+            // eligibility is measured between reads, never from the pass's
+            // start (a pass can be delayed after it took `now`).
+            let kill_policy = meta
+                .stall()
+                .kill_after
+                .resolve(self.config.kill_after)
+                .is_some();
+            let before = kill_policy.then(Instant::now);
+            // A contended read keeps the previous observation. Under a kill
+            // policy the read is the fenced kill's observation
+            // (`Introspection.tla` `Observe`), one trace step.
+            let read = if kill_policy {
+                observe(handle)
+            } else {
+                meta.activity().read()
+            };
+            let Some(read) = read else {
                 continue;
             };
+            let read_window = before.map(|before| (before, Instant::now()));
             let seen = self.actors.entry(handle.id()).or_insert_with(|| Seen {
                 system,
                 ..Seen::default()
@@ -595,16 +640,17 @@ impl Sampler {
                 handle,
                 read: &read,
                 has_poll_state: meta.host != Host::Native,
+                read_window,
+                d1_applies: polls_on_shared_worker(handle),
             };
-            let d1_applies = polls_on_shared_worker(handle);
             sample_actor(
                 &self.config,
                 meta.stall(),
                 seen,
                 &cx,
-                d1_applies,
                 now,
                 &mut reports,
+                &mut self.kills,
             );
         }
         debug_assert!(
@@ -690,9 +736,9 @@ fn sample_actor(
     limits: StallLimits,
     seen: &mut Seen,
     cx: &Context<'_>,
-    d1_applies: bool,
     now: Instant,
     reports: &mut Vec<StallReport>,
+    kills: &mut Vec<crate::link::KillNotice>,
 ) {
     let read = cx.read;
     let id = cx.handle.id();
@@ -736,28 +782,38 @@ fn sample_actor(
     }
 
     // D2's fenced kill (design, "The fenced kill"): eligible once the
-    // watchdog's own first sighting of this open activity is `kill_after`
-    // old (the stamp never decides); one CAS, once per activity.
-    if let (Some(watch), Some(kill_after)) = (
-        seen.turn.as_ref(),
-        limits.kill_after.resolve(config.kill_after),
-    ) {
-        let observed = now.saturating_duration_since(watch.first);
-        if seen.kill_tried != Some(watch.key) && observed >= kill_after {
-            seen.kill_tried = Some(watch.key);
-            let committed = fenced_kill(cx.handle, read);
-            let mut report = report(Detector::LongTurn, cx, message_kind, observed, 0, None);
-            report.action = if committed {
-                ReportAction::KillCommitted
-            } else {
-                ReportAction::KillSkipped
+    // watchdog itself has seen this open activity for `kill_after`: from
+    // right after the first read that saw it open to right before this
+    // read, which saw it again (the stamp and the pass's start never
+    // decide); one CAS, once per activity.
+    let kill_after = limits.kill_after.resolve(config.kill_after);
+    match (open, kill_after, cx.read_window) {
+        (Some(key), Some(kill_after), Some((before, after))) => {
+            let since = match seen.kill_since {
+                Some((seen_key, since)) if seen_key == key => since,
+                _ => {
+                    seen.kill_since = Some((key, after));
+                    after
+                }
             };
-            reports.push(remember(&mut seen.who, report));
+            let observed = before.saturating_duration_since(since);
+            if seen.kill_tried != Some(key) && observed >= kill_after {
+                seen.kill_tried = Some(key);
+                let committed = fenced_kill(cx.handle, read, kills);
+                let mut report = report(Detector::LongTurn, cx, message_kind, observed, 0, None);
+                report.action = if committed {
+                    ReportAction::KillCommitted
+                } else {
+                    ReportAction::KillSkipped
+                };
+                reports.push(remember(&mut seen.who, report));
+            }
         }
+        _ => seen.kill_since = None,
     }
 
     // D1: the same poll, still running.
-    let poll = if d1_applies {
+    let poll = if cx.d1_applies {
         read.open_poll().map(|word| (read.turn(), word))
     } else {
         None
@@ -831,15 +887,39 @@ fn sample_actor(
     }
 }
 
-/// The fenced kill on the activity `read` observed: the commit CAS, then,
-/// only if it succeeded, `Killed` through the ordinary kill path (idempotent;
-/// inert past D). Two trace steps, never one critical section, so the race
-/// with the run loop's end swap stays observable (`Introspection.tla`
-/// `KillCas`/`KillCasFail`, then `KillRecord`). Returns whether it committed.
-fn fenced_kill(handle: &ChildHandle, read: &Read) -> bool {
+/// A kill-capable read of the actor's activity word: one trace step
+/// (`Introspection.tla` `Observe`), so the run loop's begins and ends are
+/// ordered around it in a recorded trace.
+fn observe(handle: &ChildHandle) -> Option<Read> {
     use crate::lifecycle_trace as trace;
     let target = handle.signal_target();
     let id = target.id.raw();
+    trace::intro_section(id, || {
+        let read = target.meta.activity().read();
+        if read.is_some() {
+            trace::intro(id, "Observe", "");
+        }
+        read
+    })
+}
+
+/// The fenced kill on the activity `read` observed: the commit CAS, then,
+/// only if it succeeded, `Killed` recorded through the ordinary kill path
+/// (idempotent; inert past D), its notification pushed to `kills` (run by
+/// the caller outside the sampler lock and off the sampling thread). Two
+/// trace steps, never one critical section, so the race with the run
+/// loop's end swap stays observable (`Introspection.tla` `KillCas` /
+/// `KillCasFail`, then `KillRecord`; the read it acts on was the
+/// `Observe` step, [`observe`]). Returns whether it committed.
+fn fenced_kill(
+    handle: &ChildHandle,
+    read: &Read,
+    kills: &mut Vec<crate::link::KillNotice>,
+) -> bool {
+    use crate::lifecycle_trace as trace;
+    let target = handle.signal_target();
+    let id = target.id.raw();
+    fail_point!("watchdog.before_cas");
     let committed = trace::intro_section(id, || {
         let committed = target.meta.activity().commit_kill(read).is_ok();
         trace::intro(id, "Cas", if committed { "ok" } else { "fail" });
@@ -847,7 +927,7 @@ fn fenced_kill(handle: &ChildHandle, read: &Read) -> bool {
     });
     if committed {
         trace::intro_section(id, || {
-            crate::link::kill_request(target);
+            kills.extend(crate::link::kill_record(target));
             trace::intro(id, "Record", "");
         });
     }
@@ -1387,7 +1467,8 @@ mod threads {
                 .spawn(move || {
                     // A message or a dropped sender is the stop.
                     while let Err(mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(every) {
-                        let found = run_pass(&shared, None);
+                        let (found, kills) = run_pass(&shared, None);
+                        notify_elsewhere(kills);
                         send_all(&shared, &sender, found);
                     }
                 })
@@ -1402,6 +1483,34 @@ mod threads {
         /// Hand `check_now`'s reports to the delivery thread too.
         pub(super) fn deliver(&self, shared: &Shared, reports: &[StallReport]) {
             send_all(shared, &self.reports, reports.to_vec());
+        }
+    }
+
+    /// Run kill notifications off the sampling thread (they may run user
+    /// wakers, which must not stall sampling or the watchdog's drop): one
+    /// short-lived thread per pass that killed. If no thread can be
+    /// spawned they run here rather than be lost.
+    fn notify_elsewhere(kills: Vec<crate::link::KillNotice>) {
+        if kills.is_empty() {
+            return;
+        }
+        let kills = Arc::new(Mutex::new(Some(kills)));
+        let handed = Arc::clone(&kills);
+        let spawned = std::thread::Builder::new()
+            .name("spawned-watchdog-kill".into())
+            .spawn(move || {
+                if let Some(kills) = lock(&handed).take() {
+                    for notice in kills {
+                        notice.notify();
+                    }
+                }
+            });
+        if spawned.is_err() {
+            if let Some(kills) = lock(&kills).take() {
+                for notice in kills {
+                    notice.notify();
+                }
+            }
         }
     }
 

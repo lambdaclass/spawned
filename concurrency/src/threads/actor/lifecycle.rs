@@ -371,6 +371,7 @@ pub(super) fn run_actor_receiving<A: Actor>(
         }
         killed
     });
+    let mut start_panic = None;
     let (returned, continuation) = if early {
         (crate::start::Returned::NotBegun, None)
     } else {
@@ -386,11 +387,9 @@ pub(super) fn run_actor_receiving<A: Actor>(
         match start_result {
             Err(panic) => {
                 let msg = panic_message(&*panic);
-                // The payload is user code too: its destructor may panic (L6).
-                crate::mailbox::dispose_panic(panic);
-                crate::actor_cleanup::log_safely(|| {
-                    tracing::error!("Panic in started() callback: {msg}");
-                });
+                // Disposed and logged after the startup decision, which
+                // ends started()'s activity first (I9).
+                start_panic = Some(panic);
                 (crate::start::Returned::Panic(msg), None)
             }
             Ok(init) => {
@@ -403,14 +402,14 @@ pub(super) fn run_actor_receiving<A: Actor>(
     // under the exit-request and cell locks. No failed start runs stopped().
     let trapping = ctx.shared.trap_exit.load(Ordering::Acquire);
     let continued = continuation.is_some();
+    let mut end_notice = None;
     let row = crate::lifecycle_trace::start_section(|| {
         crate::lifecycle_trace::life_section(trace_id, || {
             // started()'s activity ends in this step: a fenced kill
             // committed while it ran is recorded before the decision, which
             // then takes the kill row (no stopped(), L5; I9).
-            #[cfg(feature = "introspection")]
             if !early {
-                crate::introspection::end_activity(&ctx.shared.signal);
+                end_notice = Some(crate::introspection::end_activity(&ctx.shared.signal));
             }
             let row = cell.decide(
                 &request,
@@ -452,6 +451,16 @@ pub(super) fn run_actor_receiving<A: Actor>(
             row
         })
     });
+    if let Some(notice) = end_notice {
+        notice.notify();
+    }
+    if let (Some(panic), crate::start::Returned::Panic(msg)) = (start_panic, &returned) {
+        // The payload is user code too: its destructor may panic (L6).
+        crate::mailbox::dispose_panic(panic);
+        crate::actor_cleanup::log_safely(|| {
+            tracing::error!("Panic in started() callback: {msg}");
+        });
+    }
     if row != crate::start::Row::Ready {
         if let (crate::start::Returned::Error(cause), false) =
             (&returned, row == crate::start::Row::Error)
@@ -490,9 +499,9 @@ pub(super) fn run_actor_receiving<A: Actor>(
             }));
             ctx.shared.replies.end_turn(result.is_err());
             // A committed fenced kill is recorded at the end swap, before
-            // the receive loop's first stop check (I9).
-            #[cfg(feature = "introspection")]
-            crate::introspection::end_activity(&ctx.shared.signal);
+            // the receive loop's first stop check and before any panic
+            // diagnostic (I9).
+            crate::introspection::end_activity(&ctx.shared.signal).notify();
             if let Err(panic) = result {
                 let msg = panic_message(&*panic);
                 // The payload is user code too: its destructor may panic (L6).
@@ -576,12 +585,12 @@ pub(super) fn run_actor_receiving<A: Actor>(
                     // panic's step, below.
                     #[cfg(any(feature = "introspection", feature = "lifecycle-trace"))]
                     if result.is_ok() {
-                        crate::lifecycle_trace::intro_section(trace_id, || {
-                            #[cfg(feature = "introspection")]
-                            crate::introspection::end_activity(&ctx.shared.signal);
+                        let notice = crate::lifecycle_trace::intro_section(trace_id, || {
                             #[cfg(feature = "lifecycle-trace")]
                             crate::lifecycle_trace::intro(trace_id, "End", turn_kind);
+                            crate::introspection::end_activity(&ctx.shared.signal)
                         });
+                        notice.notify();
                     }
                     #[cfg(feature = "metrics")]
                     if let Some(observation) = observation {
@@ -589,22 +598,27 @@ pub(super) fn run_actor_receiving<A: Actor>(
                     }
                     if let Err(panic) = result {
                         let msg = panic_message(&*panic);
-                        // The payload is user code too: its destructor may panic (L6).
-                        crate::mailbox::dispose_panic(panic);
-                        crate::actor_cleanup::log_safely(|| {
-                            tracing::error!("Panic in message handler: {msg}");
-                        });
-                        // A panic begins exit, or replaces the requested reason
-                        // unless a kill was received.
-                        crate::lifecycle_trace::life_section(trace_id, || {
-                            #[cfg(feature = "introspection")]
-                            crate::introspection::end_activity(&ctx.shared.signal);
+                        // The turn ends, and a panic begins exit (or replaces
+                        // the requested reason unless a kill was received),
+                        // before any diagnostic code runs: a committed fenced
+                        // kill is recorded by the end swap first and
+                        // dominates the panic, and none can commit while the
+                        // payload drops or a subscriber logs.
+                        let notice = crate::lifecycle_trace::life_section(trace_id, || {
+                            let notice = crate::introspection::end_activity(&ctx.shared.signal);
                             crate::lifecycle_trace::life_emit(trace_id, || {
                                 crate::lifecycle_trace::LifeEvent::new("Panic", trace_id).x("turn")
                             });
                             crate::lifecycle_trace::intro(trace_id, "Panic", "turn");
                             link::lock_request(&request)
                                 .panic(ExitReason::Panic(format!("panic in handler: {msg}")));
+                            notice
+                        });
+                        notice.notify();
+                        // The payload is user code too: its destructor may panic (L6).
+                        crate::mailbox::dispose_panic(panic);
+                        crate::actor_cleanup::log_safely(|| {
+                            tracing::error!("Panic in message handler: {msg}");
                         });
                         break;
                     }
@@ -663,28 +677,32 @@ pub(super) fn run_actor_receiving<A: Actor>(
         // ran to its end cooperatively (L3); a fenced kill committed while
         // it ran makes the final reason `Killed` (I9). A panic ends it below.
         if stop_result.is_ok() {
-            crate::lifecycle_trace::intro_section(trace_id, || {
-                #[cfg(feature = "introspection")]
-                crate::introspection::end_activity(&ctx.shared.signal);
-                crate::lifecycle_trace::intro(trace_id, "HookEnd", "")
+            let notice = crate::lifecycle_trace::intro_section(trace_id, || {
+                crate::lifecycle_trace::intro(trace_id, "HookEnd", "");
+                crate::introspection::end_activity(&ctx.shared.signal)
             });
+            notice.notify();
         }
         if let Err(panic) = stop_result {
             let msg = panic_message(&*panic);
-            // The payload is user code too: its destructor may panic (L6).
-            crate::mailbox::dispose_panic(panic);
-            crate::actor_cleanup::log_safely(|| {
-                tracing::error!("Panic in stopped() callback: {msg}");
-            });
-            crate::lifecycle_trace::life_section(trace_id, || {
-                #[cfg(feature = "introspection")]
-                crate::introspection::end_activity(&ctx.shared.signal);
+            // stopped() ends and its panic is recorded before any diagnostic
+            // code runs (a committed fenced kill dominates it; none commits
+            // while the payload drops or a subscriber logs).
+            let notice = crate::lifecycle_trace::life_section(trace_id, || {
+                let notice = crate::introspection::end_activity(&ctx.shared.signal);
                 crate::lifecycle_trace::life_emit(trace_id, || {
                     crate::lifecycle_trace::LifeEvent::new("Panic", trace_id).x("stopped")
                 });
                 crate::lifecycle_trace::intro(trace_id, "HookPanic", "");
                 link::lock_request(&request)
                     .panic(ExitReason::Panic(format!("panic in stopped(): {msg}")));
+                notice
+            });
+            notice.notify();
+            // The payload is user code too: its destructor may panic (L6).
+            crate::mailbox::dispose_panic(panic);
+            crate::actor_cleanup::log_safely(|| {
+                tracing::error!("Panic in stopped() callback: {msg}");
             });
         }
     }

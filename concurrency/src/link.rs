@@ -586,15 +586,53 @@ fn apply_signal(
 /// swap returns the kill bit). Idempotent; inert past D or once a non-ready
 /// start froze the reason. Returns whether it applied.
 pub(crate) fn kill_request(target: &SignalTarget) -> bool {
+    match kill_record(target) {
+        Some(notice) => {
+            notice.notify();
+            true
+        }
+        None => false,
+    }
+}
+
+/// [`kill_request`]'s record alone: `Killed` in the exit request (under its
+/// lock), with the notification (the run loop's wake, which may run wakers
+/// registered through `ctx.stopping()`, and the abandoned start waits)
+/// returned for the caller to run where user code may run: after its locks
+/// and trace step, after the death point's discharge, or off the watchdog's
+/// sampling thread. `None` when the kill did not apply.
+pub(crate) fn kill_record(target: &SignalTarget) -> Option<KillNotice> {
     let mut request = lock_request(&target.request);
     if !request.kill() {
-        return false;
+        return None;
     }
     let waits = request.take_waiting_starts();
     drop(request);
-    (target.wake)();
-    abandon_waits(waits);
-    true
+    Some(KillNotice {
+        wake: Arc::clone(&target.wake),
+        waits,
+    })
+}
+
+/// The notification of a recorded kill ([`kill_record`]).
+#[must_use = "a recorded kill must be notified"]
+pub(crate) struct KillNotice {
+    wake: Arc<dyn Fn() + Send + Sync>,
+    waits: Vec<std::sync::Weak<crate::start::StartupCell>>,
+}
+
+impl KillNotice {
+    /// Wake the run loop and abandon the start waits.
+    pub(crate) fn notify(self) {
+        (self.wake)();
+        abandon_waits(self.waits);
+    }
+}
+
+impl std::fmt::Debug for KillNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KillNotice").finish_non_exhaustive()
+    }
 }
 
 /// The actor's exit by a signal began: its pending start waits are

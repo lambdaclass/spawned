@@ -10,7 +10,8 @@
 //! - a committed kill is never lost: the end (or death) swap of the very
 //!   activity the watchdog observed returns the kill bit, exactly once, and
 //!   no other end does (a stale observation never kills the next activity);
-//! - a commit happens only on an open word and never after DEAD;
+//! - a commit happens only on an open word and never after DEAD, nor on a
+//!   saturated turn id (where consecutive activities share a word);
 //! - an accepted read is never mixed: open, idle or dead, its tag, stamp and
 //!   poll word belong to the activity its word names (an idle read that sees
 //!   the next activity's tag before its word is retried, never accepted).
@@ -68,6 +69,7 @@ fn watchdog(words: &Words) -> Option<u64> {
                 CommitRefused::Dead => assert_eq!(Kind::from_bits(found), Kind::Dead),
                 CommitRefused::AlreadyKilled => assert!(kill_committed(found)),
                 CommitRefused::Moved => assert_ne!(found & !word::KILL, read.word),
+                CommitRefused::Exhausted => assert_eq!(word::turn_of(found), word::MAX_TURN),
             }
             None
         }
@@ -126,6 +128,31 @@ fn a_stale_observation_never_kills_the_next_activity() {
             Some(other) => panic!("committed on turn {other}"),
             None => assert!(!kill_committed(first) && !kill_committed(second)),
         }
+    });
+}
+
+/// At the saturated maximum turn id two consecutive message activities have
+/// the same word, so a stale observation of the first could commit on the
+/// second: no commit happens there at all.
+#[test]
+fn a_saturated_slot_never_takes_a_stale_kill() {
+    model(|| {
+        let words = Arc::new(Words::default());
+        words.word.store(
+            word::word(word::MAX_TURN - 1, false, Kind::Idle),
+            loom::sync::atomic::Ordering::Relaxed,
+        );
+        let writer = {
+            let words = words.clone();
+            loom::thread::spawn(move || {
+                let first = message_activity(&words, word::MAX_TURN);
+                let second = message_activity(&words, word::MAX_TURN);
+                (first, second)
+            })
+        };
+        assert_eq!(watchdog(&words), None);
+        let (first, second) = writer.join().unwrap();
+        assert!(!kill_committed(first) && !kill_committed(second));
     });
 }
 
