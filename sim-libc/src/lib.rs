@@ -379,12 +379,14 @@ mod imp {
     ) -> libc::c_long {
         if n == libc::SYS_getrandom {
             let quiet = (a3 as libc::c_uint) & GRND_INSECURE != 0;
-            // SAFETY: for SYS_getrandom, `a1` is a buffer valid for `a2`
-            // writes per the syscall's contract.
-            if a2 >= 0
-                && unsafe { random(a1 as *mut u8, a2 as usize, "syscall(SYS_getrandom)", quiet) }
-            {
-                return a2;
+            if a2 >= 0 {
+                // SAFETY: for SYS_getrandom, `a1` is a buffer valid for `a2`
+                // writes per the syscall's contract.
+                let filled =
+                    unsafe { random(a1 as *mut u8, a2 as usize, "syscall(SYS_getrandom)", quiet) };
+                if filled {
+                    return a2;
+                }
             }
         }
         static REAL: AtomicUsize = AtomicUsize::new(0);

@@ -605,11 +605,17 @@ where
 // ---------------------------------------------------------------------------
 
 /// The harness with `explore`: PCT finds the planted lost update, prints the
-/// report (strategy, seed, tape, shrunk tape) and fails the test.
-#[spawned_macros::sim_test(explore = "pct:d=2", iterations = 200)]
+/// report (strategy, seed, tape, shrunk tape) and fails the test. It ignores
+/// the `SPAWNED_SIM_*` sweep variables: `SPAWNED_SIM_SEED=0` alone cuts PCT
+/// to one run, which need not find the bug.
+#[test]
 #[should_panic(expected = "both workers read 0 before either wrote")]
-async fn sim_test_pct_finds_lost_update() {
-    lost_update_two_workers().await;
+fn sim_test_pct_finds_lost_update() {
+    SimTest::new()
+        .explore("pct:d=2")
+        .iterations(200)
+        .ignore_env_overrides()
+        .run(|_| lost_update_two_workers());
 }
 
 /// The harness with a bounded DFS on a bug-free body passes, reporting the

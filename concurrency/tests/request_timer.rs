@@ -3,7 +3,7 @@
 use spawned_concurrency::{
     message::Message,
     tasks::{Actor, ActorStart, Context, Handler},
-    ActorError, Deadline, PendingReply, ReplyTo,
+    Deadline, PendingReply, ReplyTo,
 };
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ async fn requests_after_virtual_time_advance_keep_their_full_timeout() {
         let began = tokio::time::Instant::now();
         assert!(matches!(
             actor.request_with_timeout(Park, duration).await,
-            Err(ActorError::RequestTimeout)
+            Err(spawned_concurrency::ActorError::RequestTimeout)
         ));
         assert!(began.elapsed() >= duration, "timeout fired early");
         assert!(began.elapsed() <= duration + Duration::from_millis(2));
@@ -54,7 +54,7 @@ async fn wall_time_while_paused_cannot_expire_a_new_request() {
     let began = tokio::time::Instant::now();
     assert!(matches!(
         actor.request_with_timeout(Park, duration).await,
-        Err(ActorError::RequestTimeout)
+        Err(spawned_concurrency::ActorError::RequestTimeout)
     ));
     assert!(
         began.elapsed() >= duration,
