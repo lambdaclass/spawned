@@ -30,6 +30,19 @@ def require_rejected(trace, mutate, label, tlc):
     print(f"REJECTED mutation: {label}")
 
 
+def require_accepted(trace, mutate, label, tlc):
+    """The baseline of a control: a mutation that must still replay."""
+    good = copy.deepcopy(trace)
+    mutate(good["events"])
+    with tempfile.TemporaryDirectory(prefix="good-trace-") as directory:
+        path = Path(directory) / "trace.json"
+        path.write_text(json.dumps(good))
+        _, verdict, detail = trace_check.check(str(path), tlc, None)
+        if verdict != "ACCEPTED":
+            raise AssertionError(f"{label}: expected acceptance, got {verdict}: {detail}")
+    print(f"ACCEPTED baseline: {label}")
+
+
 def move_resume_early(events):
     resume = next(i for i, e in enumerate(events) if e["a"] == "CResume")
     stop = next(i for i, e in enumerate(events) if e["a"] == "CStop")
@@ -660,6 +673,19 @@ def introspection_trace_controls(traces, tlc):
         events[:] = [e for e in events if e["a"] != "Observe"]
     require_rejected(wedged, cas_without_observation,
                      "a fenced-kill CAS without the watchdog's observation", tlc)
+
+    def observe_again(events):
+        events.insert(at(events, "Observe") + 1, {"a": "Observe", "x": ""})
+
+    def second_watchdog(events):
+        # Another watchdog samples the actor right after the first one's
+        # observation, where the same watchdog observing again replays
+        # (checked below): only the "other" mark rejects it.
+        events.insert(at(events, "Observe") + 1, {"a": "Observe", "x": "other"})
+    require_accepted(wedged, observe_again,
+                     "the same watchdog observing again", tlc)
+    require_rejected(wedged, second_watchdog,
+                     "a second watchdog's observation in a one-watchdog trace", tlc)
 
     lost = by_name["introspection_fenced_kill_loses_to_the_end_swap"]
 

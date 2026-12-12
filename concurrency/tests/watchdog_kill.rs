@@ -847,6 +847,68 @@ mod real_time {
             assert_eq!(exit_of(&actor.child_handle()), ExitReason::Killed);
         }
 
+        /// One pass kills two actors. The first one's waker blocks (then,
+        /// in a second round, panics): the second actor's notice still
+        /// runs, so it does not stay suspended despite its
+        /// `KillCommitted` report.
+        #[test]
+        fn each_kill_notice_runs_on_its_own() {
+            let _serial = serial();
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            let _guard = rt.enter();
+            for first_panics in [false, true] {
+                let watchdog = Arc::new(Watchdog::manual(quiet()));
+                let first = Wakes.with_options(Backend::Thread).spawn().unwrap();
+                let second = Wakes.with_options(Backend::Thread).spawn().unwrap();
+                assert!(first.id() < second.id(), "notices run in ActorId order");
+                let (unblock_tx, unblock) = std_mpsc::channel::<()>();
+                let unblock = Mutex::new(unblock);
+                let on_first: OnWake = Box::new(move || {
+                    if first_panics {
+                        panic!("a kill's waker panics");
+                    }
+                    let _ = unblock.lock().unwrap().recv_timeout(LIMIT);
+                });
+                let (woke_tx, woke) = std_mpsc::channel();
+                let woke_tx = Mutex::new(woke_tx);
+                let on_second: OnWake = Box::new(move || {
+                    let _ = woke_tx.lock().unwrap().send(());
+                });
+                let (gate, first_in, first_release) = Gate::new();
+                first.send(Park(on_first, gate)).unwrap();
+                first_in.recv_timeout(LIMIT).unwrap();
+                let (gate, second_in, second_release) = Gate::new();
+                second.send(Park(on_second, gate)).unwrap();
+                second_in.recv_timeout(LIMIT).unwrap();
+                // Both are first seen in one pass, so one pass kills both.
+                let (ids, checker) = ((first.id(), second.id()), Arc::clone(&watchdog));
+                std::thread::spawn(move || {
+                    let until = Instant::now() + LIMIT;
+                    while Instant::now() < until {
+                        let reports = checker.check_now();
+                        let committed = |id| {
+                            reports.iter().any(|r| {
+                                r.actor_id == Some(id) && r.action == ReportAction::KillCommitted
+                            })
+                        };
+                        if committed(ids.0) || committed(ids.1) {
+                            assert!(committed(ids.0) && committed(ids.1), "{reports:#?}");
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                });
+                woke.recv_timeout(LIMIT)
+                    .expect("the second actor's notice waited for the first's waker");
+                unblock_tx.send(()).unwrap();
+                first_release.send(()).unwrap();
+                second_release.send(()).unwrap();
+                for actor in [&first, &second] {
+                    assert_eq!(exit_of(&actor.child_handle()), ExitReason::Killed);
+                }
+            }
+        }
+
         /// A started watchdog: the waker blocks until released. Sampling
         /// goes on meanwhile, and dropping the watchdog returns.
         #[test]

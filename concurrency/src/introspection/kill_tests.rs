@@ -709,6 +709,106 @@ mod panic_diagnostics {
                 assert!(panic_reason(&exit_within(&actor.child_handle())));
             });
         }
+
+        /// A panic payload that records its destruction.
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        /// A `ctx.stopping()` waker recording whether the payload was
+        /// already disposed when it ran.
+        struct SeesDropped {
+            dropped: Arc<AtomicBool>,
+            seen: Arc<std::sync::Mutex<Option<bool>>>,
+        }
+        impl std::task::Wake for SeesDropped {
+            fn wake(self: Arc<Self>) {
+                let dropped = self.dropped.load(Ordering::SeqCst);
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_or_insert(dropped);
+            }
+        }
+
+        type Parked = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+        struct PanicAfterKill {
+            gate: Gate,
+            dropped: Arc<AtomicBool>,
+            seen: Arc<std::sync::Mutex<Option<bool>>>,
+            parked: Arc<std::sync::Mutex<Vec<Parked>>>,
+        }
+        impl Message for PanicAfterKill {
+            type Result = ();
+        }
+        impl Handler<PanicAfterKill> for Panics {
+            async fn handle(
+                &mut self,
+                msg: PanicAfterKill,
+                _: PendingReply<'_, ()>,
+                ctx: &Context<Self>,
+            ) {
+                let mut stopping: Parked = Box::pin(ctx.stopping());
+                let waker = std::task::Waker::from(Arc::new(SeesDropped {
+                    dropped: msg.dropped.clone(),
+                    seen: msg.seen.clone(),
+                }));
+                let polled = stopping
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(&waker));
+                assert!(polled.is_pending());
+                // Registered past the turn (an unwinding turn drops its
+                // locals before the end swap).
+                msg.parked
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(stopping);
+                msg.gate.pass();
+                std::panic::panic_any(Dropped(msg.dropped));
+            }
+        }
+
+        /// A kill committed (CAS only) before the handler panics: the end
+        /// swap consumes and records it, and its notification (a waker of
+        /// `ctx.stopping()`) runs only once the panic payload is disposed.
+        #[test]
+        fn a_kill_notice_runs_after_the_panic_payload_is_disposed() {
+            let rt = spawned_rt::tasks::Runtime::new().unwrap();
+            rt.block_on(async {
+                let actor = Panics {
+                    in_stopped: None,
+                    stopped_ran: Arc::new(AtomicBool::new(false)),
+                }
+                .with_options(Backend::Thread)
+                .spawn()
+                .unwrap();
+                let (gate, entered, release) = Gate::new();
+                let seen = Arc::new(std::sync::Mutex::new(None));
+                let parked = Arc::new(std::sync::Mutex::new(Vec::new()));
+                actor
+                    .send(PanicAfterKill {
+                        gate,
+                        dropped: Arc::new(AtomicBool::new(false)),
+                        seen: seen.clone(),
+                        parked: parked.clone(),
+                    })
+                    .unwrap();
+                entered.recv_timeout(LIMIT).unwrap();
+                commit_only(&actor.child_handle());
+                release.send(()).unwrap();
+                assert_eq!(exit_within(&actor.child_handle()), ExitReason::Killed);
+                assert_eq!(
+                    *seen.lock().unwrap_or_else(|p| p.into_inner()),
+                    Some(true),
+                    "the kill's waker ran before the panic payload was disposed"
+                );
+                parked.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            });
+        }
     }
 
     mod threads_mode {

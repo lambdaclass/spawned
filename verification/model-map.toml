@@ -431,6 +431,7 @@ struct = "IntroEvent"
 emitters = [
     { call = '\blifecycle_trace::intro\(', arg = 1 },
     { call = '\btrace::intro\(', arg = 1 },
+    { call = '\btrace::intro_watchdog\(', arg = 2 },
 ]
 specs = ["verification/tla/TraceIntrospection.tla"]
 [trace.unlogged]

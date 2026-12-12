@@ -622,10 +622,21 @@ pub(crate) struct KillNotice {
 }
 
 impl KillNotice {
-    /// Wake the run loop and abandon the start waits.
+    /// Wake the run loop and abandon the start waits. Each part is guarded:
+    /// a waker that panics (user code registered through `ctx.stopping()`)
+    /// neither unwinds the caller nor skips the rest; its payload is
+    /// disposed of safely.
     pub(crate) fn notify(self) {
-        (self.wake)();
-        abandon_waits(self.waits);
+        let KillNotice { wake, waits } = self;
+        let woke = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+        let abandoned =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| abandon_waits(waits)));
+        for panic in [woke.err(), abandoned.err()].into_iter().flatten() {
+            crate::mailbox::dispose_panic(panic);
+            crate::actor_cleanup::log_safely(|| {
+                tracing::warn!("a waker woken by a kill panicked");
+            });
+        }
     }
 }
 
@@ -999,6 +1010,32 @@ pub(crate) fn has_link(table: &LinkTable, peer: ActorId) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// A kill's notification is guarded: a wake that panics neither
+    /// unwinds the caller nor stops the next notice (the inline paths:
+    /// the simulator, a notifier thread that could not be spawned).
+    #[test]
+    fn a_panicking_kill_wake_is_contained() {
+        let woken = Arc::new(AtomicUsize::new(0));
+        let panicking = KillNotice {
+            wake: Arc::new(|| panic!("a kill's waker panics")),
+            waits: Vec::new(),
+        };
+        let counted = {
+            let woken = Arc::clone(&woken);
+            KillNotice {
+                wake: Arc::new(move || {
+                    woken.fetch_add(1, Ordering::SeqCst);
+                }),
+                waits: Vec::new(),
+            }
+        };
+        for notice in [panicking, counted] {
+            notice.notify();
+        }
+        assert_eq!(woken.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn delivery_contains_callback_payload_and_subscriber_panics() {
         crate::drop_subprocess::run(

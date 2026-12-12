@@ -874,12 +874,14 @@ async fn message_loop<A: Actor, C: Fn()>(
                         .panic(ExitReason::Panic(format!("panic in handler: {msg}")));
                     notice
                 });
-                notice.notify();
                 // The payload is user code too: its destructor may panic (L6).
                 crate::mailbox::dispose_panic(panic);
                 crate::actor_cleanup::log_safely(|| {
                     tracing::error!("Panic in message handler: {msg}");
                 });
+                // Then the kill's notification (it may run user wakers): only
+                // once the payload is disposed and the diagnostics are done.
+                notice.notify();
                 true
             } else {
                 false
@@ -1106,18 +1108,20 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
             row
         })
     });
-    if let Some(notice) = end_notice {
-        notice.notify();
-    }
-    if let Some(waiter) = stopping_wake {
-        waiter.cancel();
-    }
+    // The panic payload is disposed and logged before any waker runs
+    // (the kill's notification, the stopping wake).
     if let (Some(panic), crate::start::Returned::Panic(msg)) = (start_panic, &returned) {
         // The payload is user code too: its destructor may panic (L6).
         crate::mailbox::dispose_panic(panic);
         crate::actor_cleanup::log_safely(|| {
             tracing::error!("Panic in started() callback: {msg}");
         });
+    }
+    if let Some(notice) = end_notice {
+        notice.notify();
+    }
+    if let Some(waiter) = stopping_wake {
+        waiter.cancel();
     }
     if row != crate::start::Row::Ready {
         if let (crate::start::Returned::Error(cause), false) =
@@ -1245,11 +1249,13 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
                 .panic(ExitReason::Panic(format!("panic in stopped(): {msg}")));
             notice
         });
-        notice.notify();
         // The payload is user code too: its destructor may panic (L6).
         crate::mailbox::dispose_panic(panic);
         crate::actor_cleanup::log_safely(|| {
             tracing::error!("Panic in stopped() callback: {msg}");
         });
+        // Then the kill's notification (it may run user wakers): only
+        // once the payload is disposed and the diagnostics are done.
+        notice.notify();
     }
 }

@@ -33,6 +33,10 @@
 (*   Observe    a kill-capable watchdog's read of the word (Observe), in  *)
 (*              the read's own step: the model's observation is the word  *)
 (*              at that step (a later Cas acts on it)                      *)
+(*              The model has one watchdog: the first watchdog to record   *)
+(*              an event claims the actor's log, and another watchdog's    *)
+(*              Observe, Cas or Record is recorded with x = "other" and    *)
+(*              rejected (a trace outside the model, never accepted).      *)
 (*   Cas        the watchdog's fenced-kill CAS: "ok" (KillCas) or "fail"   *)
 (*              (KillCasFail), in the CAS's own step                       *)
 (*   Record     the watchdog records the committed kill (KillRecord), a    *)
@@ -84,9 +88,10 @@ Step(e) ==
       [] e.a = "HookEnd"    -> HookEnd
       [] e.a = "HookPanic"  -> HookPanic
       [] e.a = "Drop"       -> DropSwap
-      [] e.a = "Observe"    -> Observe
-      [] e.a = "Cas"        -> IF e.x = "ok" THEN KillCas ELSE KillCasFail
-      [] e.a = "Record"     -> KillRecord
+      [] e.a = "Observe"    -> e.x = "" /\ Observe
+      [] e.a = "Cas"        -> \/ e.x = "ok" /\ KillCas
+                               \/ e.x = "fail" /\ KillCasFail
+      [] e.a = "Record"     -> e.x = "" /\ KillRecord
       [] e.a = "Die"        -> Die /\ ((ph = "dropping" /\ ~killed) \/ reason' = e.x)
       [] e.a = "Publish"    -> Publish
       [] OTHER              -> FALSE

@@ -3,14 +3,14 @@ Planted bug 39 (handler-panic-log-unguarded): The handler-panic diagnostic calls
 diff --git a/concurrency/src/tasks/actor/lifecycle.rs b/concurrency/src/tasks/actor/lifecycle.rs
 --- a/concurrency/src/tasks/actor/lifecycle.rs
 +++ b/concurrency/src/tasks/actor/lifecycle.rs
-@@ -877,9 +877,7 @@
-                 notice.notify();
+@@ -876,9 +876,7 @@
+                 });
                  // The payload is user code too: its destructor may panic (L6).
                  crate::mailbox::dispose_panic(panic);
 -                crate::actor_cleanup::log_safely(|| {
 -                    tracing::error!("Panic in message handler: {msg}");
 -                });
 +                tracing::error!("Panic in message handler: {msg}");
-                 true
-             } else {
-                 false
+                 // Then the kill's notification (it may run user wakers): only
+                 // once the payload is disposed and the diagnostics are done.
+                 notice.notify();

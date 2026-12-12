@@ -309,9 +309,11 @@ mod tasks_mode {
         use spawned_concurrency::failpoints::{self, Action, FailPoint, FailScenario};
         let _serial = serial();
         let _scenario = FailScenario::setup();
+        // Error: the watchdog waits until the observed turn has ended
+        // before its CAS (a handshake, not a timed delay).
         failpoints::configure(
             "watchdog.before_cas",
-            FailPoint::new(Action::Delay(Duration::from_millis(300))).times(1),
+            FailPoint::new(Action::Error).times(1),
         )
         .unwrap();
         let rt = spawned_rt::tasks::Runtime::new().unwrap();
@@ -337,7 +339,7 @@ mod tasks_mode {
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
-        // The watchdog is inside the delay: let the turn end.
+        // The watchdog holds its CAS until the word moves: let the turn end.
         let until = Instant::now() + LIMIT;
         while failpoints::stats("watchdog.before_cas").fired == 0 {
             assert!(Instant::now() < until, "the CAS was never reached");
@@ -363,6 +365,34 @@ mod tasks_mode {
             ],
         );
         assert!(!events.iter().any(|e| e == "Record"));
+    }
+
+    /// The model has one watchdog: the first watchdog to sample a traced
+    /// actor claims its log, and a second one's events are recorded as
+    /// `other` (which `TraceIntrospection.tla` rejects). The trace is not
+    /// written: it is outside the model by construction.
+    #[test]
+    fn a_second_watchdog_is_marked_outside_the_model() {
+        let _serial = serial();
+        let rt = spawned_rt::tasks::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let actor = spawn(Worker::default());
+        let (gate, entered, release) = Gate::new();
+        actor.send(Wedge(gate, false)).unwrap();
+        entered.recv_timeout(LIMIT).unwrap();
+        let first = Watchdog::manual(killing());
+        let second = Watchdog::manual(killing());
+        first.check_now();
+        second.check_now();
+        first.check_now();
+        release.send(()).unwrap();
+        actor.child_handle().stop();
+        assert_eq!(exit_of(&actor.child_handle()), ExitReason::Normal);
+        let events: Vec<String> = lifecycle_trace::take_introspection(raw(actor.id()))
+            .iter()
+            .map(|e| format!("{}:{}", e.action, e.x))
+            .collect();
+        in_order(&events, &["Observe:", "Observe:other", "Observe:"]);
     }
 
     /// The runtime drops an actor whose killed turn never returns: the drop

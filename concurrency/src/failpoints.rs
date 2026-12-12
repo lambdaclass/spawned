@@ -133,10 +133,11 @@ pub const SITES: &[Site] = &[
     },
     Site {
         name: "watchdog.before_cas",
-        has_error: false,
+        has_error: true,
         description: "A kill-capable watchdog between its read of an actor's activity word \
-                      (`Observe`) and its fenced-kill CAS. Delay lets the observed activity \
-                      end first: the CAS fails and nothing is killed (`watchdog_kill_trace`).",
+                      (`Observe`) and its fenced-kill CAS. Error: the watchdog waits (at \
+                      most 10 s) until the observed activity has ended, so the CAS fails and \
+                      nothing is killed (`watchdog_kill_trace`).",
     },
     Site {
         name: "child.factory",
