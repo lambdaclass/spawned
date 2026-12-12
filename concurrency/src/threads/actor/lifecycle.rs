@@ -383,8 +383,6 @@ pub(super) fn run_actor_receiving<A: Actor>(
             fail_point!("actor.before_started");
             crate::lifecycle_trace::with_actor(trace_id, || actor.started(&ctx).into())
         }));
-        #[cfg(feature = "introspection")]
-        ctx.shared.signal.meta.activity().end();
         match start_result {
             Err(panic) => {
                 let msg = panic_message(&*panic);
@@ -407,6 +405,13 @@ pub(super) fn run_actor_receiving<A: Actor>(
     let continued = continuation.is_some();
     let row = crate::lifecycle_trace::start_section(|| {
         crate::lifecycle_trace::life_section(trace_id, || {
+            // started()'s activity ends in this step: a fenced kill
+            // committed while it ran is recorded before the decision, which
+            // then takes the kill row (no stopped(), L5; I9).
+            #[cfg(feature = "introspection")]
+            if !early {
+                crate::introspection::end_activity(&ctx.shared.signal);
+            }
             let row = cell.decide(
                 &request,
                 &returned,
@@ -432,7 +437,12 @@ pub(super) fn run_actor_receiving<A: Actor>(
             // whatever the row) or panics.
             match &returned {
                 crate::start::Returned::Ready => {
-                    crate::lifecycle_trace::intro(trace_id, "StartEnd", "")
+                    crate::lifecycle_trace::intro(trace_id, "StartEnd", "");
+                    // A kill during started() (ordinary or fenced): exit
+                    // is decided in this step, without stopped() (L5).
+                    if row == crate::start::Row::Kill {
+                        crate::lifecycle_trace::intro(trace_id, "Exit", "skip");
+                    }
                 }
                 crate::start::Returned::Panic(_) => {
                     crate::lifecycle_trace::intro(trace_id, "StartPanic", "")
@@ -479,8 +489,10 @@ pub(super) fn run_actor_receiving<A: Actor>(
                 crate::lifecycle_trace::with_actor(trace_id, || envelope.handle(actor, &ctx));
             }));
             ctx.shared.replies.end_turn(result.is_err());
+            // A committed fenced kill is recorded at the end swap, before
+            // the receive loop's first stop check (I9).
             #[cfg(feature = "introspection")]
-            ctx.shared.signal.meta.activity().end();
+            crate::introspection::end_activity(&ctx.shared.signal);
             if let Err(panic) = result {
                 let msg = panic_message(&*panic);
                 // The payload is user code too: its destructor may panic (L6).
@@ -558,12 +570,17 @@ pub(super) fn run_actor_receiving<A: Actor>(
                         });
                     }));
                     ctx.shared.replies.end_turn(result.is_err());
-                    #[cfg(feature = "introspection")]
-                    ctx.shared.signal.meta.activity().end();
-                    #[cfg(feature = "lifecycle-trace")]
+                    // The end swap and its trace event are one step; a
+                    // committed fenced kill is recorded in it, before the
+                    // next stop check (I9). A panicked turn ends in its
+                    // panic's step, below.
+                    #[cfg(any(feature = "introspection", feature = "lifecycle-trace"))]
                     if result.is_ok() {
                         crate::lifecycle_trace::intro_section(trace_id, || {
-                            crate::lifecycle_trace::intro(trace_id, "End", turn_kind)
+                            #[cfg(feature = "introspection")]
+                            crate::introspection::end_activity(&ctx.shared.signal);
+                            #[cfg(feature = "lifecycle-trace")]
+                            crate::lifecycle_trace::intro(trace_id, "End", turn_kind);
                         });
                     }
                     #[cfg(feature = "metrics")]
@@ -580,6 +597,8 @@ pub(super) fn run_actor_receiving<A: Actor>(
                         // A panic begins exit, or replaces the requested reason
                         // unless a kill was received.
                         crate::lifecycle_trace::life_section(trace_id, || {
+                            #[cfg(feature = "introspection")]
+                            crate::introspection::end_activity(&ctx.shared.signal);
                             crate::lifecycle_trace::life_emit(trace_id, || {
                                 crate::lifecycle_trace::LifeEvent::new("Panic", trace_id).x("turn")
                             });
@@ -640,10 +659,13 @@ pub(super) fn run_actor_receiving<A: Actor>(
             fail_point!("actor.before_stopped");
             crate::lifecycle_trace::with_actor(trace_id, || actor.stopped(&ctx));
         }));
-        #[cfg(feature = "introspection")]
-        ctx.shared.signal.meta.activity().end();
+        // stopped() ends (the end swap and its trace event, one step): it
+        // ran to its end cooperatively (L3); a fenced kill committed while
+        // it ran makes the final reason `Killed` (I9). A panic ends it below.
         if stop_result.is_ok() {
             crate::lifecycle_trace::intro_section(trace_id, || {
+                #[cfg(feature = "introspection")]
+                crate::introspection::end_activity(&ctx.shared.signal);
                 crate::lifecycle_trace::intro(trace_id, "HookEnd", "")
             });
         }
@@ -655,6 +677,8 @@ pub(super) fn run_actor_receiving<A: Actor>(
                 tracing::error!("Panic in stopped() callback: {msg}");
             });
             crate::lifecycle_trace::life_section(trace_id, || {
+                #[cfg(feature = "introspection")]
+                crate::introspection::end_activity(&ctx.shared.signal);
                 crate::lifecycle_trace::life_emit(trace_id, || {
                     crate::lifecycle_trace::LifeEvent::new("Panic", trace_id).x("stopped")
                 });

@@ -141,13 +141,14 @@ pub fn protocol(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// redacted. Both set `Actor::FORMAT_STATUS`.
 ///
 /// `stall(...)` sets `Actor::STALL`, this type's limits for the stall
-/// watchdog (`introspection` feature): `long_turn` and `long_poll` take a
-/// duration (`"250ms"`, `"3s"`, `"2m"`) or `"off"`, `long_mailbox` takes
-/// `(enable, disable)` queued messages or `"off"`. Unset limits use the
-/// watchdog's defaults:
+/// watchdog (`introspection` feature): `long_turn`, `long_poll` and
+/// `kill_after` (the fenced kill of a long turn) take a duration (`"250ms"`,
+/// `"3s"`, `"2m"`) or `"off"`, `long_mailbox` takes `(enable, disable)`
+/// queued messages or `"off"`. Unset limits use the watchdog's defaults
+/// (`kill_after` is off unless the watchdog's config sets it):
 ///
 /// ```ignore
-/// #[actor(protocol = ChainProtocol, stall(long_turn = "3s", long_poll = "off"))]
+/// #[actor(protocol = ChainProtocol, stall(long_turn = "3s", long_poll = "off", kill_after = "30s"))]
 /// impl BlockChain { /* ... */ }
 /// ```
 ///

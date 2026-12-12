@@ -523,13 +523,8 @@ fn apply_signal(
     still_wanted: impl FnOnce(&ExitRequest) -> bool,
 ) {
     if origin == Origin::Direct && reason == ExitReason::Kill {
-        let mut request = lock_request(&target.request);
-        if request.kill() {
-            let waits = request.take_waiting_starts();
-            drop(request);
+        if kill_request(target) {
             trace::intro(target.id.raw(), "Kill", "");
-            (target.wake)();
-            abandon_waits(waits);
         }
         return;
     }
@@ -581,6 +576,25 @@ fn apply_signal(
         (target.wake)();
         abandon_waits(waits);
     }
+}
+
+/// The untrappable kill on `target`'s exit request: `Killed` supersedes any
+/// reason until D, a `stopped()` that has not begun is skipped, the run loop
+/// is woken (it dispatches nothing more) and the actor's pending start waits
+/// are abandoned. The ordinary `kill` takes it, and so does the fenced kill's
+/// record (the watchdog's after a committed CAS, the run loop's when an end
+/// swap returns the kill bit). Idempotent; inert past D or once a non-ready
+/// start froze the reason. Returns whether it applied.
+pub(crate) fn kill_request(target: &SignalTarget) -> bool {
+    let mut request = lock_request(&target.request);
+    if !request.kill() {
+        return false;
+    }
+    let waits = request.take_waiting_starts();
+    drop(request);
+    (target.wake)();
+    abandon_waits(waits);
+    true
 }
 
 /// The actor's exit by a signal began: its pending start waits are

@@ -49,6 +49,9 @@ mod watchdog;
 mod wire;
 #[cfg(feature = "introspection")]
 pub use watchdog::*;
+/// Every end consumes the fenced kill's bit (CAS only, no record).
+#[cfg(all(test, feature = "introspection", not(spawned_sim)))]
+mod kill_tests;
 
 /// An instance's tier 1 slot, shared by its mailbox and its metadata; `()`
 /// without the `introspection` feature.
@@ -74,6 +77,23 @@ pub(crate) type ActivityRef<'a> = Option<&'a activity::ActivitySlot>;
 #[cfg_attr(not(feature = "async"), allow(dead_code))]
 #[cfg(not(feature = "introspection"))]
 pub(crate) type ActivityRef<'a> = std::marker::PhantomData<&'a ()>;
+
+/// End the run loop's current activity (tier 1): the end swap, and, when the
+/// word it replaced carries a committed fenced kill, `Killed` recorded on the
+/// exit request before anything else: before `stopped()` is decided, before
+/// the startup decision, before the next receive (I9; design, "The fenced
+/// kill", step 4). Every end of every activity comes here: a turn's return
+/// or panic, a status turn's end, `started()` and `stopped()` returning or
+/// panicking. (The runtime drop's swap is the death point's, in
+/// `actor_cleanup`.) Returns whether a kill was consumed.
+#[cfg(feature = "introspection")]
+pub(crate) fn end_activity(signal: &SignalTarget) -> bool {
+    let killed = activity::kill_committed(signal.meta.activity().end());
+    if killed {
+        crate::link::kill_request(signal);
+    }
+    killed
+}
 
 /// A new instance's tier 1 slot.
 #[inline]
@@ -307,7 +327,7 @@ pub struct MailboxCounts {
 // ---------------------------------------------------------------------------
 
 /// An actor type's own stall limits (`Actor::STALL`, set with
-/// `#[actor(stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500)))]`).
+/// `#[actor(stall(long_turn = "3s", long_poll = "off", long_mailbox = (5000, 500), kill_after = "30s"))]`).
 /// Each limit left unset uses the watchdog's `WatchdogConfig` default; `off`
 /// disables that detector for the type. Read only by the watchdog
 /// (`introspection` feature); a constant, so it costs nothing otherwise.
@@ -320,6 +340,9 @@ pub struct StallLimits {
     pub long_poll: Limit<Duration>,
     /// D4: report at `enable` queued messages, clear at `disable`.
     pub long_mailbox: Limit<(u64, u64)>,
+    /// D2's fenced kill: an activity open this long is killed (`Off`: never
+    /// kill this type, whatever the watchdog's `kill_after`).
+    pub kill_after: Limit<Duration>,
 }
 
 /// One stall limit of an actor type.
@@ -352,6 +375,7 @@ impl StallLimits {
         long_turn: Limit::Inherit,
         long_poll: Limit::Inherit,
         long_mailbox: Limit::Inherit,
+        kill_after: Limit::Inherit,
     };
     pub const fn long_turn(mut self, limit: Limit<Duration>) -> Self {
         self.long_turn = limit;
@@ -363,6 +387,10 @@ impl StallLimits {
     }
     pub const fn long_mailbox(mut self, limit: Limit<(u64, u64)>) -> Self {
         self.long_mailbox = limit;
+        self
+    }
+    pub const fn kill_after(mut self, limit: Limit<Duration>) -> Self {
+        self.kill_after = limit;
         self
     }
 }
