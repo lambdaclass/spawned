@@ -655,6 +655,28 @@ def introspection_trace_controls(traces, tlc):
         require_rejected(by_name[name], panic_over_kill,
                          f"a panic in {label} after a commit over Killed", tlc)
 
+    def cas_without_observation(events):
+        # The CAS acts on no read of the word (its observation is lost).
+        events[:] = [e for e in events if e["a"] != "Observe"]
+    require_rejected(wedged, cas_without_observation,
+                     "a fenced-kill CAS without the watchdog's observation", tlc)
+
+    lost = by_name["introspection_fenced_kill_loses_to_the_end_swap"]
+
+    def stale_cas_commits(events):
+        # The observed turn ended, yet the stale CAS commits and records.
+        cas = at(events, "Cas", "fail")
+        events[cas]["x"] = "ok"
+        events.insert(cas + 1, {"a": "Record", "x": ""})
+    require_rejected(lost, stale_cas_commits,
+                     "a stale fenced-kill CAS committing after the end swap", tlc)
+
+    def drop_loses_kill(events):
+        # A kill committed before the runtime drop: the reason not Killed.
+        events[at(events, "Die")]["x"] = "Shutdown"
+    require_rejected(by_name["introspection_fenced_kill_then_runtime_drop"], drop_loses_kill,
+                     "a committed kill lost by the runtime drop", tlc)
+
     def started_kill_runs_stopped(events):
         # A kill during started(): stopped() run anyway.
         exit_at = at(events, "Exit", "skip")

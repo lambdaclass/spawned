@@ -30,6 +30,9 @@
 (*              ExternalKill; a repeated one changes nothing)              *)
 (*   Drop       the runtime dropped the actor before D (DropSwap: the     *)
 (*              swap to DEAD, its own step before D)                       *)
+(*   Observe    a kill-capable watchdog's read of the word (Observe), in  *)
+(*              the read's own step: the model's observation is the word  *)
+(*              at that step (a later Cas acts on it)                      *)
 (*   Cas        the watchdog's fenced-kill CAS: "ok" (KillCas) or "fail"   *)
 (*              (KillCasFail), in the CAS's own step                       *)
 (*   Record     the watchdog records the committed kill (KillRecord), a    *)
@@ -40,17 +43,18 @@
 (*                                                                         *)
 (* Unlogged: the status caller's deadline or a dropped receiver closing    *)
 (* the slot (StatusTimeout, a silent step; the Admit or Die that follows   *)
-(* tells whether it happened), and the watchdog's Observe (a read, silent  *)
-(* and taken only right before a Cas). Handlers are atomic: Suspend and    *)
-(* Resume are not taken. Not in the mapping (the trace is rejected): exit  *)
+(* tells whether it happened). Handlers are atomic: Suspend and Resume    *)
+(* are not taken. Not in the mapping (the trace is rejected): exit         *)
 (* signals other than a kill, trapped exits, links and monitors            *)
 (* (Lifecycle.tla), a start that fails without a panic or a kill (an init *)
 (* error, stop or ignore, the init timer, a kill before started() began)  *)
 (* and a continuation turn (Start.tla), more than one status request.     *)
 (*                                                                         *)
 (* Reason classes: a stop is the model's Shutdown (stopReq) whatever its   *)
-(* reason; Panic; Killed. After a drop the reason is not compared (the     *)
-(* code turns a Normal stop into Killed, the model keeps the class).       *)
+(* reason; Panic; Killed. After a drop without a recorded kill the reason  *)
+(* is not compared (the code turns a Normal stop into Killed, the model    *)
+(* keeps the class); with one (a fenced or ordinary kill) it must be       *)
+(* Killed.                                                                 *)
 (* verification/tla/trace_check.py (schema introspection-v1) generates the *)
 (* constants and runs TLC.                                                 *)
 (***************************************************************************)
@@ -80,9 +84,10 @@ Step(e) ==
       [] e.a = "HookEnd"    -> HookEnd
       [] e.a = "HookPanic"  -> HookPanic
       [] e.a = "Drop"       -> DropSwap
+      [] e.a = "Observe"    -> Observe
       [] e.a = "Cas"        -> IF e.x = "ok" THEN KillCas ELSE KillCasFail
       [] e.a = "Record"     -> KillRecord
-      [] e.a = "Die"        -> Die /\ (ph = "dropping" \/ reason' = e.x)
+      [] e.a = "Die"        -> Die /\ ((ph = "dropping" /\ ~killed) \/ reason' = e.x)
       [] e.a = "Publish"    -> Publish
       [] OTHER              -> FALSE
 
@@ -101,8 +106,6 @@ TraceNext ==
     /\ \/ (Step(Trace[i + 1]) \/ Env(Trace[i + 1])) /\ Ghosts /\ i' = i + 1
        \/ Repeated(Trace[i + 1]) /\ UNCHANGED vars /\ i' = i + 1
        \/ StatusTimeout /\ Ghosts /\ UNCHANGED i
-       \* The watchdog's read of the word before its CAS.
-       \/ Trace[i + 1].a = "Cas" /\ Observe /\ Ghosts /\ UNCHANGED i
 
 TraceSpec == TraceInit /\ [][TraceNext]_traceVars
 

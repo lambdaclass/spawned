@@ -87,7 +87,7 @@ jobs:
       - name: Record fenced-kill traces
         env:
           LIFECYCLE_TRACE_DIR: ${{ github.workspace }}/lifecycle-traces
-        run: cargo test --locked -p spawned-concurrency --features lifecycle-trace,introspection --test watchdog_kill_trace
+        run: cargo test --locked -p spawned-concurrency --features lifecycle-trace,introspection,failpoints --test watchdog_kill_trace
       - name: Validate traces and negative controls
         run: nix run .#check-tla -- --traces-only lifecycle-traces --negative-controls
       # Which model actions, projected states and transitions the recorded

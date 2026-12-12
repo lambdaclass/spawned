@@ -83,16 +83,19 @@ fn in_order(events: &[String], expected: &[&str]) {
     assert_eq!(at, expected.len(), "expected {expected:?} in {events:?}");
 }
 
+/// A watchdog config that only kills, at `KILL_AFTER`.
+fn killing() -> WatchdogConfig {
+    WatchdogConfig::new()
+        .long_poll(None)
+        .long_turn(None)
+        .long_mailbox(None)
+        .starvation(None)
+        .kill_after(Some(KILL_AFTER))
+}
+
 /// Check until the watchdog commits a kill on `id`.
 fn kill(id: ActorId) {
-    let watchdog = Watchdog::manual(
-        WatchdogConfig::new()
-            .long_poll(None)
-            .long_turn(None)
-            .long_mailbox(None)
-            .starvation(None)
-            .kill_after(Some(KILL_AFTER)),
-    );
+    let watchdog = Watchdog::manual(killing());
     let until = Instant::now() + LIMIT;
     loop {
         let reports = watchdog.check_now();
@@ -294,6 +297,72 @@ mod tasks_mode {
                 ],
             );
         }
+    }
+
+    /// The end swap wins the race: the watchdog observed the open turn,
+    /// is delayed before its CAS (failpoint `watchdog.before_cas`), the
+    /// turn ends meanwhile, and the CAS fails on the closed word. Nothing
+    /// is killed; the actor stops normally later.
+    #[cfg(feature = "failpoints")]
+    #[test]
+    fn the_end_swap_wins_the_race() {
+        use spawned_concurrency::failpoints::{self, Action, FailPoint, FailScenario};
+        let _serial = serial();
+        let _scenario = FailScenario::setup();
+        failpoints::configure(
+            "watchdog.before_cas",
+            FailPoint::new(Action::Delay(Duration::from_millis(300))).times(1),
+        )
+        .unwrap();
+        let rt = spawned_rt::tasks::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let actor = spawn(Worker::default());
+        let (gate, entered, release) = Gate::new();
+        actor.send(Wedge(gate, false)).unwrap();
+        entered.recv_timeout(LIMIT).unwrap();
+        let id = actor.id();
+        let (report_tx, report) = std_mpsc::channel();
+        std::thread::spawn(move || {
+            let watchdog = Watchdog::manual(killing());
+            let until = Instant::now() + LIMIT;
+            loop {
+                let reports = watchdog.check_now();
+                if let Some(r) = reports.iter().find(|r| r.actor_id == Some(id)) {
+                    let _ = report_tx.send(r.action);
+                    return;
+                }
+                if Instant::now() > until {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        // The watchdog is inside the delay: let the turn end.
+        let until = Instant::now() + LIMIT;
+        while failpoints::stats("watchdog.before_cas").fired == 0 {
+            assert!(Instant::now() < until, "the CAS was never reached");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            report.recv_timeout(LIMIT).unwrap(),
+            ReportAction::KillSkipped
+        );
+        actor.child_handle().stop();
+        assert_eq!(exit_of(&actor.child_handle()), ExitReason::Normal);
+        let events = write("fenced_kill_loses_to_the_end_swap", actor.id());
+        in_order(
+            &events,
+            &[
+                "Dispatch:msg",
+                "Observe",
+                "End:msg",
+                "Cas:fail",
+                "Exit:run",
+                "Die:Shutdown",
+            ],
+        );
+        assert!(!events.iter().any(|e| e == "Record"));
     }
 
     /// The runtime drops an actor whose killed turn never returns: the drop
