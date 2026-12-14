@@ -967,6 +967,77 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
     let _monitor_cleanup = MonitorCleanup(ctx.shared.monitors.clone());
     let request = ctx.shared.linked_reason.clone();
     let trace_id = ctx.shared.id.raw();
+    // The start and exit phases are polled out of line: their code stays
+    // out of this future's poll function, so the compiler can fold it, with
+    // the message loop, into the task's poll (one poll function per
+    // message, as in 0.8; benchmarks/hotpath `async_request_seq`).
+    let Some(continuation) = out_of_line(start_phase(
+        &mut *actor,
+        &ctx,
+        &mut *rx,
+        &mut *cleanup,
+        &cancellation_token,
+        &request,
+        trace_id,
+    ))
+    .await
+    else {
+        return;
+    };
+
+    message_loop(
+        &mut *actor,
+        &ctx,
+        &mut *rx,
+        &mut *cleanup,
+        &cancellation_token,
+        &request,
+        trace_id,
+        continuation,
+    )
+    .await;
+
+    out_of_line(exit_phase(
+        actor,
+        &ctx,
+        rx,
+        cleanup,
+        &cancellation_token,
+        &request,
+        trace_id,
+    ))
+    .await;
+}
+
+/// Await `future`, polling it in a function of its own that is never
+/// inlined: a cold phase's code stays out of its caller's poll function.
+async fn out_of_line<F: Future>(future: F) -> F::Output {
+    #[inline(never)]
+    fn poll<F: Future>(
+        future: Pin<&mut F>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        future.poll(cx)
+    }
+    let mut future = pin!(future);
+    future::poll_fn(|cx| poll(future.as_mut(), cx)).await
+}
+
+/// The start phase: `started()`, the startup decision and, when ready, the
+/// readiness commit. `None` when the instance does not run (its stop token
+/// is cancelled); otherwise the continuation to run first, if any.
+// Moved verbatim from `run_actor_lifecycle`, whose `ctx` and `request` were
+// owned: the borrows are kept so the code (and the planted patches) match.
+#[allow(clippy::needless_borrow)]
+async fn start_phase<A: Actor, C: Fn()>(
+    actor: &mut A,
+    ctx: &Context<A>,
+    rx: &mut mpsc::Receiver<Box<dyn Envelope<A> + Send>>,
+    cleanup: &mut crate::actor_cleanup::ActorCleanup<C>,
+    cancellation_token: &StopToken,
+    request: &crate::link::LinkedExitReason,
+    trace_id: u64,
+) -> Option<Option<Box<dyn Envelope<A> + Send>>> {
     let cell = ctx.shared.signal.startup.clone();
     // A kill or the init timer before started() began (`KilledEarly`), or
     // a managed admission already closed: started() is not run.
@@ -1133,7 +1204,7 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
             });
         }
         cancellation_token.cancel();
-        return;
+        return None;
     }
     // A trapping child's held signals are queued; a non-trapping child's
     // held Normal ones were dropped. A continuation runs first (L10); a stop
@@ -1152,19 +1223,23 @@ pub(super) async fn run_actor_lifecycle<A: Actor, C: Fn()>(
         }
         None => None,
     };
+    Some(continuation)
+}
 
-    message_loop(
-        &mut *actor,
-        &ctx,
-        &mut *rx,
-        &mut *cleanup,
-        &cancellation_token,
-        &request,
-        trace_id,
-        continuation,
-    )
-    .await;
-
+/// The exit phase, once the message loop has ended: `stopped()` unless the
+/// exit skips it.
+// Moved verbatim from `run_actor_lifecycle`, whose `ctx` and `request` were
+// owned: the borrows are kept so the code (and the planted patches) match.
+#[allow(clippy::needless_borrow)]
+async fn exit_phase<A: Actor, C: Fn()>(
+    actor: &mut A,
+    ctx: &Context<A>,
+    rx: &mut mpsc::Receiver<Box<dyn Envelope<A> + Send>>,
+    cleanup: &mut crate::actor_cleanup::ActorCleanup<C>,
+    cancellation_token: &StopToken,
+    request: &crate::link::LinkedExitReason,
+    trace_id: u64,
+) {
     if let Some(scope) = ctx.shared.managed() {
         scope.end_running();
     }
