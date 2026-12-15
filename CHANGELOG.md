@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Performance: an actor task's poll is one function again, as in 0.8. The
+  start and exit phases of the tasks-mode lifecycle are polled out of line,
+  so the message loop is inlined into the task's future. This removes about
+  20 instructions per actor poll, about one per request on a multi-thread
+  runtime: `async_request_seq` went from +1.6% to the v0.8.0 null on Zen 5.
+  No behaviour change.
+
 - Introspection: the watchdog's fenced kill (`introspection` feature,
   design step 4, I9). `WatchdogConfig::kill_after(Some(d))` (off by
   default; per type with `StallLimits::kill_after` or
